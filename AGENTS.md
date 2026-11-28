@@ -26,7 +26,10 @@ promise-tracker/
 ├── cli/           # Command-line interface
 ├── frontend/      # Leptos web UI (WASM, compiles with Trunk)
 ├── wpt/           # WASM bindings package (legacy, for old React frontend)
-├── samples/       # Sample contract YAML files
+├── samples/       # Sample contract YAML files (local only; not tracked in git)
+├── examples/      # Larger example contracts (e.g. kubernetes/)
+├── docs/design/   # Design docs: the decisions already made
+├── .agents/       # Agent Skills (see Agent Instructions)
 └── .justfile      # Build automation commands
 ```
 
@@ -164,7 +167,8 @@ Key concepts:
 
 ## Known Issues
 
-- `todo!()` panic in `src/lib.rs:159`
+- `todo!()` panic in `Tracker::is_agent_wants_empty` (`src/lib.rs`), for an
+  agent that does not exist
 - `.unwrap()` calls in WASM bindings need error handling
 - Limited test coverage (basic unit tests only)
 - No integration tests
@@ -187,3 +191,48 @@ YAML Contract → Tracker.add_contract() → Agent/SuperAgent creation
              → Tracker.resolve() → Resolution (who provides what)
              → Diagrams/Queries
 ```
+
+## Agent Instructions
+
+This file is the one always-loaded instruction file for every coding agent.
+Codex, Antigravity and GitHub Copilot read `AGENTS.md` directly; Claude Code
+reads it through `CLAUDE.md`, which is the single line `@AGENTS.md`. Keep this
+file under 24,000 bytes, the tightest limit among those agents.
+
+Workflows are Agent Skills in `.agents/skills/<name>/SKILL.md`. Claude Code
+reads project skills only from `.claude/skills/`, so `.claude/skills/<name>`
+is a relative symlink to `../../.agents/skills/<name>`. Edit a skill under
+`.agents/skills/`, and never replace a symlink with a copy: copies drift.
+A skill that must only run when asked sets `disable-model-invocation: true`
+and, for Codex, `allow_implicit_invocation: false` in `agents/openai.yaml`.
+
+- `implement-issue`: plan, implement, verify and commit one GitHub issue
+  (`/implement-issue 12`; `$implement-issue 12` in Codex)
+
+### Git
+
+- Commit straight to `main`. No side branches; the history is linear.
+- Commit only when asked. Pushing is a separate step, done only when asked.
+- A subject starts with `(feat)`, `(bug)` or `(chore)`, then lowercase text,
+  usually naming the area first:
+  `(bug) readings: tied groups ordered by what they came to`.
+- When a change alters something this file or a doc under `docs/design/`
+  describes, update it in the same commit.
+
+### Rust
+
+- Run the tests of every crate a change touches (see Testing).
+- Building or testing `api` runs Trunk through `api/build.rs`, so it needs
+  Trunk and the `wasm32-unknown-unknown` target installed.
+- The tree is not rustfmt-clean: `cargo fmt --check` reports differences in
+  files nobody is changing. Do not run `cargo fmt` over the workspace as part
+  of a change; format only the code you touch.
+
+### Issues and design decisions
+
+- Work is tracked in GitHub issues (`cmceniry/promise-tracker`). A larger
+  piece is a parent issue with sub-issues, and a sub-issue says which others
+  it comes after.
+- `docs/design/*.md` records decisions already made. Read the ones a change
+  touches and do not re-litigate them. If a change has to contradict one, say
+  so and amend the doc in the same commit.
