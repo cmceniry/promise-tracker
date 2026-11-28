@@ -55,6 +55,9 @@ just build-wasm       # Build legacy WASM package
   types (`Resolution`, `Offer`) and the text printers, `descent.rs` the descent
   (`resolve`, `resolve_goal`, cycles), `readings.rs` a promise's conditions
   read as groups of readings, `search.rs` the candidate search (`propose`).
+  The memo (settled goals, search answers, loops) belongs to the tracker,
+  is shared by clones and dropped by `rebuild`; each stored answer keeps its
+  height so the depth cap gives the same answer whatever was asked first.
   `Resolution::without_unneeded_alternatives` is the one rule behind the
   "Fold: Unneeded alternatives" display option (`--fold-alternatives`): at
   every depth, a behavior that is kept loses its offers that are not kept,

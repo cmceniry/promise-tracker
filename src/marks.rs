@@ -33,7 +33,7 @@
 //! ([`crate::trace::Trail::labels`]).
 
 use crate::components::{mark_spans, merge_spans, Pattern};
-use crate::resolve::{DescentState, Resolution, Spans};
+use crate::resolve::{Resolution, Spans};
 use crate::resolve::as_reached_by;
 use crate::Tracker;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -130,7 +130,6 @@ impl Marks {
 
         // What resolution filled in on the way down from every want, and
         // from every behavior that is named outright.
-        let mut state = DescentState::default();
         let mut walked = Walked::default();
         for agent in &agent_names {
             let mut wants: Vec<Pattern> = tracker.working_agents[*agent]
@@ -142,7 +141,7 @@ impl Marks {
                 if !want.is_ground() {
                     continue;
                 }
-                let (resolved, _) = tracker.resolve_goal(want.source(), &mut state);
+                let resolved = tracker.resolve(want.source());
                 marks.walk(
                     tracker,
                     Some(Holder::Want { agent }),
@@ -157,7 +156,7 @@ impl Marks {
             if !Pattern::parse_lossy(&behavior).is_ground() {
                 continue;
             }
-            let (resolved, _) = tracker.resolve_goal(&behavior, &mut state);
+            let resolved = tracker.resolve(&behavior);
             marks.walk(tracker, None, &resolved, &mut walked);
         }
         marks

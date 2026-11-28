@@ -6,7 +6,11 @@ mod descent;
 mod readings;
 mod search;
 
-pub(crate) use descent::{rotate_to_first, DescentState};
+pub(crate) use descent::{rotate_to_first, SharedMemo};
+// Named outside `resolve` only by tests that drive the descent by hand,
+// until the engine's parts become private (issue #10).
+#[cfg(test)]
+pub(crate) use descent::DescentState;
 pub use readings::MAX_CONDITION_READINGS;
 pub(crate) use readings::as_reached_by;
 pub use search::{HoldsForAny, Proposals, UnnamableVariable};

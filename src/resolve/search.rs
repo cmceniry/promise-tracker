@@ -1,6 +1,6 @@
-use super::descent::MAX_RESOLVE_DEPTH;
+use super::descent::{below, Memo, Stored, MAX_RESOLVE_DEPTH};
 use crate::components::{Bindings, Pattern};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// What the candidate search proposes for the variables of one goal
 /// ([`Tracker::propose`]).
@@ -121,7 +121,7 @@ impl crate::Tracker {
     /// [`Tracker::propose`] for a name with the parts already filled in
     /// marked ([`Pattern::bound`]), which the wording rule treats as values.
     pub fn propose_pattern(&self, goal: &Pattern) -> Proposals {
-        self.search(goal, &mut vec![], &mut HashMap::new()).0
+        self.with_state(|state| self.search(goal, &mut vec![], &mut state.memo).0)
     }
 
     /// The candidate search. For each promise whose name matches `goal`
@@ -133,14 +133,16 @@ impl crate::Tracker {
     /// Guarded like resolution: an in-progress stack of goals with their
     /// variables renamed ([`Pattern::canonical`]), so the same question under
     /// other names is recognized, and the depth cap. A goal cut short by
-    /// either proposes nothing, and the second return value is false.
-    /// Answers not cut short are kept in `memo`, by the renamed text.
-    pub(crate) fn search(
+    /// either proposes nothing, and the second return value is `None`;
+    /// otherwise it is the answer's height ([`Stored`]). Answers not cut
+    /// short are kept in `memo`, by the renamed text, and reused under the
+    /// same rule as the descent's ([`Stored::reusable_at`]), on this stack.
+    pub(super) fn search(
         &self,
         goal: &Pattern,
         stack: &mut Vec<String>,
-        memo: &mut HashMap<String, Proposals>,
-    ) -> (Proposals, bool) {
+        memo: &mut Memo,
+    ) -> (Proposals, Option<usize>) {
         let (canonical, renaming) = goal.canonical();
         let back: BTreeMap<String, String> = renaming
             .into_iter()
@@ -150,14 +152,15 @@ impl crate::Tracker {
         // same text with other parts filled in is another question.
         let key = canonical.key();
         if stack.contains(&key) || stack.len() >= MAX_RESOLVE_DEPTH {
-            return (Proposals::default(), false);
+            return (Proposals::default(), None);
         }
-        if let Some(known) = memo.get(&key) {
-            return (known.renamed(&back), true);
+        let depth = stack.len();
+        if let Some(known) = memo.searched.get(&key).filter(|s| s.reusable_at(depth)) {
+            return (known.answer.renamed(&back), Some(known.height));
         }
         stack.push(key.clone());
         let mut found = Proposals::default();
-        let mut complete = true;
+        let mut height = Some(0);
 
         let mut agent_names: Vec<&String> = self.working_agents.keys().collect();
         agent_names.sort();
@@ -198,8 +201,8 @@ impl crate::Tracker {
                         continue;
                     }
                     for condition in asking {
-                        let (deeper, whole) = self.search(condition, stack, memo);
-                        complete &= whole;
+                        let (deeper, child) = self.search(condition, stack, memo);
+                        height = below(height, child);
                         for value in deeper.values {
                             let mut proposal = taken.clone();
                             for (ours, theirs) in &aligned {
@@ -225,9 +228,15 @@ impl crate::Tracker {
         }
 
         stack.pop();
-        if complete {
-            memo.insert(key, found.clone());
+        if let Some(height) = height {
+            memo.searched.insert(
+                key,
+                Stored {
+                    answer: found.clone(),
+                    height,
+                },
+            );
         }
-        (found.renamed(&back), complete)
+        (found.renamed(&back), height)
     }
 }

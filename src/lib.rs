@@ -20,7 +20,7 @@ use std::collections::HashSet;
 pub mod resolve;
 pub use resolve::{HoldsForAny, Proposals, UnnamableVariable, MAX_CONDITION_READINGS};
 pub mod validate;
-use resolve::rotate_to_first;
+use resolve::{rotate_to_first, SharedMemo};
 
 #[derive(Debug, Clone)]
 pub struct Tracker {
@@ -31,6 +31,10 @@ pub struct Tracker {
     /// Whether a collective stands as one merged agent. See
     /// [`Tracker::set_fold_collectives`].
     fold_collectives: bool,
+    /// What resolution has settled about the working agents. Filled as
+    /// questions are asked, shared by clones, and replaced by an empty one
+    /// whenever the working agents are rebuilt.
+    memo: SharedMemo,
 }
 
 // Need:
@@ -45,6 +49,7 @@ impl Tracker {
             available_instances: vec![],
             working_agents: HashMap::new(),
             fold_collectives: true,
+            memo: SharedMemo::default(),
         }
     }
 
@@ -275,6 +280,9 @@ impl Tracker {
         }
 
         self.working_agents = new_working_agents;
+        // What was settled is about the old working agents. A clone taken
+        // before keeps the old memo with its old agents.
+        self.memo = SharedMemo::default();
     }
 
     /// One collective folded into a single agent, its members merged in and
@@ -502,7 +510,6 @@ impl Tracker {
             }
         }
         let mut ret: Vec<UnnamableVariable> = vec![];
-        let mut memo: HashMap<String, Proposals> = HashMap::new();
         for (agent_name, promise) in &declarations {
             for variable in promise.get_for_some() {
                 let mut named = false;
@@ -511,7 +518,7 @@ impl Tracker {
                     if !condition.vars().contains(variable.as_str()) {
                         continue;
                     }
-                    let (found, _) = self.search(condition, &mut vec![], &mut memo);
+                    let found = self.propose_pattern(condition);
                     named |= found.names(variable);
                     for holder in found.holding_for_any(variable) {
                         if !holders.contains(holder) {
@@ -831,13 +838,7 @@ mod tests {
 
     #[test]
     fn simple_adds() {
-        let mut t = Tracker {
-            available_agents: vec![],
-            available_superagents: vec![],
-            available_instances: vec![],
-            working_agents: HashMap::new(),
-            fold_collectives: true,
-        };
+        let mut t = Tracker::new();
         let mut a = Agent::new(String::from("abcd"));
         a.add_provide(Behavior::new_with_conditions(String::from("ba"), vec![]));
         t.add_agent(a);
@@ -1920,6 +1921,298 @@ provides:
                 ],
             ))
         );
+    }
+
+    /// A contract with shared sub-goals, a value found through a shared
+    /// declared variable, a gathered row, a parameterized promise and a
+    /// loop. Built fresh on each call: a clone would share the memo.
+    fn memo_contract() -> Tracker {
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("app")
+                .with_wants(vec![
+                    Behavior::build("app runs"),
+                    Behavior::build("app logs"),
+                ])
+                .with_provides(vec![Behavior::build("app runs")
+                    .with_conditions(vec![String::from("db up"), String::from("net up")])]),
+        );
+        t.add_agent(Agent::build("db").with_provides(vec![
+            Behavior::build("db up").with_conditions(vec![String::from("disk ok")]),
+        ]));
+        t.add_agent(Agent::build("net").with_provides(vec![
+            Behavior::build("net up").with_conditions(vec![String::from("disk ok")]),
+        ]));
+        t.add_agent(Agent::build("disk").with_provides(vec![Behavior::build("disk ok")]));
+        t.add_agent(
+            Agent::build("logger").with_provides(vec![Behavior::build("app logs")
+                .with_for_some(vec!["h".into()])
+                .with_conditions(vec![
+                    String::from("{{h}} stores logs"),
+                    String::from("{{h}} up"),
+                ])]),
+        );
+        t.add_agent(Agent::build("store").with_provides(vec![
+            Behavior::build("s1 stores logs"),
+            Behavior::build("s2 stores logs"),
+            Behavior::build("s1 up").with_conditions(vec![String::from("disk ok")]),
+            Behavior::build("s2 up").with_conditions(vec![String::from("s2 power")]),
+        ]));
+        t.add_agent(Agent::build("power").with_provides(vec![
+            Behavior::build("s2 power").with_conditions(vec![String::from("s2 up")]),
+        ]));
+        t.add_agent(
+            Agent::build("watcher")
+                .with_wants(vec![
+                    Behavior::build("watch app"),
+                    Behavior::build("all stored"),
+                ])
+                .with_provides(vec![
+                    Behavior::build("watch {{target}}")
+                        .with_conditions(vec![String::from("{{target}} runs")]),
+                    Behavior::build("all stored")
+                        .with_for_some(vec!["y".into()])
+                        .with_conditions(vec![String::from("{{y}} stores logs")]),
+                ]),
+        );
+        // Both sides of the loop are wanted, so it is entered from each.
+        t.add_agent(
+            Agent::build("ops")
+                .with_wants(vec![Behavior::build("s2 up"), Behavior::build("s2 power")]),
+        );
+        t
+    }
+
+    #[test]
+    fn test_wants_resolve_alike_in_any_order() {
+        let mut wants: Vec<(String, String)> = vec![];
+        let t = memo_contract();
+        for agent in t.get_working_agent_names() {
+            for want in t.get_agent_wants(agent.clone()) {
+                wants.push((agent.clone(), want));
+            }
+        }
+        wants.sort();
+        assert_eq!(wants.len(), 6);
+
+        let forwards = memo_contract();
+        let backwards = memo_contract();
+        let mut first: std::collections::BTreeMap<(String, String), Resolution> =
+            std::collections::BTreeMap::new();
+        for (agent, want) in &wants {
+            first.insert(
+                (agent.clone(), want.clone()),
+                forwards.resolve_want(agent, want),
+            );
+        }
+        for (agent, want) in wants.iter().rev() {
+            let alone = memo_contract().resolve_want(agent, want);
+            let answer = backwards.resolve_want(agent, want);
+            assert_eq!(answer, alone, "{want}, last to first");
+            assert_eq!(
+                first[&(agent.clone(), want.clone())],
+                alone,
+                "{want}, first to last"
+            );
+        }
+        // Asked again, the memo gives the same.
+        for (agent, want) in &wants {
+            assert_eq!(
+                forwards.resolve_want(agent, want),
+                first[&(agent.clone(), want.clone())]
+            );
+        }
+        assert!(first[&("app".to_string(), "app logs".to_string())].is_satisfied());
+        assert!(!first[&("ops".to_string(), "s2 up".to_string())].is_satisfied());
+    }
+
+    /// `g0` needs `g1`, which needs `g2`, ... down to `g{last}`, which is
+    /// promised outright.
+    fn chain(last: usize) -> Tracker {
+        let mut t = Tracker::new();
+        for i in 0..last {
+            t.add_agent(Agent::build(&format!("p{i}")).with_provides(vec![
+                Behavior::build(&format!("g{i}")).with_conditions(vec![format!("g{}", i + 1)]),
+            ]));
+        }
+        t.add_agent(
+            Agent::build(&format!("p{last}"))
+                .with_provides(vec![Behavior::build(&format!("g{last}"))]),
+        );
+        t
+    }
+
+    #[test]
+    fn test_a_chain_deeper_than_the_cap_resolves_alike_whatever_came_first() {
+        // g63 is met with 63 goals on the stack, under the cap; g64 with
+        // 64, where the cap stops it.
+        assert!(chain(63).resolve("g0").is_satisfied());
+        assert!(!chain(64).resolve("g0").is_satisfied());
+
+        for last in [63, 64, 70] {
+            let cold = chain(last).resolve("g0");
+            // The longest lower part that is kept on its own starts at
+            // `g{last - 63}`.
+            for lower in [(last - 63).max(1), last / 2, last - 1] {
+                // From `g{lower}` the chain is short enough to be kept, and
+                // stored; met again under `g0` it may stand in only where a
+                // cold descent would not have reached the cap.
+                let t = chain(last);
+                assert!(t.resolve(&format!("g{lower}")).is_satisfied());
+                assert_eq!(t.resolve("g0"), cold, "chain to g{last}, g{lower} first");
+            }
+        }
+    }
+
+    /// `s0 {{v}}` holds for whatever `s1 {{v}}` holds for, and so on down
+    /// to `s{last} val`, promised outright: a chain for the candidate search.
+    fn search_chain(last: usize) -> Tracker {
+        let mut t = Tracker::new();
+        for i in 0..last {
+            t.add_agent(
+                Agent::build(&format!("q{i}"))
+                    .with_provides(vec![Behavior::build(&format!("s{i} {{{{v}}}}"))
+                        .with_conditions(vec![format!("s{} {{{{v}}}}", i + 1)])]),
+            );
+        }
+        t.add_agent(
+            Agent::build(&format!("q{last}"))
+                .with_provides(vec![Behavior::build(&format!("s{last} val"))]),
+        );
+        t
+    }
+
+    #[test]
+    fn test_the_search_proposes_alike_whatever_was_searched_first() {
+        // `s{last}` is searched with `last` goals on the stack: under the
+        // cap for 63, cut by it from 64.
+        assert!(search_chain(63).propose("s0 {{a}}").names("a"));
+        assert!(!search_chain(64).propose("s0 {{a}}").names("a"));
+
+        for last in [63, 64, 70] {
+            let cold = search_chain(last).propose("s0 {{a}}");
+            for lower in [(last - 63).max(1), last / 2, last - 1] {
+                let t = search_chain(last);
+                assert!(t.propose(&format!("s{lower} {{{{a}}}}")).names("a"));
+                assert_eq!(
+                    t.propose("s0 {{a}}"),
+                    cold,
+                    "search chain to s{last}, s{lower} first"
+                );
+            }
+        }
+    }
+
+    /// `g0` needs `g1`, ... `g{rows}`, which is promised for any `y` such
+    /// that `{{y}} link`: a gathered row, answered by `x link`, which needs
+    /// `h0`, ... down to `h{last}`, promised outright.
+    fn gathered_chain(rows: usize, last: usize) -> Tracker {
+        let mut t = Tracker::new();
+        for i in 0..rows {
+            t.add_agent(Agent::build(&format!("p{i}")).with_provides(vec![
+                Behavior::build(&format!("g{i}")).with_conditions(vec![format!("g{}", i + 1)]),
+            ]));
+        }
+        let row = Behavior::build(&format!("g{rows}"))
+            .with_for_some(vec!["y".into()])
+            .with_conditions(vec![String::from("{{y}} link")]);
+        t.add_agent(Agent::build(&format!("p{rows}")).with_provides(vec![row]));
+        t.add_agent(Agent::build("x").with_provides(vec![
+            Behavior::build("x link").with_conditions(vec![String::from("h0")]),
+        ]));
+        for i in 0..last {
+            t.add_agent(Agent::build(&format!("r{i}")).with_provides(vec![
+                Behavior::build(&format!("h{i}")).with_conditions(vec![format!("h{}", i + 1)]),
+            ]));
+        }
+        t.add_agent(
+            Agent::build(&format!("r{last}"))
+                .with_provides(vec![Behavior::build(&format!("h{last}"))]),
+        );
+        t
+    }
+
+    #[test]
+    fn test_a_gathered_row_resolves_alike_whatever_came_first() {
+        // From `g0` the deepest goal, `h{last}`, is met with `rows + 3 +
+        // last` goals on the stack: the gathered row, `x link` and `h0`
+        // come between `g{rows}` and the rest of the chain.
+        let rows = 10;
+        assert!(gathered_chain(rows, 50).resolve("g0").is_satisfied());
+        assert!(!gathered_chain(rows, 51).resolve("g0").is_satisfied());
+
+        for last in [50, 51, 55] {
+            let cold = gathered_chain(rows, last).resolve("g0");
+            // Lower goals that are kept on their own: the one holding the
+            // row, and one halfway down the chain.
+            for lower in [format!("g{rows}"), format!("g{}", rows / 2)] {
+                let t = gathered_chain(rows, last);
+                assert!(t.resolve(&lower).is_satisfied());
+                assert_eq!(
+                    t.resolve("g0"),
+                    cold,
+                    "row over a chain to h{last}, {lower} first"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_change_drops_the_memo_and_a_clone_keeps_its_own() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("top").with_conditions(vec![String::from("base")]),
+        ]));
+        let before = t.resolve("top");
+        assert!(!before.is_satisfied());
+        assert!(t.memo.holds("top"));
+
+        let earlier = t.clone();
+        assert!(earlier.memo.is_shared_with(&t.memo));
+
+        t.add_item(Item::Agent(
+            Agent::build("b").with_provides(vec![Behavior::build("base")]),
+        ));
+        assert!(!earlier.memo.is_shared_with(&t.memo));
+        assert!(!t.memo.holds("top"));
+        assert!(t.resolve("top").is_satisfied());
+        assert_eq!(earlier.resolve("top"), before);
+    }
+
+    #[test]
+    fn test_dependency_cycles_reports_only_loops_from_its_own_roots() {
+        // `{{x}} up` and `{{x}} power` depend on each other for every x, and
+        // b1 and b2 on each other outright. The roots are the behaviors as
+        // written, so `a up` is not one of them.
+        let contract = || {
+            let mut t = Tracker::new();
+            t.add_agent(Agent::build("p").with_provides(vec![
+                Behavior::build("{{x}} up").with_conditions(vec![String::from("{{x}} power")]),
+                Behavior::build("{{x}} power").with_conditions(vec![String::from("{{x}} up")]),
+            ]));
+            t.add_agent(Agent::build("a").with_provides(vec![
+                Behavior::build("b2").with_conditions(vec![String::from("b1")]),
+            ]));
+            t.add_agent(Agent::build("b").with_provides(vec![
+                Behavior::build("b1").with_conditions(vec![String::from("b2")]),
+            ]));
+            t
+        };
+        let cold = contract().dependency_cycles();
+        assert!(cold.contains(&vec!["b1".to_string(), "b2".to_string()]));
+
+        // A loop met while resolving `a up` is not one met from the roots.
+        let t = contract();
+        let mut state = resolve::DescentState::default();
+        t.resolve_goal("a up", &mut state);
+        let elsewhere = vec!["a power".to_string(), "a up".to_string()];
+        assert_eq!(state.loops(), vec![elsewhere.clone()]);
+        assert!(!cold.contains(&elsewhere));
+
+        assert!(!t.resolve("a up").is_satisfied());
+        assert!(!t.resolve("b1").is_satisfied());
+        assert_eq!(t.dependency_cycles(), cold);
+        assert_eq!(t.dependency_cycles(), cold);
     }
 
     /// The motivating chain: A1 and D1 name themselves, and it resolves as

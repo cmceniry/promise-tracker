@@ -289,16 +289,17 @@ As built:
   (`src/resolve/mod.rs`): a resolution, the parts of its name the needing side
   substituted; an offer, the parts of the behavior it keeps that its promise
   names through a variable, and under a gathered row the parts the row
-  filled in or matched. They are set in `Tracker::resolve_goal` and
-  `resolve_reading` from the substituted condition `Pattern`s. The spans take
-  no part in equality, `Debug` or serialization (`#[serde(skip)]`: byte
-  offsets are of no use to a reader of the JSON). A test reads them with
-  `Resolution::marked_outline`.
-- The per-goal cache in `resolve_goal` is keyed on goal text, and what it
-  holds does not depend on how the goal was reached. The one thing that does
-  — which parts of the goal's own name were substituted — is put on after the
-  lookup (`as_reached_by`), never stored. `Tracker::resolve_want(agent,
-  want)` does the same for a top-level want.
+  filled in or matched. They are set in `Tracker::descend` (behind
+  `resolve_goal`) and `resolve_reading` from the substituted condition
+  `Pattern`s. The spans take no part in equality, `Debug` or
+  serialization (`#[serde(skip)]`: byte offsets are of no use to a reader
+  of the JSON). A test reads them with `Resolution::marked_outline`.
+- The tracker's memo (`resolved-view.md`) holds settled goals keyed on
+  goal text, and what it holds does not depend on how the goal was reached.
+  The one thing that does — which parts of the goal's own name were
+  substituted — is put on after the lookup (`as_reached_by`), never
+  stored. `Tracker::resolve_want(agent, want)` does the same for a
+  top-level want.
 - `src/marks.rs`: `Marks::new(tracker)` reads every declaration and walks
   every resolution once, and keeps the spans at two grains. Coarse, by
   (agent that needs, name) and (agent that promises, name), for the
@@ -541,17 +542,19 @@ command.
   `gathered_names` completes from the search, each resolved as the concrete
   goal it is, the offers kept under the pattern text with
   `Offer::answering(name)` and what the row's variables matched
-  (`with_matched`). It is cached in `settled` under the pattern text, kept
-  apart from concrete goals, and sits on the in-progress stack under that
-  text, so a loop through it is recorded, and reported by
+  (`with_matched`). It is kept in the memo's `settled` under the pattern
+  text and spans, apart from concrete goals, and sits on the in-progress
+  stack under that text, so a loop through it is recorded, and reported by
   `dependency_cycles`, with the pattern in it. `as_reached_by` re-marks any
   non-ground row with what its variables matched in each behavior kept.
 - `Tracker::search` is the candidate search, `Tracker::propose(goal)` its
   public face, returning `Proposals { values, any }`: the value sets found,
   and the promises that held for any value (`HoldsForAny`). Its stack holds
-  canonical goals; an answer not cut short is memoized by canonical text for
-  the length of one call (to become the resolved view's memo, with the same
-  rule and its lifetime: `resolved-view.md`). Empty proposals are dropped.
+  canonical goals; an answer not cut short is kept in the tracker's memo by
+  canonical text and spans, with its height, for as long as the working
+  agents stay the same, and reused only where a cold search from there would
+  not have reached the cap (`resolved-view.md`). Empty proposals are
+  dropped.
 - The invalid check is `Tracker::unnamable_variables()`, beside
   `non_ground_wants` and `dangling_instance_bases`: for each declared
   variable, the search runs on every condition using it as written (the
@@ -591,8 +594,8 @@ command.
   longer `Copy` (the new variant carries data), and `Cause` keeps its
   fields, so existing literals still build.
 - `Tracker::resolve_conditions(conditions, declared)` takes the promise's
-  declared names, for `src/query.rs`, whose `Resolver::conditions` now
-  takes the promise.
+  declared names, for `src/query.rs`, whose `conditions(tracker, promise)`
+  now takes the promise.
 
 Loops through a variable, as `dependency_cycles` sees them:
 

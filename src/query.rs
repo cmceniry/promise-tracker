@@ -33,7 +33,7 @@ use crate::components::{Behavior, Pattern};
 use crate::resolve::Resolution;
 use crate::{HoldsForAny, Tracker};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The display options that shape a query's lists.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,7 +216,6 @@ pub fn agent_provides(
 ) -> Option<AgentProvides> {
     let promises = tracker.get_agent_promises(agent)?;
     let index = Index::new(tracker);
-    let mut resolver = Resolver::new(tracker);
 
     let mut provides: Vec<ProvideRow> = vec![];
     let mut patterns: Vec<PatternProvideRow> = vec![];
@@ -227,7 +226,7 @@ pub fn agent_provides(
             // is a self-promise of this agent.
             if options.fold_self {
                 let kept: Vec<&String> = needed
-                    .get_or_insert_with(|| index.needed_names(&mut resolver))
+                    .get_or_insert_with(|| index.needed_names(tracker))
                     .iter()
                     .filter(|n| promise.match_goal(n).is_some())
                     .collect();
@@ -244,13 +243,11 @@ pub fn agent_provides(
         if options.fold_self && index.is_self_promise(agent, promise.get_name()) {
             continue;
         }
-        let conditions = resolver.conditions(promise);
+        let conditions = conditions(tracker, promise);
         let held = conditions.iter().all(|c| c.held);
         // An unneeded alternative: this promise is not held, so if the
         // behavior is kept at all, some other offer keeps it.
-        if options.fold_alternatives
-            && !held
-            && resolver.resolve(promise.get_name()).is_satisfied()
+        if options.fold_alternatives && !held && tracker.resolve(promise.get_name()).is_satisfied()
         {
             continue;
         }
@@ -282,7 +279,6 @@ pub fn behavior_use(
         return None;
     }
     let index = Index::new(tracker);
-    let mut resolver = Resolver::new(tracker);
     // A self-promise folds away the whole behavior: its only user keeps it
     // for itself, so whoever else promises it is not promising it to anyone.
     let folded_away = options.fold_self && {
@@ -298,7 +294,7 @@ pub fn behavior_use(
         if folded_away {
             continue;
         }
-        let conditions = resolver.conditions(&promise.instantiate(&bindings));
+        let conditions = conditions(tracker, &promise.instantiate(&bindings));
         let pattern = (!promise.get_name_pattern().is_ground()).then(|| promise.get_name().clone());
         let row = ProviderRow {
             agents: vec![agent.clone()],
@@ -342,7 +338,7 @@ pub fn behavior_use(
     }
     Some(BehaviorUse {
         behavior: behavior.to_string(),
-        satisfied: resolver.resolve(behavior).is_satisfied(),
+        satisfied: tracker.resolve(behavior).is_satisfied(),
         providers,
         consumers,
     })
@@ -357,11 +353,10 @@ pub fn behavior_use(
 /// change this list: a want an agent keeps for itself is never unsatisfied.
 pub fn unsatisfied(tracker: &Tracker, options: QueryOptions) -> Vec<UnsatisfiedRow> {
     let index = Index::new(tracker);
-    let mut resolver = Resolver::new(tracker);
     let mut rows: Vec<UnsatisfiedRow> = vec![];
     for (agent, wants) in &index.wants {
         for want in wants {
-            let resolution = resolver.resolve(want);
+            let resolution = tracker.resolve(want);
             if resolution.is_satisfied() {
                 continue;
             }
@@ -397,7 +392,7 @@ pub fn unsatisfied(tracker: &Tracker, options: QueryOptions) -> Vec<UnsatisfiedR
 /// their provider uses them.
 pub fn unused(tracker: &Tracker, options: QueryOptions) -> Vec<UnusedBehavior> {
     let index = Index::new(tracker);
-    let needed = index.needed_names(&mut Resolver::new(tracker));
+    let needed = index.needed_names(tracker);
 
     let mut groups: BTreeMap<(bool, String), Vec<UnusedProvider>> = BTreeMap::new();
     for (agent, promise) in index.promises() {
@@ -607,58 +602,36 @@ fn bundle<T: PartialEq>(rows: Vec<T>, agents: fn(&mut T) -> &mut Vec<String>) ->
     out
 }
 
-/// Resolutions remembered for the length of one query.
-struct Resolver<'a> {
-    tracker: &'a Tracker,
-    cache: HashMap<String, Resolution>,
-}
-
-impl<'a> Resolver<'a> {
-    fn new(tracker: &'a Tracker) -> Self {
-        Resolver {
-            tracker,
-            cache: HashMap::new(),
+/// Whether each of a promise's conditions holds. Conditions that share a
+/// value are judged together, by the value that lets the most of them
+/// hold — all of them, where any value does.
+fn conditions(tracker: &Tracker, promise: &Behavior) -> Vec<ConditionStatus> {
+    let conditions = promise.get_conditions();
+    let declared = promise.get_for_some();
+    let held: Vec<bool> = if !declared.is_empty() {
+        let readings = tracker.resolve_conditions(promise);
+        let count = |r: &Vec<Resolution>| r.iter().filter(|c| c.is_satisfied()).count();
+        let mut best: Option<&Vec<Resolution>> = None;
+        for reading in &readings {
+            if best.map_or(true, |b| count(reading) > count(b)) {
+                best = Some(reading);
+            }
         }
-    }
-
-    fn resolve(&mut self, behavior: &str) -> Resolution {
-        self.cache
-            .entry(behavior.to_string())
-            .or_insert_with(|| self.tracker.resolve(behavior))
-            .clone()
-    }
-
-    /// Whether each of a promise's conditions holds. Conditions that share a
-    /// value are judged together, by the value that lets the most of them
-    /// hold — all of them, where any value does.
-    fn conditions(&mut self, promise: &Behavior) -> Vec<ConditionStatus> {
-        let conditions = promise.get_conditions();
-        let declared = promise.get_for_some();
-        let held: Vec<bool> = if !declared.is_empty() {
-            let readings = self.tracker.resolve_conditions(promise);
-            let count = |r: &Vec<Resolution>| r.iter().filter(|c| c.is_satisfied()).count();
-            let mut best: Option<&Vec<Resolution>> = None;
-            for reading in &readings {
-                if best.map_or(true, |b| count(reading) > count(b)) {
-                    best = Some(reading);
-                }
-            }
-            match best {
-                Some(reading) => reading.iter().map(|c| c.is_satisfied()).collect(),
-                None => vec![false; conditions.len()],
-            }
-        } else {
-            conditions
-                .iter()
-                .map(|c| self.resolve(c).is_satisfied())
-                .collect()
-        };
+        match best {
+            Some(reading) => reading.iter().map(|c| c.is_satisfied()).collect(),
+            None => vec![false; conditions.len()],
+        }
+    } else {
         conditions
-            .into_iter()
-            .zip(held)
-            .map(|(behavior, held)| ConditionStatus { held, behavior })
+            .iter()
+            .map(|c| tracker.resolve(c).is_satisfied())
             .collect()
-    }
+    };
+    conditions
+        .into_iter()
+        .zip(held)
+        .map(|(behavior, held)| ConditionStatus { held, behavior })
+        .collect()
 }
 
 /// Every working agent's promises and wants, read once.
@@ -741,7 +714,7 @@ impl Index {
     /// Every concrete behavior something asks for: the wants, the concrete
     /// conditions, and every condition resolution reaches from a want with
     /// its bindings filled in.
-    fn needed_names(&self, resolver: &mut Resolver) -> BTreeSet<String> {
+    fn needed_names(&self, tracker: &Tracker) -> BTreeSet<String> {
         let mut needed: BTreeSet<String> = BTreeSet::new();
         for (_, promise) in self.promises() {
             for condition in promise.get_condition_patterns() {
@@ -753,7 +726,7 @@ impl Index {
         let wants: BTreeSet<&String> = self.wants.values().flatten().collect();
         let mut walked: BTreeSet<String> = BTreeSet::new();
         for want in wants {
-            collect_names(&resolver.resolve(want), &mut walked);
+            collect_names(&tracker.resolve(want), &mut walked);
         }
         needed.extend(walked);
         needed

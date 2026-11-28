@@ -91,8 +91,9 @@ Considered and dropped:
   stays its own walk: it is two-sided, asks about patterns, not ground goals,
   and returns proposals, not offers. It shares the memo's home, lifetime and
   rules, and the depth cap; it does not share the descent.
-- The loops the descent has met.
-- Every want resolved, once asked for.
+- The loops, once asked for: the finished answer, not a running list. A loop
+  met while answering some other question is not kept (see Loops).
+- Every want resolved, once asked for (#9).
 
 ### What is never stored
 
@@ -140,6 +141,11 @@ that reaches it, and reusing a stored answer can never hide one. `loops()`
 resolves every root that `dependency_cycles` walks today (each working
 behavior, in sort order) and reports what was recorded: each loop once,
 rotated to its first name in sort order.
+
+The loops met are kept per question, not across questions. A goal that is
+not one of those roots can sit on a loop the roots never reach, and resolving
+it first must not add that loop to the report: the answer would depend on
+what was asked before. Only the finished report is stored.
 
 ## The order of the parts
 

@@ -1,8 +1,9 @@
-use super::descent::{rotate_to_first, DescentState, MAX_RESOLVE_DEPTH};
-use super::search::Proposals;
+use super::descent::{
+    below, deepest, rotate_to_first, DescentState, Memo, Stored, MAX_RESOLVE_DEPTH,
+};
 use super::Resolution;
 use crate::components::{self, Behavior, Bindings, Pattern};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// How many readings one promise's conditions may be given: the cap on the
 /// values tried for one group of conditions tied together by shared
@@ -77,10 +78,10 @@ impl crate::Tracker {
     /// resolution reads them.
     pub fn resolve_conditions(&self, promise: &Behavior) -> Vec<Vec<Resolution>> {
         let patterns = promise.get_condition_patterns();
-        let mut state = DescentState::default();
-        let readings = self.readings(promise, patterns);
-        self.resolve_readings(readings, patterns.len(), &mut state)
-            .0
+        self.with_state(|state| {
+            let readings = self.readings(promise, patterns, &mut state.memo);
+            self.resolve_readings(readings, patterns.len(), state).0
+        })
     }
 
     /// Resolve every group's readings and put them together into the
@@ -98,8 +99,9 @@ impl crate::Tracker {
     /// the order of what they read, so none of this depends on condition
     /// order or variable names.
     ///
-    /// Also returns whether the answers stand on their own (see
-    /// [`Tracker::resolve_goal`]), and whether the answer is cut short: not
+    /// Also returns how far below the promise's goal the answers went, `None`
+    /// when they do not stand on their own (see [`Tracker::descend`]), and
+    /// whether the answer is cut short: not
     /// kept, and that only because the cap left a group unresolved — some
     /// cut group has no reading that holds, and every group with no reading
     /// that holds was cut or fails on a condition itself cut short. Groups
@@ -109,8 +111,8 @@ impl crate::Tracker {
         readings: Readings,
         count: usize,
         state: &mut DescentState,
-    ) -> (Vec<Vec<Resolution>>, bool, bool) {
-        let mut self_contained = true;
+    ) -> (Vec<Vec<Resolution>>, Option<usize>, bool) {
+        let mut height = Some(0);
         // Each group's resolved readings, those that hold first; how many
         // hold; whether it was cut; and whether its failure, if it fails, is
         // uncertain (cut, or resting on a condition that was cut short).
@@ -127,8 +129,8 @@ impl crate::Tracker {
             let mut held = vec![];
             let mut not_held = vec![];
             for reading in group.readings {
-                let (resolved, stands_alone) = self.resolve_reading(reading, state);
-                self_contained &= stands_alone;
+                let (resolved, reading_height) = self.resolve_reading(reading, state);
+                height = deepest(height, reading_height);
                 if resolved.iter().all(|c| c.is_satisfied()) {
                     held.push(resolved);
                 } else {
@@ -174,7 +176,7 @@ impl crate::Tracker {
         // offers as they stand, nothing to put together or copy.
         if groups.len() == 1 && groups[0].positions.iter().enumerate().all(|(i, p)| i == *p) {
             let readings = groups.pop().unwrap().readings;
-            return (readings, self_contained, cut_short);
+            return (readings, height, cut_short);
         }
         let assemble = |choice: &[usize]| -> Vec<Resolution> {
             let mut out: Vec<Option<Resolution>> = vec![None; count];
@@ -209,30 +211,31 @@ impl crate::Tracker {
         for_each_choice(&holding, |choice| take(choice.to_vec(), &mut chosen));
         for_each_choice(&all, |choice| take(choice.to_vec(), &mut chosen));
         let combinations = chosen.iter().map(|choice| assemble(choice)).collect();
-        (combinations, self_contained, cut_short)
+        (combinations, height, cut_short)
     }
 
-    /// Resolve the conditions of one reading, and say whether the answers
-    /// stand on their own (see [`Tracker::resolve_goal`]).
+    /// Resolve the conditions of one reading, and say how far below the
+    /// promise's goal they went, `None` when they do not stand on their own
+    /// (see [`Tracker::descend`]).
     fn resolve_reading(
         &self,
         reading: Vec<ConditionGoal>,
         state: &mut DescentState,
-    ) -> (Vec<Resolution>, bool) {
-        let mut self_contained = true;
+    ) -> (Vec<Resolution>, Option<usize>) {
+        let mut height = Some(0);
         let mut resolved_conditions = Vec::new();
         for condition in reading {
             match condition {
                 ConditionGoal::Goal(sub_goal) => {
-                    let (resolved, stands_alone) = self.resolve_goal(sub_goal.source(), state);
-                    self_contained &= stands_alone;
+                    let (resolved, child) = self.descend(sub_goal.source(), state);
+                    height = below(height, child);
                     resolved_conditions.push(as_reached_by(resolved, &sub_goal));
                 }
                 // The one match this reading stands on, kept under the
                 // condition as written.
                 ConditionGoal::Gathered(pattern) => {
-                    let (resolved, stands_alone) = self.resolve_gathered(&pattern, state);
-                    self_contained &= stands_alone;
+                    let (resolved, child) = self.resolve_gathered(&pattern, state);
+                    height = below(height, child);
                     resolved_conditions.push(as_reached_by(resolved, &pattern));
                 }
                 ConditionGoal::Unbound(source) => {
@@ -242,12 +245,18 @@ impl crate::Tracker {
                 }
             }
         }
-        (resolved_conditions, self_contained)
+        (resolved_conditions, height)
     }
 
     /// The ways a promise's conditions can be read: by groups of conditions
-    /// that share declared variables (`declared_readings`).
-    pub(super) fn readings(&self, promise: &Behavior, conditions: &[Pattern]) -> Readings {
+    /// that share declared variables (`declared_readings`). The search they
+    /// call on keeps its answers in `memo`.
+    pub(super) fn readings(
+        &self,
+        promise: &Behavior,
+        conditions: &[Pattern],
+        memo: &mut Memo,
+    ) -> Readings {
         if promise.get_for_some().is_empty() {
             // Nothing declared: one reading, each condition as it stands, as
             // before declared variables existed.
@@ -270,7 +279,7 @@ impl crate::Tracker {
                 }],
             };
         }
-        self.declared_readings(conditions, promise.get_for_some())
+        self.declared_readings(conditions, promise.get_for_some(), memo)
     }
 
     /// The readings of conditions holding variables their promise declares.
@@ -285,7 +294,12 @@ impl crate::Tracker {
     /// match of which satisfies it. When no candidate is found for a group
     /// there is one reading, its conditions left as written, so the promise
     /// shows as an offer that cannot be kept.
-    fn declared_readings(&self, conditions: &[Pattern], declared: &[String]) -> Readings {
+    fn declared_readings(
+        &self,
+        conditions: &[Pattern],
+        declared: &[String],
+        memo: &mut Memo,
+    ) -> Readings {
         let uses = |c: &Pattern, v: &str| c.vars().contains(v);
         let shared: Vec<String> = declared
             .iter()
@@ -336,7 +350,7 @@ impl crate::Tracker {
                 .filter(|v| mine.iter().any(|c| uses(c, v)))
                 .cloned()
                 .collect();
-            let (values, cut) = self.candidate_values(&mine, &their_shared);
+            let (values, cut) = self.candidate_values(&mine, &their_shared, memo);
             let mut order: Vec<String> = mine.iter().map(unnamed_text).collect();
             order.sort();
             let readings = if values.is_empty() {
@@ -369,7 +383,12 @@ impl crate::Tracker {
     /// which ones the cap keeps does not depend on the order the conditions
     /// were written in. Only complete readings count towards
     /// `MAX_CONDITION_READINGS`; partial ones have their own, larger cap.
-    fn candidate_values(&self, conditions: &[Pattern], shared: &[String]) -> (Vec<Bindings>, bool) {
+    fn candidate_values(
+        &self,
+        conditions: &[Pattern],
+        shared: &[String],
+        memo: &mut Memo,
+    ) -> (Vec<Bindings>, bool) {
         // A reading's place in line: how many shared variables it still
         // misses, then the conditions as it fills them in, sorted, with any
         // variable still open written the same whatever it is called. None
@@ -391,7 +410,6 @@ impl crate::Tracker {
         let mut seen: BTreeSet<Bindings> = BTreeSet::new();
         let mut todo: BTreeSet<Place> = BTreeSet::new();
         todo.insert(place(Bindings::new()));
-        let mut memo: HashMap<String, Proposals> = HashMap::new();
         let mut cut = false;
         while let Some((missing_count, texts, reading)) = todo.pop_first() {
             if missing_count == 0 {
@@ -413,7 +431,7 @@ impl crate::Tracker {
                     continue;
                 }
                 let goal = condition.substitute(&reading);
-                let (found, _) = self.search(&goal, &mut vec![], &mut memo);
+                let (found, _) = self.search(&goal, &mut vec![], memo);
                 for proposal in found.values {
                     let mut next = reading.clone();
                     let before = next.len();
@@ -438,11 +456,10 @@ impl crate::Tracker {
     /// The concrete behaviors a gathered row could be answered by: every
     /// complete filling-in of its variables the search proposes, in the order
     /// found, each once.
-    fn gathered_names(&self, pattern: &Pattern) -> Vec<String> {
+    fn gathered_names(&self, pattern: &Pattern, memo: &mut Memo) -> Vec<String> {
         let mut names: Vec<String> = vec![];
         let mut seen: BTreeSet<Bindings> = BTreeSet::new();
         let mut todo: std::collections::VecDeque<Bindings> = [Bindings::new()].into();
-        let mut memo: HashMap<String, Proposals> = HashMap::new();
         while let Some(reading) = todo.pop_front() {
             let goal = pattern.substitute(&reading);
             if goal.is_ground() {
@@ -452,7 +469,7 @@ impl crate::Tracker {
                 continue;
             }
             let vars = goal.vars();
-            let (found, _) = self.search(&goal, &mut vec![], &mut memo);
+            let (found, _) = self.search(&goal, &mut vec![], memo);
             for proposal in found.values {
                 let mut next = reading.clone();
                 let before = next.len();
@@ -473,28 +490,36 @@ impl crate::Tracker {
     ///
     /// The row sits on the in-progress stack under its pattern text, so a
     /// loop through it is recorded with that text in it.
-    fn resolve_gathered(&self, pattern: &Pattern, state: &mut DescentState) -> (Resolution, bool) {
+    ///
+    /// Returns its height, `None` when cut short (see [`Tracker::descend`]).
+    fn resolve_gathered(
+        &self,
+        pattern: &Pattern,
+        state: &mut DescentState,
+    ) -> (Resolution, Option<usize>) {
         let text = pattern.source();
         if let Some(at) = state.in_progress.iter().position(|g| g == text) {
             state
                 .loops
                 .insert(rotate_to_first(&state.in_progress[at..]));
-            return (Resolution::new(text), false);
+            return (Resolution::new(text), None);
         }
-        if state.in_progress.len() >= MAX_RESOLVE_DEPTH {
-            return (Resolution::new(text), false);
+        let depth = state.in_progress.len();
+        if depth >= MAX_RESOLVE_DEPTH {
+            return (Resolution::new(text), None);
         }
-        if let Some(known) = state.settled.get(&gathered_key(pattern)) {
-            return (known.clone(), true);
+        let key = gathered_key(pattern);
+        if let Some(known) = state.memo.settled_at(&key, depth) {
+            return (known.answer.clone(), Some(known.height));
         }
         state.in_progress.push(text.clone());
         let plain = Pattern::parse_lossy(text);
         let mut r = Resolution::new(text);
-        let mut self_contained = true;
+        let mut height = Some(0);
         let mut gathered_cut_short = false;
-        for name in self.gathered_names(pattern) {
-            let (resolved, stands_alone) = self.resolve_goal(&name, state);
-            self_contained &= stands_alone;
+        for name in self.gathered_names(pattern, &mut state.memo) {
+            let (resolved, child) = self.descend(&name, state);
+            height = below(height, child);
             // The row stands for each behavior it gathers: if one of those
             // was cut short, so is the row, unless another keeps it.
             gathered_cut_short |= resolved.is_cut_short();
@@ -514,15 +539,21 @@ impl crate::Tracker {
             r = r.with_cut_short();
         }
         state.in_progress.pop();
-        if self_contained {
-            state.settled.insert(gathered_key(pattern), r.clone());
+        if let Some(height) = height {
+            state.memo.settled.insert(
+                key,
+                Stored {
+                    answer: r.clone(),
+                    height,
+                },
+            );
         }
-        (r, self_contained)
+        (r, height)
     }
 }
 
-/// The settled-cache key for a gathered row, kept apart from the concrete
-/// goals the cache otherwise holds. What the row could be answered by
+/// The memo's key for a gathered row, kept apart from the concrete goals
+/// it otherwise holds. What the row could be answered by
 /// depends on which of its parts were filled in (the wording rule reads
 /// them), so those are part of the key.
 fn gathered_key(pattern: &Pattern) -> String {
