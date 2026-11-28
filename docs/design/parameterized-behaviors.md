@@ -351,6 +351,16 @@ ground goal string is a straight win and becomes more valuable once one pattern
 serves many goals. A goal whose subtree was cut short by either guard is *not*
 cached: that answer depends on the path it was reached by.
 
+*Amended (2026-11-28, issue #5).* The cache is no longer per query. It
+belongs to the tracker's resolved view and lasts for as long as the working
+agents stay the same; `Tracker::rebuild` starts a fresh one. Both rules above
+are kept: the key is the ground goal string, and a goal cut short by either
+guard is not cached. One rule is added, because a cache that outlives a call
+could otherwise let the depth cap make an answer depend on what was resolved
+first: a cached answer records how deep its descent went and is reused only
+where a cold descent from the same place would not have reached the cap. See
+`resolved-view.md`.
+
 ### 5.5 `src/lib.rs` — enumeration split
 
 The enumeration APIs become ill-defined once a declaration is not a name. Split

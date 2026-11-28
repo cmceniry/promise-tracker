@@ -546,7 +546,8 @@ command.
   public face, returning `Proposals { values, any }`: the value sets found,
   and the promises that held for any value (`HoldsForAny`). Its stack holds
   canonical goals; an answer not cut short is memoized by canonical text for
-  the length of one call. Empty proposals are dropped.
+  the length of one call (to become the resolved view's memo, with the same
+  rule and its lifetime: `resolved-view.md`). Empty proposals are dropped.
 - The invalid check is `Tracker::unnamable_variables()`, beside
   `non_ground_wants` and `dangling_instance_bases`: for each declared
   variable, the search runs on every condition using it as written (the
