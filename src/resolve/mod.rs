@@ -6,7 +6,7 @@ mod descent;
 mod readings;
 mod search;
 
-pub(crate) use descent::rotate_to_first;
+pub(crate) use descent::{rotate_to_first, DescentState};
 pub use readings::MAX_CONDITION_READINGS;
 pub(crate) use readings::as_reached_by;
 pub use search::{HoldsForAny, Proposals, UnnamableVariable};

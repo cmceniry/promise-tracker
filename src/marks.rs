@@ -33,10 +33,10 @@
 //! ([`crate::trace::Trail::labels`]).
 
 use crate::components::{mark_spans, merge_spans, Pattern};
-use crate::resolve::{Resolution, Spans};
+use crate::resolve::{DescentState, Resolution, Spans};
 use crate::resolve::as_reached_by;
 use crate::Tracker;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// The substituted parts of every behavior name in a tracker, by who needs
 /// it and who promises it.
@@ -130,7 +130,7 @@ impl Marks {
 
         // What resolution filled in on the way down from every want, and
         // from every behavior that is named outright.
-        let mut settled: HashMap<String, Resolution> = HashMap::new();
+        let mut state = DescentState::default();
         let mut walked = Walked::default();
         for agent in &agent_names {
             let mut wants: Vec<Pattern> = tracker.working_agents[*agent]
@@ -142,7 +142,7 @@ impl Marks {
                 if !want.is_ground() {
                     continue;
                 }
-                let (resolved, _) = tracker.resolve_goal(want.source(), &mut vec![], &mut settled);
+                let (resolved, _) = tracker.resolve_goal(want.source(), &mut state);
                 marks.walk(
                     tracker,
                     Some(Holder::Want { agent }),
@@ -157,7 +157,7 @@ impl Marks {
             if !Pattern::parse_lossy(&behavior).is_ground() {
                 continue;
             }
-            let (resolved, _) = tracker.resolve_goal(&behavior, &mut vec![], &mut settled);
+            let (resolved, _) = tracker.resolve_goal(&behavior, &mut state);
             marks.walk(tracker, None, &resolved, &mut walked);
         }
         marks

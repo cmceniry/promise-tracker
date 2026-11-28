@@ -1846,6 +1846,38 @@ provides:
     }
 
     #[test]
+    fn test_resolving_a_goal_on_a_loop_records_the_loop() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("b2").with_conditions(vec![String::from("b1")]),
+        ]));
+        t.add_agent(Agent::build("b").with_provides(vec![
+            Behavior::build("b1").with_conditions(vec![String::from("b2")]),
+        ]));
+
+        // Entered at b2, the loop is still recorded from its first name, and
+        // the answer is the one `resolve` gives, cut short.
+        let mut state = resolve::DescentState::default();
+        let (resolved, stands_alone) = t.resolve_goal("b2", &mut state);
+        assert_eq!(resolved, t.resolve("b2"));
+        assert!(!stands_alone);
+        assert_eq!(
+            state.loops(),
+            vec![vec!["b1".to_string(), "b2".to_string()]]
+        );
+
+        // The depth cap cuts a goal short too, but it is not a loop.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("grower").with_provides(vec![
+            Behavior::build("{{x}}").with_conditions(vec![String::from("{{x}}x")]),
+        ]));
+        let mut state = resolve::DescentState::default();
+        let (_, stands_alone) = t.resolve_goal("a", &mut state);
+        assert!(!stands_alone);
+        assert!(state.loops().is_empty());
+    }
+
+    #[test]
     fn test_resolve_terminates_on_an_ever_growing_goal() {
         let mut t = Tracker::new();
         // `{{x}}` can be kept only if `{{x}}x` can, which names something one
@@ -2509,6 +2541,45 @@ provides:
         assert_eq!(
             t.dependency_cycles(),
             vec![vec!["a is ready".to_string(), "{{x}} is ready".to_string()]]
+        );
+    }
+
+    #[test]
+    fn test_resolving_a_loop_through_a_gathered_row_records_the_pattern() {
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("a").with_provides(vec![Behavior::build("a is ready")
+                .with_for_some(vec!["x".into()])
+                .with_conditions(vec![String::from("{{x}} is ready")])]),
+        );
+
+        // The row sits on the loop under the condition as written.
+        let mut state = resolve::DescentState::default();
+        let (resolved, stands_alone) = t.resolve_goal("a is ready", &mut state);
+        assert_eq!(resolved, t.resolve("a is ready"));
+        assert!(!stands_alone);
+        assert_eq!(
+            state.loops(),
+            vec![vec!["a is ready".to_string(), "{{x}} is ready".to_string()]]
+        );
+
+        // The same row met again below itself closes a loop at the row's own
+        // guard: through b, the row comes back around to its own text.
+        t.add_agent(
+            Agent::build("b").with_provides(vec![Behavior::build("b is ready")
+                .with_for_some(vec!["x".into()])
+                .with_conditions(vec![String::from("{{x}} is ready")])]),
+        );
+        let mut state = resolve::DescentState::default();
+        let (resolved, stands_alone) = t.resolve_goal("a is ready", &mut state);
+        assert_eq!(resolved, t.resolve("a is ready"));
+        assert!(!stands_alone);
+        assert_eq!(
+            state.loops(),
+            vec![
+                vec!["a is ready".to_string(), "{{x}} is ready".to_string()],
+                vec!["b is ready".to_string(), "{{x}} is ready".to_string()],
+            ]
         );
     }
 

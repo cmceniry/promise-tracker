@@ -1,5 +1,4 @@
-use super::descent::MAX_RESOLVE_DEPTH;
-use super::descent::rotate_to_first;
+use super::descent::{rotate_to_first, DescentState, MAX_RESOLVE_DEPTH};
 use super::search::Proposals;
 use super::Resolution;
 use crate::components::{self, Behavior, Bindings, Pattern};
@@ -78,9 +77,9 @@ impl crate::Tracker {
     /// resolution reads them.
     pub fn resolve_conditions(&self, promise: &Behavior) -> Vec<Vec<Resolution>> {
         let patterns = promise.get_condition_patterns();
-        let mut settled: HashMap<String, Resolution> = HashMap::new();
+        let mut state = DescentState::default();
         let readings = self.readings(promise, patterns);
-        self.resolve_readings(readings, patterns.len(), &mut vec![], &mut settled)
+        self.resolve_readings(readings, patterns.len(), &mut state)
             .0
     }
 
@@ -109,8 +108,7 @@ impl crate::Tracker {
         &self,
         readings: Readings,
         count: usize,
-        in_progress: &mut Vec<String>,
-        settled: &mut HashMap<String, Resolution>,
+        state: &mut DescentState,
     ) -> (Vec<Vec<Resolution>>, bool, bool) {
         let mut self_contained = true;
         // Each group's resolved readings, those that hold first; how many
@@ -129,7 +127,7 @@ impl crate::Tracker {
             let mut held = vec![];
             let mut not_held = vec![];
             for reading in group.readings {
-                let (resolved, stands_alone) = self.resolve_reading(reading, in_progress, settled);
+                let (resolved, stands_alone) = self.resolve_reading(reading, state);
                 self_contained &= stands_alone;
                 if resolved.iter().all(|c| c.is_satisfied()) {
                     held.push(resolved);
@@ -219,24 +217,21 @@ impl crate::Tracker {
     fn resolve_reading(
         &self,
         reading: Vec<ConditionGoal>,
-        in_progress: &mut Vec<String>,
-        settled: &mut HashMap<String, Resolution>,
+        state: &mut DescentState,
     ) -> (Vec<Resolution>, bool) {
         let mut self_contained = true;
         let mut resolved_conditions = Vec::new();
         for condition in reading {
             match condition {
                 ConditionGoal::Goal(sub_goal) => {
-                    let (resolved, stands_alone) =
-                        self.resolve_goal(sub_goal.source(), in_progress, settled);
+                    let (resolved, stands_alone) = self.resolve_goal(sub_goal.source(), state);
                     self_contained &= stands_alone;
                     resolved_conditions.push(as_reached_by(resolved, &sub_goal));
                 }
                 // The one match this reading stands on, kept under the
                 // condition as written.
                 ConditionGoal::Gathered(pattern) => {
-                    let (resolved, stands_alone) =
-                        self.resolve_gathered(&pattern, in_progress, settled);
+                    let (resolved, stands_alone) = self.resolve_gathered(&pattern, state);
                     self_contained &= stands_alone;
                     resolved_conditions.push(as_reached_by(resolved, &pattern));
                 }
@@ -475,26 +470,30 @@ impl crate::Tracker {
     /// naming the behavior it keeps. Cached by the pattern text, like a
     /// concrete goal; what depends on how it was reached is put on by
     /// [`as_reached_by`].
-    fn resolve_gathered(
-        &self,
-        pattern: &Pattern,
-        in_progress: &mut Vec<String>,
-        settled: &mut HashMap<String, Resolution>,
-    ) -> (Resolution, bool) {
+    ///
+    /// The row sits on the in-progress stack under its pattern text, so a
+    /// loop through it is recorded with that text in it.
+    fn resolve_gathered(&self, pattern: &Pattern, state: &mut DescentState) -> (Resolution, bool) {
         let text = pattern.source();
-        if in_progress.iter().any(|g| g == text) || in_progress.len() >= MAX_RESOLVE_DEPTH {
+        if let Some(at) = state.in_progress.iter().position(|g| g == text) {
+            state
+                .loops
+                .insert(rotate_to_first(&state.in_progress[at..]));
             return (Resolution::new(text), false);
         }
-        if let Some(known) = settled.get(&gathered_key(pattern)) {
+        if state.in_progress.len() >= MAX_RESOLVE_DEPTH {
+            return (Resolution::new(text), false);
+        }
+        if let Some(known) = state.settled.get(&gathered_key(pattern)) {
             return (known.clone(), true);
         }
-        in_progress.push(text.clone());
+        state.in_progress.push(text.clone());
         let plain = Pattern::parse_lossy(text);
         let mut r = Resolution::new(text);
         let mut self_contained = true;
         let mut gathered_cut_short = false;
         for name in self.gathered_names(pattern) {
-            let (resolved, stands_alone) = self.resolve_goal(&name, in_progress, settled);
+            let (resolved, stands_alone) = self.resolve_goal(&name, state);
             self_contained &= stands_alone;
             // The row stands for each behavior it gathers: if one of those
             // was cut short, so is the row, unless another keeps it.
@@ -514,45 +513,11 @@ impl crate::Tracker {
         if gathered_cut_short && !r.is_satisfied() {
             r = r.with_cut_short();
         }
-        in_progress.pop();
+        state.in_progress.pop();
         if self_contained {
-            settled.insert(gathered_key(pattern), r.clone());
+            state.settled.insert(gathered_key(pattern), r.clone());
         }
         (r, self_contained)
-    }
-
-    /// [`Tracker::walk_for_cycles`] through a gathered row: it depends on
-    /// every behavior it could be answered by, and sits on the loop under its
-    /// pattern text.
-    pub(super) fn walk_gathered(
-        &self,
-        pattern: &Pattern,
-        in_progress: &mut Vec<String>,
-        clean: &mut HashSet<String>,
-        found: &mut BTreeSet<Vec<String>>,
-    ) -> bool {
-        let text = pattern.source();
-        if let Some(at) = in_progress.iter().position(|g| g == text) {
-            found.insert(rotate_to_first(&in_progress[at..]));
-            return false;
-        }
-        if in_progress.len() >= MAX_RESOLVE_DEPTH {
-            return false;
-        }
-        let key = gathered_key(pattern);
-        if clean.contains(&key) {
-            return true;
-        }
-        in_progress.push(text.clone());
-        let mut complete = true;
-        for name in self.gathered_names(pattern) {
-            complete &= self.walk_for_cycles(&name, in_progress, clean, found);
-        }
-        in_progress.pop();
-        if complete {
-            clean.insert(key);
-        }
-        complete
     }
 }
 

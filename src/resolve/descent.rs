@@ -1,7 +1,7 @@
-use super::readings::{as_reached_by, ConditionGoal};
+use super::readings::as_reached_by;
 use super::{Offer, Resolution};
 use crate::components::Pattern;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 /// How deep a chain of conditions may go before resolution stops descending.
 /// The cycle guard catches a goal that comes back around to itself; this
@@ -14,10 +14,8 @@ impl crate::Tracker {
     // - satisfied conditions will result in an Offer
     // - unsatisfied conditions will result in an Resolution
     pub fn resolve(&self, behavior_name: &str) -> Resolution {
-        let mut in_progress: Vec<String> = vec![];
-        let mut settled: HashMap<String, Resolution> = HashMap::new();
-        self.resolve_goal(behavior_name, &mut in_progress, &mut settled)
-            .0
+        let mut state = DescentState::default();
+        self.resolve_goal(behavior_name, &mut state).0
     }
 
     /// [`Tracker::resolve`] for a want as `agent` declares it, so that the
@@ -73,86 +71,19 @@ impl crate::Tracker {
     /// order so that the same loop reached from two different goals is
     /// recognized as one. The loop closes back on its first entry: `["b1",
     /// "b2"]` is b1 depending on b2 depending on b1.
+    ///
+    /// The loops are the ones the descent records as it meets them: every
+    /// working behavior is resolved, in sort order, with one shared
+    /// [`DescentState`], and what it recorded is read back.
     pub fn dependency_cycles(&self) -> Vec<Vec<String>> {
         let mut roots: Vec<String> = self.get_working_behaviors().into_iter().collect();
         roots.sort();
 
-        let mut found: BTreeSet<Vec<String>> = BTreeSet::new();
-        // Goals whose dependencies have been walked all the way down without
-        // being cut short, and so need not be walked again from another root.
-        let mut clean: HashSet<String> = HashSet::new();
+        let mut state = DescentState::default();
         for root in &roots {
-            let mut in_progress: Vec<String> = vec![];
-            self.walk_for_cycles(root, &mut in_progress, &mut clean, &mut found);
+            self.resolve_goal(root, &mut state);
         }
-        found.into_iter().collect()
-    }
-
-    /// The same descent [`Tracker::resolve_goal`] makes, keeping the loops
-    /// rather than the offers.
-    ///
-    /// Returns whether the goal's dependencies were walked in full. A goal that
-    /// was cut short — by the loop it sits on, or by the depth cap — is not
-    /// recorded as clean, because what it reached depends on the path it was
-    /// reached by.
-    pub(super) fn walk_for_cycles(
-        &self,
-        goal: &str,
-        in_progress: &mut Vec<String>,
-        clean: &mut HashSet<String>,
-        found: &mut BTreeSet<Vec<String>>,
-    ) -> bool {
-        if let Some(at) = in_progress.iter().position(|g| g == goal) {
-            found.insert(rotate_to_first(&in_progress[at..]));
-            return false;
-        }
-        if in_progress.len() >= MAX_RESOLVE_DEPTH {
-            return false;
-        }
-        if clean.contains(goal) {
-            return true;
-        }
-
-        in_progress.push(goal.to_string());
-        let mut complete = true;
-
-        let mut agent_names: Vec<&String> = self.working_agents.keys().collect();
-        agent_names.sort();
-        for agent_name in agent_names {
-            let Some(variants) = self.working_agents.get(agent_name) else {
-                continue;
-            };
-            for variant_agent in variants {
-                for (behavior, bindings) in variant_agent.get_matching_provides(goal) {
-                    let conditions: Vec<Pattern> = behavior
-                        .get_condition_patterns()
-                        .iter()
-                        .map(|c| c.substitute(&bindings))
-                        .collect();
-                    let readings = self.readings(&behavior, &conditions);
-                    for condition in readings.groups.into_iter().flat_map(|g| g.readings).flatten() {
-                        {
-                            let sub_goal = match condition {
-                                ConditionGoal::Goal(sub_goal) => sub_goal.source().clone(),
-                                ConditionGoal::Gathered(pattern) => {
-                                    complete &=
-                                        self.walk_gathered(&pattern, in_progress, clean, found);
-                                    continue;
-                                }
-                                ConditionGoal::Unbound(_) => continue,
-                            };
-                            complete &= self.walk_for_cycles(&sub_goal, in_progress, clean, found);
-                        }
-                    }
-                }
-            }
-        }
-
-        in_progress.pop();
-        if complete {
-            clean.insert(goal.to_string());
-        }
-        complete
+        state.loops.into_iter().collect()
     }
 
     /// Resolve one concrete goal.
@@ -166,24 +97,25 @@ impl crate::Tracker {
     /// false when the subtree was cut short by the cycle guard or the depth cap,
     /// because such an answer depends on the path it was reached by and must not
     /// be reused for the same goal elsewhere.
-    pub(crate) fn resolve_goal(
-        &self,
-        goal: &str,
-        in_progress: &mut Vec<String>,
-        settled: &mut HashMap<String, Resolution>,
-    ) -> (Resolution, bool) {
+    ///
+    /// A goal found on the in-progress stack closes a loop, which is recorded
+    /// in `state` ([`DescentState`]) as it is met.
+    pub(crate) fn resolve_goal(&self, goal: &str, state: &mut DescentState) -> (Resolution, bool) {
         // A promise that depends on itself, however far around, keeps nothing.
-        if in_progress.iter().any(|g| g == goal) {
+        if let Some(at) = state.in_progress.iter().position(|g| g == goal) {
+            state
+                .loops
+                .insert(rotate_to_first(&state.in_progress[at..]));
             return (Resolution::new(goal), false);
         }
-        if in_progress.len() >= MAX_RESOLVE_DEPTH {
+        if state.in_progress.len() >= MAX_RESOLVE_DEPTH {
             return (Resolution::new(goal), false);
         }
-        if let Some(known) = settled.get(goal) {
+        if let Some(known) = state.settled.get(goal) {
             return (known.clone(), true);
         }
 
-        in_progress.push(goal.to_string());
+        state.in_progress.push(goal.to_string());
         let mut r = Resolution::new(goal);
         let mut self_contained = true;
         // Some promise's answer is uncertain because of the cap.
@@ -221,7 +153,7 @@ impl crate::Tracker {
                         .collect();
                     let readings = self.readings(&behavior, &conditions);
                     let (combinations, stands_alone, cut_short) =
-                        self.resolve_readings(readings, conditions.len(), in_progress, settled);
+                        self.resolve_readings(readings, conditions.len(), state);
                     self_contained &= stands_alone;
                     promise_cut_short |= cut_short;
                     for resolved_conditions in combinations {
@@ -247,11 +179,34 @@ impl crate::Tracker {
         if promise_cut_short && !r.is_satisfied() {
             r = r.with_cut_short();
         }
-        in_progress.pop();
+        state.in_progress.pop();
         if self_contained {
-            settled.insert(goal.to_string(), r.clone());
+            state.settled.insert(goal.to_string(), r.clone());
         }
         (r, self_contained)
+    }
+}
+
+/// What one descent carries from goal to goal: the goals it is in the middle
+/// of, the answers it has settled, and the loops it has met.
+#[derive(Default)]
+pub(crate) struct DescentState {
+    /// The goals (and gathered rows, by pattern text) on the way down to the
+    /// one being resolved, outermost first.
+    pub(super) in_progress: Vec<String>,
+    /// Answers that stand on their own, by goal text; gathered rows under
+    /// their own key (`gathered_key`).
+    pub(super) settled: HashMap<String, Resolution>,
+    /// Every loop met at a cycle guard, each rotated to its first name in sort
+    /// order ([`rotate_to_first`]), so each is held once.
+    pub(super) loops: BTreeSet<Vec<String>>,
+}
+
+impl DescentState {
+    /// The loops recorded so far, in sort order.
+    #[cfg(test)]
+    pub(crate) fn loops(&self) -> Vec<Vec<String>> {
+        self.loops.iter().cloned().collect()
     }
 }
 

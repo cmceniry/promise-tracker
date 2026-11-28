@@ -505,7 +505,8 @@ command.
   binder readings (`condition_readings`, `ConditionGoal::Chosen`), the
   open-want cases in `Agent::has_ground_behavior` and `src/query.rs`, and
   the CLI's "parameterized promises are not considered" note are gone.
-- `src/resolve/`: `resolve_goal` and `walk_for_cycles` (`descent.rs`) read a
+- `src/resolve/`: `resolve_goal` (`descent.rs`), which also records the
+  loops `dependency_cycles` reports as it meets them, reads a
   promise's conditions through `Tracker::readings(promise, conditions)`
   (`readings.rs`, as are `resolve_readings`, `resolve_gathered` and
   `candidate_values`; the candidate search, `Tracker::search`, is in
@@ -542,9 +543,9 @@ command.
   `Offer::answering(name)` and what the row's variables matched
   (`with_matched`). It is cached in `settled` under the pattern text, kept
   apart from concrete goals, and sits on the in-progress stack under that
-  text, so a loop through it is reported by `dependency_cycles` with the
-  pattern in it. `as_reached_by` re-marks any non-ground row with what its
-  variables matched in each behavior kept.
+  text, so a loop through it is recorded, and reported by
+  `dependency_cycles`, with the pattern in it. `as_reached_by` re-marks any
+  non-ground row with what its variables matched in each behavior kept.
 - `Tracker::search` is the candidate search, `Tracker::propose(goal)` its
   public face, returning `Proposals { values, any }`: the value sets found,
   and the promises that held for any value (`HoldsForAny`). Its stack holds
