@@ -2,6 +2,15 @@ use crate::components::{mark_spans, merge_spans};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 
+mod descent;
+mod readings;
+mod search;
+
+pub(crate) use descent::rotate_to_first;
+pub use readings::MAX_CONDITION_READINGS;
+pub(crate) use readings::as_reached_by;
+pub use search::{HoldsForAny, Proposals, UnnamableVariable};
+
 /// Byte ranges of a behavior name that a substitution filled in. Only ever
 /// used to draw the name with those values wrapped in `<>`.
 pub type Spans = Vec<(usize, usize)>;

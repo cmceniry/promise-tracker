@@ -25,7 +25,7 @@ what it did before.
 ## The rule
 
 One implementation, `Resolution::without_unneeded_alternatives` in
-`src/resolve.rs`. At every node of the resolution tree:
+`src/resolve/mod.rs`. At every node of the resolution tree:
 
 1. If the behavior is satisfied (it has a satisfying offer), its
    unsatisfying offers are dropped, each with its whole condition subtree.
@@ -150,7 +150,7 @@ are not in the graph, so nothing is left pointing at a removed node. The
 
 ## Tests
 
-Inline, beside the code: `src/resolve.rs` (the rule), `src/lib.rs`
+Inline, beside the code: `src/resolve/mod.rs` (the rule), `src/lib.rs`
 (tracker-level: nested alternative under an unsatisfied want, open-variable
 candidates, a cycle), `src/promise_graph.rs` (shared sub-chain, lone agents),
 `src/trace.rs`, `src/query.rs`, `cli/src/check_unsatisfied.rs` (including the

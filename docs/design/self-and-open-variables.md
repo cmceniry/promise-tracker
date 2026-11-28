@@ -286,7 +286,7 @@ As built:
   substituted. `Tracker::marked_want(agent, want)` looks at the agent's wants
   only and always returns text; it is what headings use.
 - `Resolution` and `Offer` carry the spans resolution filled in
-  (`src/resolve.rs`): a resolution, the parts of its name the needing side
+  (`src/resolve/mod.rs`): a resolution, the parts of its name the needing side
   substituted; an offer, the parts of the behavior it keeps that its promise
   names through a variable, and under a gathered row the parts the row
   filled in or matched. They are set in `Tracker::resolve_goal` and
@@ -505,8 +505,11 @@ command.
   binder readings (`condition_readings`, `ConditionGoal::Chosen`), the
   open-want cases in `Agent::has_ground_behavior` and `src/query.rs`, and
   the CLI's "parameterized promises are not considered" note are gone.
-- `src/lib.rs`: `resolve_goal` and `walk_for_cycles` read a promise's
-  conditions through `Tracker::readings(promise, conditions)`, which is
+- `src/resolve/`: `resolve_goal` and `walk_for_cycles` (`descent.rs`) read a
+  promise's conditions through `Tracker::readings(promise, conditions)`
+  (`readings.rs`, as are `resolve_readings`, `resolve_gathered` and
+  `candidate_values`; the candidate search, `Tracker::search`, is in
+  `search.rs`), which is
   `declared_readings`: the shared variables are
   those two or more conditions use, and they tie conditions into groups
   (union-find), each with its own readings. `candidate_values` pools what

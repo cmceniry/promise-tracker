@@ -46,11 +46,15 @@ just build-wasm       # Build legacy WASM package
 ## Key Components
 
 ### Core Library (`src/`)
-- `lib.rs` - Main `Tracker` struct for managing agents and resolution
+- `lib.rs` - The `Tracker` struct: loading contracts, assembling the working
+  agents, the accessors over them and the whole-contract validation checks
 - `components/pattern.rs` - Parameterized names: `match_ground` (a pattern
   against a concrete name) and `unify` (two-sided, for declared variables,
   with the "wording must correspond" rule in one private type)
-- `resolve.rs` - Resolution logic (who provides what).
+- `resolve/` - Resolution logic (who provides what). `mod.rs` holds the result
+  types (`Resolution`, `Offer`) and the text printers, `descent.rs` the descent
+  (`resolve`, `resolve_goal`, cycles), `readings.rs` a promise's conditions
+  read as groups of readings, `search.rs` the candidate search (`propose`).
   `Resolution::without_unneeded_alternatives` is the one rule behind the
   "Fold: Unneeded alternatives" display option (`--fold-alternatives`): at
   every depth, a behavior that is kept loses its offers that are not kept,

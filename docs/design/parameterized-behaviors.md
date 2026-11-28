@@ -16,7 +16,7 @@ out of `SuperAgent` where it currently hides.
 
 ## 1. Problem
 
-A behavior's identity is its name, globally. `Tracker::resolve()` (`src/lib.rs:194`)
+A behavior's identity is its name, globally. `Tracker::resolve()` (`src/resolve/descent.rs`)
 walks every working agent, string-compares `behavior_name`, and recurses into
 `Behavior::get_conditions()` — also plain strings. Nothing about a promise is
 scoped to who is receiving it.
@@ -321,7 +321,7 @@ declaration order fixes it.
 `Agent::make_instance` (`src/components/agent.rs:255`) gains a `Bindings`
 argument and moves its logic behind `Instance::materialize` — see §6.
 
-### 5.4 `src/lib.rs` — resolution
+### 5.4 `src/resolve/` — resolution
 
 ```rust
 for (behavior, bindings) in variant_agent.get_matching_provides(goal) {

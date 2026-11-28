@@ -34,7 +34,8 @@
 
 use crate::components::{mark_spans, merge_spans, Pattern};
 use crate::resolve::{Resolution, Spans};
-use crate::{as_reached_by, Tracker};
+use crate::resolve::as_reached_by;
+use crate::Tracker;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The substituted parts of every behavior name in a tracker, by who needs
