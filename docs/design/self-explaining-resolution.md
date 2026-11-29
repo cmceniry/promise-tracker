@@ -1,8 +1,8 @@
 # A resolution that explains itself
 
-**Status**: Decided in issue #11. #12 (the promise behind an offer) and
-#14 (the behavior an offer keeps) are implemented; #13 (the reason behind a
-gap) is to come
+**Status**: Decided in issue #11. #12 (the promise behind an offer), #13
+(the reason behind a gap) and #14 (the behavior an offer keeps) are
+implemented
 **Date**: 2026-11-28
 
 ## Goal
@@ -54,23 +54,28 @@ Two identical declarations of one agent are one promise.
 
 | `Gap` | The goal has no offers because |
 |---|---|
-| `Unpromised` | no promise matches it |
-| `Loop` | it, or the gathered row, was already in progress: the cycle guard |
-| `TooDeep` | the chain reached the depth cap |
-| `WorkLimit` | the question was out of work and the descent was refused |
-| `Unfound { variables, holds_for_any }` | it is a condition still holding declared variables, and nothing names a value for `variables`; `holds_for_any` lists the promises that answered them while holding for any value |
-| `Waiting` | it is a condition whose variables are each named somewhere, but it shares one with a sibling condition that is `Unfound`, so no reading was completed |
+| `Unpromised` | no promise matches it (at the depth cap too); or it is a gathered row whose first name no promise matches |
+| `Loop` | it, or the gathered row, was already in progress: the cycle guard (a row only when something names it) |
+| `TooDeep` | the chain reached the depth cap, and some promise matches it (a row only when something names it) |
+| `WorkLimit` | the question ran out of work before anything kept it: the descent was refused, or stopped with no offer made; the resolution is marked over the work limit |
+| `Unfound { variables, holds_for_any }` | it is a condition still holding variables, and nothing names a value for `variables`; `holds_for_any` lists the promises that answered them while holding for any value |
+| `Waiting` | it is a condition whose variables are each named somewhere, no reading filled them in, and a sibling condition of the same offer is `Unfound` |
 
 - `None` when the resolution has offers, was built by hand, or was read
   back from JSON.
-- Resolution decides between `Waiting` and `Unfound` itself. It has which
-  conditions share a variable, and the search's answer. A condition that
-  shares a variable, is named in full, and has no `Unfound` sibling is
-  `Unfound` for all its variables, with no holders: no set of values fills
-  them together.
-- A gathered row for which names were found, none of which made an offer,
-  takes the reason its names met: `Loop`, `TooDeep` or `WorkLimit`. A row
-  named in part only is `Unfound` for all its variables.
+- Resolution decides between `Waiting` and `Unfound` itself, offer by
+  offer, once the offer's conditions are put together: it has the search's
+  answer for each condition and the offer's other conditions. A condition
+  named in full with no `Unfound` sibling is `Unfound` for all its
+  variables, with no holders: no set of values fills them together.
+- A gathered row for which no name is found is `Unfound`, wherever it is
+  met, at the cycle guard and the depth cap too: for the variables its
+  search names no value for, with the holders, or, when each is named
+  somewhere but no set of values fills them together, for all its
+  variables with no holders. A row for which names were found, none of
+  which made an offer, takes the reason its first name met.
+- A resolution with no offers that ends marked over the work limit is
+  `WorkLimit`, whatever else was known.
 
 Considered and dropped: a bare kind, without the variables and the holders.
 `src/query.rs` would still run the candidate search for the detail, and the
@@ -82,7 +87,7 @@ Neither mark is a reason for having no offers. `cut_short` sits on a goal
 that has offers, none kept, where the reading cap left something untried.
 `over_work_limit` sits on a goal the limit refused, and also on a goal with
 failing offers whose question ran out. Both stay exactly as they are. A goal
-the limit refused has the mark and `Gap::WorkLimit`, set together.
+with no offers that has the mark has `Gap::WorkLimit`, set together.
 
 Considered and dropped: one status in place of the two marks and the reason.
 It would change the serialized `cut_short` and `over_work_limit`.
@@ -101,14 +106,14 @@ The promise and the reason are treated like `bound`:
 - **Not serialized** (`#[serde(skip)]`). What `wpt` hands to JavaScript is
   byte for byte what it was. Nothing outside the process reads either fact.
 
-Both depend only on the goal and the working agents, never on how the goal
-was reached, so the memo stores them with the answer. `Loop` and `TooDeep`
-sit only in answers that are never stored.
+Both depend only on what the memo keys an answer by (a goal's text; a
+gathered row's text and the parts filled in) and on the working agents, so
+the memo stores them with the answer. `Loop` and `TooDeep` sit only in
+answers that are never stored.
 
 ## Where each cause in the unsatisfied report comes from
 
-Once #13 is done, `leaf_causes` maps a reason to a `CauseKind` and decides
-nothing else.
+`leaf_causes` maps a reason to a `CauseKind` and decides nothing else.
 
 | `CauseKind` | Read from |
 |---|---|
@@ -117,11 +122,13 @@ nothing else.
 | `Unfound { variables, holds_for_any }` | `Gap::Unfound`, field for field |
 | `CutShort` | `Resolution::is_cut_short`, as today |
 | `WorkLimit` | `Resolution::is_over_work_limit` on the want, as today |
-| no cause | `Gap::Waiting` (its sibling is the cause) and `Gap::WorkLimit` (never descended; the want says so) |
+| no cause | `Gap::Waiting` (its sibling is the cause) and `Gap::WorkLimit` (not resolved in full; the want says so) |
+| no cause | no gap: a tree resolution did not make |
 
-What the report prints does not change. `Loop` and `TooDeep` are both
-printed as a cycle, as before; telling them apart in print would be a new
-decision.
+`Loop` and `TooDeep` are both printed as a cycle, as before; telling them
+apart in print would be a new decision. What the report prints changed only
+in the three corner cases listed under "The reason behind a gap, as
+implemented".
 
 ## The behavior an offer keeps
 
@@ -205,3 +212,78 @@ records what resolution reached, so two things are no longer marked:
 - what a parameterized promise "kept" by matching a gathered row's pattern
   text (`{{doc}} shows usage` with `x = {{doc}}`). The offers under a row
   are left to the walk of the concrete behavior each keeps.
+
+## The reason behind a gap, as implemented
+
+Issue #13. `Gap` is public (`promise_tracker::resolve::Gap`), and
+`Resolution` holds it in a field that is `#[serde(skip)]` and left out of
+the hand-written `PartialEq` and `Debug`. Only `resolve` sets it, and the
+crate's tests (`with_gap`). A resolution with offers never carries one.
+
+**Where each is set.**
+
+| Where | Reason |
+|---|---|
+| `descend` and `resolve_gathered`, refused at the work limit | `WorkLimit`, with the mark |
+| `descend`, already in progress | `Loop` |
+| `descend` at the depth cap | `Unpromised` when no promise of any working agent matches the goal, else `TooDeep`; not descended, not stored |
+| `resolve_gathered`, already in progress or at the depth cap | the row's own `Unfound` when its search, with its own parts filled in, finds no name; else `Loop` or `TooDeep`; not descended, not stored |
+| `descend`, finished with no offers | `Unpromised` when no promise matched, else `WorkLimit` |
+| `resolve_gathered`, no name found | `Unfound`, from the row's own search (the one `gathered_names` starts from) |
+| `resolve_gathered`, names found, none made an offer | the reason of the first name descended |
+| `DescentState::finish`, an answer with no offers marked over the work limit | `WorkLimit`, replacing any other |
+| a condition left holding a variable (`ConditionGoal::Unbound`) | when the readings are built: `Unfound` for the variables its search names no value for, with the holders; named in full, left to its offer |
+| `resolve_readings`, each offer's conditions once put together | a condition named in full: `Waiting` beside an `Unfound` sibling, else `Unfound` for all its variables, no holders |
+
+The readings are built only while the question still has work: `descend`
+passes over a promise with conditions once the question has run out, and
+`Resolved::conditions` starts a question of its own. So no search runs after
+the work runs out. The search at a row's guards cannot either: a row is
+refused first, and a row not refused begins before the question ran out.
+"Named in full" is private to `resolve`, and settled before any resolution
+leaves it.
+
+The guard that stops a row compares its text only, while a row's memo key
+and search read its text and the parts filled in. The same text reached
+two ways (written out by hand, and filled in through `{{!self}}`) is two
+questions, and one can stop the other at the guard. For a row nothing can
+name, the reason is still the row's own `Unfound`, decided by its own
+search, whatever was asked first. A row that has names and is stopped this
+way is `Loop`, and whether it is stopped at all depends on what was in
+progress above it: asked on its own it has offers. That was so before the
+reasons were added (the tree itself differs, not only the reason), and it
+is left as it is here.
+
+"Some promise matched but there is no offer" happens only once the question
+has run out: until then every group of readings has at least one, so every
+promise with conditions makes at least one offer. A goal no promise matches
+descends into nothing and so cannot run out, and is never marked.
+
+What the memo stores keeps its reason: it depends only on the memo's key
+(a goal's text; a gathered row's text and the parts filled in) and the
+working agents. `Loop` and `TooDeep` sit only in answers cut short, which
+are never stored, and so does `WorkLimit` (a question that ran out stores
+nothing above the refusal). `as_reached_by`, `without_unneeded_alternatives`,
+`want()` and `wants()` keep it.
+
+**What changed in the unsatisfied report.** Before, `src/query.rs` asked
+`has_provider` and ran the candidate search again by condition name. The
+reason resolution gives differs from that in three corner cases:
+
+1. A gathered row whose names are found only in two steps (one variable,
+   then another), each cut by a loop: a cycle (it was "no value found" for
+   all its variables).
+2. A gathered row with names, the first of which nobody promises (the
+   wording-rule edge): that name's own reason (it was a cycle).
+3. An invalid contract with a condition variable neither in the promise's
+   name nor in `forSome`, named in full: "no value found" for all its
+   variables, or no cause beside a sibling that is `Unfound` (it was a
+   cycle, or "no value found").
+
+Three rules keep the rest as it was: a goal nobody promises is
+`Unpromised` at the depth cap too; a row nothing names is `Unfound` at its
+guards too; and anything with no offers marked over the work limit is
+`WorkLimit` (a row whose first name met a loop and which then ran out of
+work is not a cause). Everything else printed, compared or
+serialized is unchanged. `Tracker::has_provider` remains, public, with no
+caller outside the tests.

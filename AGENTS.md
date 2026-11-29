@@ -82,13 +82,16 @@ just build-wasm       # Build legacy WASM package
   every depth, a behavior that is kept loses its offers that are not kept,
   each with everything it rests on; a behavior nobody keeps keeps them all.
   Display only (see `docs/design/fold-alternatives.md`).
-  `Offer::promise()` is the declaration that made an offer (in-process
-  only; see `docs/design/self-explaining-resolution.md`)
+  `Offer::promise()` is the declaration that made an offer, and
+  `Resolution::gap()` why a goal has no offers (`Gap`: unpromised, loop,
+  too deep, work limit, unfound, waiting), set where resolution decides it
+  (in-process only; see `docs/design/self-explaining-resolution.md`)
 - `query.rs` - Inventory queries as data: an agent's provides, a behavior's
-  providers/consumers, unsatisfied wants with leaf causes (a condition still
-  holding a declared variable is `CauseKind::Unfound`, naming the variable
-  and any promise that only held for any value; a want that stopped at the
-  work limit gets `CauseKind::WorkLimit` first, and a goal the limit refused
+  providers/consumers, unsatisfied wants with leaf causes (each read from
+  the empty resolution's `gap()`, nothing worked out again: a condition
+  still holding a variable is `CauseKind::Unfound`, naming the variable and
+  any promise that only held for any value; a want that stopped at the
+  work limit gets `CauseKind::WorkLimit` first, and a goal the limit stopped
   is not a cause), unused promises. A promise's conditions are judged by
   its own offers in the resolution of the behavior it keeps (resolved
   apart only when that question ran out of work before reading it in full).

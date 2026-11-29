@@ -1,6 +1,6 @@
 use super::search::Proposals;
 use super::view::ResolvedWant;
-use super::{Offer, Resolution};
+use super::{Gap, Offer, Resolution};
 use crate::components::Pattern;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 /// The cycle guard catches a goal that comes back around to itself; this
 /// catches a chain that keeps naming something new, which a parameterized
 /// condition can do indefinitely.
-pub(super) const MAX_RESOLVE_DEPTH: usize = 64;
+pub(crate) const MAX_RESOLVE_DEPTH: usize = 64;
 
 /// How many descents one question (one goal or want, asked from an empty
 /// stack) may finish without their answer being stored. A goal on a loop,
@@ -116,18 +116,29 @@ impl crate::Tracker {
         // the memo above all, so that a question runs out at the same place
         // whatever the memo already holds.
         if state.refuses() {
-            return (Resolution::new(goal).with_over_work_limit(), None);
+            return (refused(goal), None);
         }
         // A promise that depends on itself, however far around, keeps nothing.
         if let Some(at) = state.in_progress.iter().position(|g| g == goal) {
             state
                 .loops
                 .insert(rotate_to_first(&state.in_progress[at..]));
-            return (Resolution::new(goal), None);
+            return (Resolution::new(goal).with_gap(Gap::Loop), None);
         }
         let depth = state.in_progress.len();
         if depth >= MAX_RESOLVE_DEPTH {
-            return (Resolution::new(goal), None);
+            // Not descended. A goal nobody promises is that at any depth.
+            let promised = self.each_working_agent().any(|(_, variants)| {
+                variants
+                    .iter()
+                    .any(|v| v.provides().iter().any(|b| b.match_goal(goal).is_some()))
+            });
+            let gap = if promised {
+                Gap::TooDeep
+            } else {
+                Gap::Unpromised
+            };
+            return (Resolution::new(goal).with_gap(gap), None);
         }
         if let Some(known) = state.memo.settled_at(goal, depth) {
             return (known.answer.clone(), Some(known.height));
@@ -138,10 +149,13 @@ impl crate::Tracker {
         let mut height = Some(0);
         // Some promise's answer is uncertain because of the cap.
         let mut promise_cut_short = false;
+        // Some promise matches the goal, whether or not it made an offer.
+        let mut promised = false;
 
         for (agent_name, variants) in self.each_working_agent() {
             for variant_agent in variants {
                 for (behavior, bindings) in variant_agent.get_matching_provides(goal) {
+                    promised = true;
                     // Once the question has run out, nothing more is tried:
                     // no reading, no candidate search. A promise with no
                     // conditions costs nothing and still counts.
@@ -209,6 +223,15 @@ impl crate::Tracker {
             r = r.with_cut_short();
         }
         state.in_progress.pop();
+        // No offers: nobody promises it, or every promise for it was passed
+        // over once the question ran out (`finish` says so too).
+        if !has_offers(&r) {
+            r = r.with_gap(if promised {
+                Gap::WorkLimit
+            } else {
+                Gap::Unpromised
+            });
+        }
         r = state.finish(r, height);
         if let Some(height) = height {
             state.memo.settled.insert(
@@ -221,6 +244,19 @@ impl crate::Tracker {
         }
         (r, height)
     }
+}
+
+/// A goal or gathered row the work limit refused: no offers, marked, and
+/// [`Gap::WorkLimit`].
+pub(super) fn refused(name: &str) -> Resolution {
+    Resolution::new(name)
+        .with_over_work_limit()
+        .with_gap(Gap::WorkLimit)
+}
+
+/// Does `r` have any offer, kept or not?
+pub(super) fn has_offers(r: &Resolution) -> bool {
+    !r.get_satisfying_offers().is_empty() || !r.get_unsatisfying_offers().is_empty()
 }
 
 /// How far below a goal its descent has gone, after one more child: the
@@ -369,13 +405,20 @@ impl DescentState {
     /// The way out of a descent's body: one that will not be stored (no
     /// `height`) counts as work, and an answer not kept, in a question that
     /// has run out, says it was not resolved in full. An answer that is
-    /// kept is never marked.
+    /// kept is never marked. One so marked with no offers has
+    /// [`Gap::WorkLimit`], whatever else was known: the mark and the reason
+    /// are set together.
     pub(super) fn finish(&mut self, r: Resolution, height: Option<usize>) -> Resolution {
         if height.is_none() {
             self.work += 1;
         }
         if self.ran_out && !r.is_satisfied() {
-            r.with_over_work_limit()
+            let r = r.with_over_work_limit();
+            if has_offers(&r) {
+                r
+            } else {
+                r.with_gap(Gap::WorkLimit)
+            }
         } else {
             r
         }
@@ -689,5 +732,552 @@ provides:
             .promise()
             .unwrap()
             .is_same_declaration(&e1[0]));
+    }
+
+    // --- Why a goal has no offers (`Resolution::gap`) -------------------
+
+    use crate::resolve::{Gap, HoldsForAny, Resolution};
+
+    /// Every resolution in `r` with no offers, outermost first, as (name,
+    /// gap, marked over the work limit).
+    fn gaps(r: &Resolution) -> Vec<(String, Option<Gap>, bool)> {
+        fn walk(r: &Resolution, out: &mut Vec<(String, Option<Gap>, bool)>) {
+            let offers: Vec<_> = r
+                .get_satisfying_offers()
+                .iter()
+                .chain(r.get_unsatisfying_offers())
+                .collect();
+            if offers.is_empty() {
+                out.push((
+                    r.get_behavior_name().to_string(),
+                    r.gap().cloned(),
+                    r.is_over_work_limit(),
+                ));
+            }
+            for offer in offers {
+                for condition in offer.get_resolved_conditions() {
+                    walk(condition, out);
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(r, &mut out);
+        out
+    }
+
+    fn gap_of(r: &Resolution, name: &str) -> Option<Gap> {
+        gaps(r)
+            .into_iter()
+            .find(|(n, _, _)| n == name)
+            .unwrap_or_else(|| panic!("no empty {} in {:?}", name, gaps(r)))
+            .1
+    }
+
+    fn holder(variable: &str, agent: &str, promise: &str) -> HoldsForAny {
+        HoldsForAny {
+            variable: variable.into(),
+            agent: agent.into(),
+            promise: promise.into(),
+        }
+    }
+
+    #[test]
+    fn a_goal_nobody_promises_is_unpromised() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("s").with_conditions(vec![String::from("c")]),
+        ]));
+        assert_eq!(t.resolved().goal("nobody").gap(), Some(&Gap::Unpromised));
+        assert_eq!(gap_of(&t.resolved().goal("s"), "c"), Some(Gap::Unpromised));
+    }
+
+    #[test]
+    fn a_goal_met_again_on_its_own_chain_is_a_loop() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("b2").with_conditions(vec![String::from("b1")]),
+        ]));
+        t.add_agent(Agent::build("b").with_provides(vec![
+            Behavior::build("b1").with_conditions(vec![String::from("b2")]),
+        ]));
+        assert_eq!(
+            gaps(&t.resolved().goal("b2")),
+            vec![("b2".to_string(), Some(Gap::Loop), false)]
+        );
+    }
+
+    #[test]
+    fn a_gathered_row_answered_only_by_itself_is_a_loop() {
+        // The row names `a is ready`, which is in progress: the row takes
+        // the reason its first name met.
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("a").with_provides(vec![Behavior::build("a is ready")
+                .with_for_some(vec!["x".into()])
+                .with_conditions(vec![String::from("{{x}} is ready")])]),
+        );
+        assert_eq!(
+            gaps(&t.resolved().goal("a is ready")),
+            vec![("{{x}} is ready".to_string(), Some(Gap::Loop), false)]
+        );
+
+        // Through b, the row comes back around to its own text, and its own
+        // guard stops it.
+        t.add_agent(
+            Agent::build("b").with_provides(vec![Behavior::build("b is ready")
+                .with_for_some(vec!["x".into()])
+                .with_conditions(vec![String::from("{{x}} is ready")])]),
+        );
+        let b = t.resolved().goal("b is ready");
+        let row = &b.get_unsatisfying_offers()[0].get_resolved_conditions()[0];
+        assert_eq!(row.gap(), None, "the row has offers");
+        let inner = &row.get_unsatisfying_offers()[0].get_resolved_conditions()[0];
+        assert_eq!(inner.get_behavior_name(), "{{x}} is ready");
+        assert_eq!(inner.gap(), Some(&Gap::Loop));
+    }
+
+    #[test]
+    fn a_goal_at_the_depth_cap_is_too_deep_unless_nobody_promises_it() {
+        // `{{x}} on` needs a longer name and `{{x}} gone`, which nobody
+        // promises: at the cap the longer name is too deep, and the other
+        // is unpromised there as everywhere.
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("grower").with_provides(vec![Behavior::build("{{x}} on")
+                .with_conditions(vec![String::from("{{x}}x on"), String::from("{{x}} gone")])]),
+        );
+        let found = gaps(&t.resolved().goal("a on"));
+        let deepest = format!("a{} on", "x".repeat(super::MAX_RESOLVE_DEPTH));
+        assert!(
+            found.contains(&(deepest, Some(Gap::TooDeep), false)),
+            "{:?}",
+            found
+        );
+        let gone_at_cap = format!("a{} gone", "x".repeat(super::MAX_RESOLVE_DEPTH - 1));
+        assert!(found.contains(&(gone_at_cap, Some(Gap::Unpromised), false)));
+        for (name, gap, _) in &found {
+            let expected = if name.ends_with(" gone") {
+                Gap::Unpromised
+            } else {
+                Gap::TooDeep
+            };
+            assert_eq!(gap.as_ref(), Some(&expected), "{}", name);
+        }
+        assert_eq!(
+            found
+                .iter()
+                .filter(|(_, g, _)| *g == Some(Gap::TooDeep))
+                .count(),
+            1
+        );
+    }
+
+    /// `{{x}} grows` needs two longer names, down to the depth cap: any
+    /// question that reaches it runs out of work.
+    fn grower() -> Agent {
+        Agent::build("grower").with_provides(vec![Behavior::build("{{x}} grows").with_conditions(
+            vec![String::from("{{x}}x grows"), String::from("{{x}}y grows")],
+        )])
+    }
+
+    #[test]
+    fn a_goal_refused_at_the_work_limit_is_work_limit() {
+        let mut t = Tracker::new();
+        t.add_agent(grower());
+        let found = gaps(&t.resolved().goal("a grows"));
+        let refused: Vec<_> = found.iter().filter(|(_, _, marked)| *marked).collect();
+        assert!(!refused.is_empty());
+        for (name, gap, _) in refused {
+            assert_eq!(gap.as_ref(), Some(&Gap::WorkLimit), "{}", name);
+        }
+    }
+
+    #[test]
+    fn a_goal_whose_promises_were_passed_over_is_work_limit() {
+        // `g`'s conditions are two groups: `a grows` uses up the work, so
+        // `b` is never read and the promise makes no offer.
+        let mut t = Tracker::new();
+        t.add_agent(grower());
+        t.add_agent(Agent::build("p").with_provides(vec![Behavior::build("g")
+            .with_for_some(vec!["v".into()])
+            .with_conditions(vec![String::from("a grows"), String::from("b")])]));
+        let g = t.resolved().goal("g");
+        assert!(g.get_unsatisfying_offers().is_empty());
+        assert!(g.is_over_work_limit());
+        assert_eq!(g.gap(), Some(&Gap::WorkLimit));
+    }
+
+    #[test]
+    fn a_row_out_of_work_after_its_first_name_met_a_loop_is_work_limit() {
+        // The row names `a is ready` (in progress: a loop), then
+        // `b is ready`, whose promise runs out of work with no offer. The
+        // row is marked over the limit, and so has that reason.
+        let mut t = Tracker::new();
+        t.add_agent(grower());
+        t.add_agent(
+            Agent::build("a").with_provides(vec![Behavior::build("a is ready")
+                .with_for_some(vec!["x".into()])
+                .with_conditions(vec![String::from("{{x}} is ready")])]),
+        );
+        t.add_agent(
+            Agent::build("b").with_provides(vec![Behavior::build("b is ready")
+                .with_for_some(vec!["v".into()])
+                .with_conditions(vec![String::from("a grows"), String::from("zzz")])]),
+        );
+        let a = t.resolved().goal("a is ready");
+        let row = &a.get_unsatisfying_offers()[0].get_resolved_conditions()[0];
+        assert_eq!(row.get_behavior_name(), "{{x}} is ready");
+        assert!(row.get_unsatisfying_offers().is_empty());
+        assert!(row.is_over_work_limit());
+        assert_eq!(row.gap(), Some(&Gap::WorkLimit));
+    }
+
+    #[test]
+    fn a_row_nothing_names_is_unfound_with_the_promises_holding_for_any() {
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("w").with_provides(vec![Behavior::build("w is covered")
+                .with_for_some(vec!["who".into()])
+                .with_conditions(vec![String::from("{{who}} backs up")])]),
+        );
+        t.add_agent(Agent::build("bk").with_provides(vec![Behavior::build("{{x}} backs up")]));
+        assert_eq!(
+            gap_of(&t.resolved().goal("w is covered"), "{{who}} backs up"),
+            Some(Gap::Unfound {
+                variables: vec!["who".into()],
+                holds_for_any: vec![holder("who", "bk", "{{x}} backs up")],
+            })
+        );
+    }
+
+    #[test]
+    fn a_row_named_in_part_is_unfound_for_what_is_not_named() {
+        // `a` is named (1); `b` only by a promise holding for any value.
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("o").with_provides(vec![Behavior::build("paired")
+                .with_for_some(vec!["a".into(), "b".into()])
+                .with_conditions(vec![String::from("{{a}} pairs with {{b}}")])]),
+        );
+        t.add_agent(Agent::build("k").with_provides(vec![Behavior::build("1 pairs with {{z}}")]));
+        assert_eq!(
+            gap_of(&t.resolved().goal("paired"), "{{a}} pairs with {{b}}"),
+            Some(Gap::Unfound {
+                variables: vec!["b".into()],
+                holds_for_any: vec![holder("b", "k", "1 pairs with {{z}}")],
+            })
+        );
+    }
+
+    #[test]
+    fn conditions_sharing_values_nothing_fills_are_unfound_or_waiting() {
+        // `1 is ok` names `a`; nothing names `b`. The conditions holding
+        // `b` are unfound; `{{a}} is ok`, named in full, waits on them.
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("o").with_provides(vec![Behavior::build("paired")
+                .with_for_some(vec!["a".into(), "b".into()])
+                .with_conditions(vec![
+                    String::from("{{a}} is ok"),
+                    String::from("{{a}} pairs with {{b}}"),
+                    String::from("{{b}} is fine"),
+                ])]),
+        );
+        t.add_agent(Agent::build("k").with_provides(vec![Behavior::build("1 is ok")]));
+        let paired = t.resolved().goal("paired");
+        assert_eq!(gap_of(&paired, "{{a}} is ok"), Some(Gap::Waiting));
+        assert_eq!(
+            gap_of(&paired, "{{a}} pairs with {{b}}"),
+            Some(Gap::Unfound {
+                variables: vec!["a".into(), "b".into()],
+                holds_for_any: vec![],
+            })
+        );
+        assert_eq!(
+            gap_of(&paired, "{{b}} is fine"),
+            Some(Gap::Unfound {
+                variables: vec!["b".into()],
+                holds_for_any: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn a_condition_named_in_full_with_no_unfound_sibling_is_unfound_for_all() {
+        // Not a valid contract: `{{x}}` is neither in the name nor declared.
+        // Something names it, but nothing fills it in, and no sibling is
+        // the cause, so it is unfound for all its variables.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("o").with_provides(vec![
+            Behavior::build("p").with_conditions(vec![String::from("{{x}} up")]),
+            Behavior::build("q").with_conditions(vec![
+                String::from("{{x}} up"),
+                String::from("{{y}} gone"),
+            ]),
+        ]));
+        t.add_agent(Agent::build("a").with_provides(vec![Behavior::build("a up")]));
+        assert_eq!(
+            gap_of(&t.resolved().goal("p"), "{{x}} up"),
+            Some(Gap::Unfound {
+                variables: vec!["x".into()],
+                holds_for_any: vec![],
+            })
+        );
+        // Beside `{{y}} gone`, which nothing names, it waits.
+        let q = t.resolved().goal("q");
+        assert_eq!(gap_of(&q, "{{x}} up"), Some(Gap::Waiting));
+        assert_eq!(
+            gap_of(&q, "{{y}} gone"),
+            Some(Gap::Unfound {
+                variables: vec!["y".into()],
+                holds_for_any: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn a_gap_is_only_on_a_resolution_without_offers_and_is_no_part_of_one() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("s").with_conditions(vec![String::from("c")]),
+            Behavior::build("k"),
+        ]));
+        t.add_agent(Agent::build("u").with_wants(vec![Behavior::build("s")]));
+        // With offers, none, kept or not.
+        assert_eq!(t.resolved().goal("k").gap(), None);
+        let s = t.resolved().goal("s");
+        assert_eq!(s.gap(), None);
+        // Built by hand, none.
+        assert_eq!(Resolution::new("c").gap(), None);
+
+        // No part of equality, `Debug` or the serialized form.
+        let by_hand = Resolution::new("s").add_unsatisfying_offer(
+            crate::resolve::Offer::new_conditional("a", vec![Resolution::new("c")]),
+        );
+        assert_eq!(s, by_hand);
+        assert_eq!(format!("{:?}", s), format!("{:?}", by_hand));
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(text, serde_json::to_string(&by_hand).unwrap());
+        let back: Resolution = serde_json::from_str(&text).unwrap();
+        assert_eq!(gap_of(&back, "c"), None);
+        let refused = Resolution::new("c").with_gap(Gap::Loop);
+        assert_eq!(refused, Resolution::new("c"));
+        assert_eq!(
+            format!("{:?}", refused),
+            format!("{:?}", Resolution::new("c"))
+        );
+        assert_eq!(
+            serde_json::to_string(&refused).unwrap(),
+            serde_json::to_string(&Resolution::new("c")).unwrap()
+        );
+
+        // Kept by folding alternatives, by `want()`, by `wants()` and by a
+        // second ask from the memo.
+        assert_eq!(gap_of(&s, "c"), Some(Gap::Unpromised));
+        assert_eq!(
+            gap_of(&s.clone().without_unneeded_alternatives(), "c"),
+            Some(Gap::Unpromised)
+        );
+        assert_eq!(
+            gap_of(&t.resolved().want("u", "s"), "c"),
+            Some(Gap::Unpromised)
+        );
+        assert_eq!(
+            gap_of(t.resolved().wants()[0].resolution(), "c"),
+            Some(Gap::Unpromised)
+        );
+        assert!(t.memo().holds("s"));
+        assert_eq!(gap_of(&t.resolved().goal("s"), "c"), Some(Gap::Unpromised));
+        assert_eq!(t.resolved().goal("nobody").gap(), Some(&Gap::Unpromised));
+        assert_eq!(t.resolved().goal("nobody").gap(), Some(&Gap::Unpromised));
+    }
+
+    /// Every goal of `contract` (its working behaviors and `extra`) asked in
+    /// sort order, in reverse, and each cold: the same reasons throughout
+    /// each tree.
+    fn same_whatever_was_asked_first(contract: &dyn Fn() -> Tracker, extra: &[&str]) {
+        let mut goals: Vec<String> = contract().get_working_behaviors().into_iter().collect();
+        goals.extend(extra.iter().map(|g| g.to_string()));
+        goals.sort();
+        goals.dedup();
+        let ask = |order: &[String]| {
+            let t = contract();
+            let mut out: Vec<(String, Vec<(String, Option<Gap>, bool)>)> = order
+                .iter()
+                .map(|g| (g.clone(), gaps(&t.resolved().goal(g))))
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+        let forward = ask(&goals);
+        let mut reversed = goals.clone();
+        reversed.reverse();
+        assert_eq!(forward, ask(&reversed));
+        for (goal, found) in &forward {
+            assert_eq!(&gaps(&contract().resolved().goal(goal)), found, "{}", goal);
+        }
+    }
+
+    /// The same row written out by hand (`by-hand`) and through
+    /// `{{!self}}` (`by-self`): one text, different parts filled in, so two
+    /// questions. Nothing names `env` for the row written by hand.
+    const BY_SELF_AND_BY_HAND: &str = r#"kind: Agent
+name: web
+provides:
+  - name: by-self
+    forSome: [env]
+    conditions: ["{{!self}}/{{env}} reads R1"]
+  - name: by-hand
+    forSome: [env]
+    conditions: ["web/{{env}} reads R1"]
+wants:
+  - name: by-self
+---
+kind: Agent
+name: P
+provides:
+  - name: "{{who}}/prod reads R1"
+    conditions: [by-hand]
+"#;
+
+    #[test]
+    fn the_reasons_do_not_depend_on_what_was_asked_first() {
+        same_whatever_was_asked_first(
+            &|| {
+                let mut t = crate::test_contracts::load(crate::test_contracts::EVER_LONGER_NAMES);
+                t.add_agent(grower());
+                t.add_agent(
+                    Agent::build("w").with_provides(vec![Behavior::build("w is covered")
+                        .with_for_some(vec!["who".into()])
+                        .with_conditions(vec![
+                            String::from("{{who}} backs up"),
+                            String::from("b4"),
+                        ])]),
+                );
+                t.add_agent(
+                    Agent::build("bk").with_provides(vec![Behavior::build("{{x}} backs up")]),
+                );
+                t.add_agent(
+                    Agent::build("r").with_provides(vec![Behavior::build("r is ready")
+                        .with_for_some(vec!["x".into()])
+                        .with_conditions(vec![String::from("{{x}} is ready")])]),
+                );
+                t
+            },
+            &["a grows", "c on", "w is covered", "r is ready", "nobody"],
+        );
+        same_whatever_was_asked_first(&|| crate::test_contracts::load(BY_SELF_AND_BY_HAND), &[]);
+    }
+
+    #[test]
+    fn a_row_nothing_names_met_again_on_its_own_text_is_unfound() {
+        // `by-self`'s row names `web/prod reads R1` (through `{{!self}}`),
+        // which needs `by-hand`, whose row has the same text: the guard
+        // stops it, but written out by hand it names nothing, wherever met.
+        let t = crate::test_contracts::load(BY_SELF_AND_BY_HAND);
+        let unfound = Some(Gap::Unfound {
+            variables: vec!["env".into()],
+            holds_for_any: vec![],
+        });
+        let by_self = t.resolved().goal("by-self");
+        let found = gaps(&by_self);
+        assert_eq!(
+            found,
+            vec![("web/{{env}} reads R1".to_string(), unfound.clone(), false)]
+        );
+        assert_eq!(
+            gap_of(&t.resolved().goal("by-hand"), "web/{{env}} reads R1"),
+            unfound
+        );
+    }
+
+    #[test]
+    fn a_row_with_names_at_the_depth_cap_is_too_deep_and_takes_its_first_names_reason() {
+        // Every `{{x}} g` needs a longer one and the row `{{y}} is ready`,
+        // which names `first is ready` (the want, in progress throughout)
+        // and `second is ready`. Above the cap the second keeps the row.
+        // One level above the cap the row's names are descended at the cap:
+        // the first is a loop, the second too deep, and the row is the
+        // first's. At the cap the row has names, so it is too deep.
+        let contract = |first: &str, second: &str| {
+            let mut t = Tracker::new();
+            t.add_agent(Agent::build(first).with_provides(vec![
+                Behavior::build("first is ready").with_conditions(vec![String::from("s0 g")]),
+            ]));
+            t.add_agent(Agent::build(second).with_provides(vec![
+                Behavior::build("second is ready").with_conditions(vec![String::from("fine")]),
+                Behavior::build("fine"),
+            ]));
+            t.add_agent(
+                Agent::build("g").with_provides(vec![Behavior::build("{{x}} g")
+                    .with_for_some(vec!["y".into()])
+                    .with_conditions(vec![
+                        String::from("{{x}}x g"),
+                        String::from("{{y}} is ready"),
+                    ])]),
+            );
+            t
+        };
+        let rows = |t: &Tracker| -> Vec<Option<Gap>> {
+            gaps(&t.resolved().goal("first is ready"))
+                .into_iter()
+                .filter(|(name, _, _)| name == "{{y}} is ready")
+                .map(|(_, gap, _)| gap)
+                .collect()
+        };
+        // The deeper row comes first (at the cap, then one above it).
+        // Agents by name: `first is ready` is named first.
+        assert_eq!(
+            rows(&contract("a1", "a2")),
+            vec![Some(Gap::TooDeep), Some(Gap::Loop)]
+        );
+        // `second is ready` first: the row one above the cap is too deep.
+        assert_eq!(
+            rows(&contract("z1", "a2")),
+            vec![Some(Gap::TooDeep), Some(Gap::TooDeep)]
+        );
+    }
+
+    #[test]
+    fn conditions_put_together_from_several_groups_are_settled_as_one_offer() {
+        // Not a valid contract: `{{x}}` is neither in the name nor declared.
+        // `{{d}} ready` and `{{x}} up` are groups of their own, put together
+        // into one offer; `{{x}} up` is named (`a up`).
+        let t = crate::test_contracts::load(
+            r#"kind: Agent
+name: o
+provides:
+  - name: p
+    forSome: [d]
+    conditions: ["{{d}} ready", "{{x}} up"]
+  - name: q
+    forSome: [d]
+    conditions: ["{{d}} nothing", "{{x}} up"]
+---
+kind: Agent
+name: a
+provides:
+  - name: a up
+  - name: b ready
+"#,
+        );
+        // Beside a row that has offers: unfound for all its variables.
+        assert_eq!(
+            gap_of(&t.resolved().goal("p"), "{{x}} up"),
+            Some(Gap::Unfound {
+                variables: vec!["x".into()],
+                holds_for_any: vec![],
+            })
+        );
+        // Beside a row nothing names, in the other group: waiting.
+        let q = t.resolved().goal("q");
+        assert_eq!(gap_of(&q, "{{x}} up"), Some(Gap::Waiting));
+        assert_eq!(
+            gap_of(&q, "{{d}} nothing"),
+            Some(Gap::Unfound {
+                variables: vec!["d".into()],
+                holds_for_any: vec![],
+            })
+        );
     }
 }

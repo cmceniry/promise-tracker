@@ -14,6 +14,9 @@ pub(crate) use descent::{rotate_to_first, SharedMemo};
 // For the tests that drive the descent by hand (`descent.rs`).
 #[cfg(test)]
 use descent::DescentState;
+// For the tests that build a chain down to the depth cap (`query.rs`).
+#[cfg(test)]
+pub(crate) use descent::MAX_RESOLVE_DEPTH;
 pub use descent::MAX_QUESTION_WORK;
 pub use readings::MAX_CONDITION_READINGS;
 pub use search::{HoldsForAny, Proposals, UnnamableVariable};
@@ -55,6 +58,72 @@ pub struct Resolution {
     /// serialized only when set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     over_work_limit: bool,
+    /// Why a goal resolution made has no offers ([`Gap`]). In-process
+    /// only, like `bound`: no part of equality, of `Debug` or of the
+    /// serialized form.
+    #[serde(skip)]
+    gap: Reason,
+}
+
+/// Why a goal has no offers, as resolution found it. Read through
+/// [`Resolution::gap`]; see `docs/design/self-explaining-resolution.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gap {
+    /// No promise matches it.
+    Unpromised,
+    /// It, or the gathered row, was already in progress: the cycle guard.
+    Loop,
+    /// The chain reached the depth cap, and some promise matches it.
+    TooDeep,
+    /// The question ran out of work before anything kept it
+    /// ([`crate::MAX_QUESTION_WORK`]); the resolution is marked
+    /// ([`Resolution::is_over_work_limit`]).
+    WorkLimit,
+    /// A condition still holding declared variables, and nothing names a
+    /// value for `variables` (in name order). `holds_for_any` lists the
+    /// promises that answered them while holding for any value.
+    Unfound {
+        variables: Vec<String>,
+        holds_for_any: Vec<HoldsForAny>,
+    },
+    /// A condition whose variables are each named somewhere, beside a
+    /// condition of the same offer that is [`Gap::Unfound`]: no reading of
+    /// the promise was completed, and the sibling is why.
+    Waiting,
+}
+
+/// What a resolution holds about its gap. `NamedInFull` is a condition
+/// still holding a variable that something names a value for: it becomes
+/// [`Gap::Waiting`] or [`Gap::Unfound`] once its offer's conditions are put
+/// together ([`settle_offer`]), and never leaves `resolve` unsettled.
+#[derive(Clone, Default)]
+enum Reason {
+    #[default]
+    None,
+    Gap(Gap),
+    NamedInFull(Vec<String>),
+}
+
+/// Settle one offer's conditions, once they are put together: a condition
+/// named in full waits on a sibling that is [`Gap::Unfound`], if there is
+/// one, and is otherwise `Unfound` for all its variables, with no holders:
+/// no set of values fills them together.
+pub(super) fn settle_offer(conditions: &mut [Resolution]) {
+    let sibling_unfound = conditions
+        .iter()
+        .any(|c| matches!(c.gap(), Some(Gap::Unfound { .. })));
+    for condition in conditions.iter_mut() {
+        if let Reason::NamedInFull(variables) = &condition.gap {
+            condition.gap = Reason::Gap(if sibling_unfound {
+                Gap::Waiting
+            } else {
+                Gap::Unfound {
+                    variables: variables.clone(),
+                    holds_for_any: vec![],
+                }
+            });
+        }
+    }
 }
 
 impl Resolution {
@@ -66,7 +135,32 @@ impl Resolution {
             bound: vec![],
             cut_short: false,
             over_work_limit: false,
+            gap: Reason::None,
         }
+    }
+
+    /// Why this goal has no offers. `None` when it has offers, was built by
+    /// hand, or was read back from JSON.
+    pub fn gap(&self) -> Option<&Gap> {
+        match &self.gap {
+            Reason::Gap(gap) => Some(gap),
+            _ => None,
+        }
+    }
+
+    /// This resolution, with no offers, saying why. Only resolution says
+    /// why; the crate's tests may too.
+    pub(crate) fn with_gap(mut self, gap: Gap) -> Resolution {
+        debug_assert!(self.satisfying_offers.is_empty() && self.unsatisfying_offers.is_empty());
+        self.gap = Reason::Gap(gap);
+        self
+    }
+
+    /// This condition, with no offers, still holding `variables`, each of
+    /// which something names: settled with its offer ([`settle_offer`]).
+    pub(super) fn named_in_full(mut self, variables: Vec<String>) -> Resolution {
+        self.gap = Reason::NamedInFull(variables);
+        self
     }
 
     /// This resolution, marked as one resolution stopped on at the work
@@ -395,7 +489,8 @@ impl Resolution {
 }
 
 /// Written out so that it prints what it always has: CLI `simulate` shows a
-/// resolution this way, and the display-only spans are not part of it.
+/// resolution this way, and the display-only spans and the gap are not part
+/// of it.
 impl std::fmt::Debug for Resolution {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("Resolution")
@@ -408,7 +503,7 @@ impl std::fmt::Debug for Resolution {
 
 /// Equal when the name and the offers are, in any order. `bound` is left out:
 /// it only says how to draw the name, and the same goal reached two ways is
-/// the same resolution.
+/// the same resolution. So is the gap.
 impl PartialEq for Resolution {
     fn eq(&self, other: &Self) -> bool {
         if self.behavior_name != other.behavior_name {

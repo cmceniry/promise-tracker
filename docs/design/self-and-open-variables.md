@@ -576,25 +576,33 @@ command.
   inner conditions, renaming one already in use there (the outer name's
   variables, its own `forSome`, or one hoisted before) to `name_2`,
   `name_3`, ... with `Pattern::rename_vars`.
-- Failure reporting: `src/query.rs` `leaf_causes` reports a condition row
-  still holding a declared variable, with no offers, as
-  `CauseKind::Unfound { variables, holds_for_any }`: the variables the
-  search names no value for, and the promises that answered them while
-  holding for any value (empty when nothing answered). `variable_causes`
-  sorts out the rest of an offer's rows with no offers: a row sharing a
-  variable with a sibling was never resolved (no reading completed); if
-  each of its variables is named somewhere it is waiting, and not a cause
-  while a sibling is `Unfound`, otherwise `Unfound` for all its variables (no
-  set of values fills them together). A gathered row whose variables are
-  named in full was resolved: every name it could stand for is promised by
-  the promise that proposed it, so having no offer at all means resolution
-  was cut short on the way, by a loop or the depth cap, and `Cycle` is
-  what it is. Named in part only, it is `Unfound` for all its variables.
+- Failure reporting: `src/query.rs` `leaf_causes` reads each cause from
+  the reason the empty resolution carries (`Resolution::gap`, issue #13),
+  and runs no search, parses no name and asks the tracker nothing.
+  Resolution decides the reason where it has the facts; see
+  `self-explaining-resolution.md`, "The reason behind a gap, as
+  implemented".
+
+  | Cause | Read from |
+  |---|---|
+  | `Unprovided` | `Gap::Unpromised`: no promise matches the goal (at the depth cap too), or a gathered row's first name |
+  | `Cycle` | `Gap::Loop` (the cycle guard) or `Gap::TooDeep` (the depth cap), on a goal, on a gathered row something names, or on a row whose first name met one |
+  | `Unfound` | `Gap::Unfound`, with its variables and holders, decided where the readings are built, or wherever a gathered row finds no name, its guards included |
+  | `CutShort` | `Resolution::is_cut_short`, unchanged |
+  | `WorkLimit` | `Resolution::is_over_work_limit` on the want, unchanged |
+  | not a cause | `Gap::Waiting` (a sibling condition is the cause), `Gap::WorkLimit` (the limit stopped it), and no gap at all (a tree resolution did not make) |
+
+  `Unfound` names the variables the condition's own search names no value
+  for, in name order, with the promises that answered them while holding
+  for any value (empty when nothing answered). A condition whose variables
+  are each named somewhere, with no reading completed, waits on a sibling
+  condition of the same offer that is `Unfound` and is not a cause; with no
+  such sibling it is `Unfound` for all its variables, with no holders: no
+  set of values fills them together.
   A want whose resolution stopped at the work limit (issue #23,
   `Resolution::is_over_work_limit`) gets `CauseKind::WorkLimit` first,
-  before any `CutShort`, naming the want; a goal or row the limit refused
-  has no offers either, but was never descended, and is not reported as
-  `Cycle`, `Unprovided` or `Unfound`. See `resolved-view.md`, "The work
+  before any `CutShort`, naming the want; a goal or row the limit stopped
+  has `Gap::WorkLimit` and is not a cause. See `resolved-view.md`, "The work
   limit".
   CLI `check-unsatisfied
   --summary` prints `… finds no value for `kc`: only B's `…` answered,
@@ -602,22 +610,6 @@ command.
   found for `kc`; only B's `…` answers, for any value`. `CauseKind` is no
   longer `Copy` (the new variant carries data), and `Cause` keeps its
   fields, so existing literals still build.
-
-  *Decided (2026-11-28, issue #11); it takes effect with #13.* Each cause
-  will be read from the reason the empty resolution carries
-  (`Resolution::gap`), and `src/query.rs` will run no search and ask the
-  tracker nothing. Until #13 the paragraph above is how it works.
-
-  | Cause | Read from |
-  |---|---|
-  | `Unprovided` | `Gap::Unpromised`: no promise matches the goal |
-  | `Cycle` | `Gap::Loop` (the cycle guard) or `Gap::TooDeep` (the depth cap), on a goal or on a gathered row whose names all met one |
-  | `Unfound` | `Gap::Unfound`, with its variables and holders, decided where the readings are built |
-  | `CutShort` | `Resolution::is_cut_short`, unchanged |
-  | `WorkLimit` | `Resolution::is_over_work_limit` on the want, unchanged |
-  | not a cause | `Gap::Waiting` (a sibling condition is the cause) and `Gap::WorkLimit` (a goal the limit refused) |
-
-  See `self-explaining-resolution.md`.
 - `src/query.rs`'s `conditions` judges a promise's conditions by the
   promise's own offers in the resolution of the behavior it keeps, so the
   conditions sharing a variable are judged together, by the reading where
@@ -823,7 +815,8 @@ completed is dropped.
   are. What was filled in counts as a value on both sides: a goal keeps its
   spans through the search (`Pattern::canonical` keeps them), the search's
   stack and memo and the gathered-row cache key on text and spans together
-  (`Pattern::key`), and `src/query.rs` reads a row with the spans
-  resolution gave it (`Resolved::propose_pattern`, and a promise's own
-  offers), so the Inventory and CLI agree with resolution. `Pattern::canonical()` renames variables
+  (`Pattern::key`), and a condition's reason for having no offers is
+  decided from the search asked with the spans resolution gave it, while
+  `src/query.rs` reads a promise's own offers, so the Inventory and CLI
+  agree with resolution. `Pattern::canonical()` renames variables
   by order of appearance, for the search's in-progress stack.

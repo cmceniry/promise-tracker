@@ -29,8 +29,8 @@
 //!   [`Resolution::without_unneeded_alternatives`], and it never touches
 //!   [`unsatisfied`] or [`unused`].
 
-use crate::components::{Behavior, Pattern};
-use crate::resolve::{Offer, Resolution};
+use crate::components::Behavior;
+use crate::resolve::{Gap, Offer, Resolution};
 use crate::{HoldsForAny, Tracker};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -366,7 +366,7 @@ pub fn unsatisfied(tracker: &Tracker, options: QueryOptions) -> Vec<UnsatisfiedR
             continue;
         }
         let mut causes: BTreeSet<Cause> = BTreeSet::new();
-        leaf_causes(tracker, resolution, None, &mut causes);
+        leaf_causes(resolution, None, &mut causes);
         // Where the cap cut resolution short, that is said first: the
         // rest are only as far as resolution went.
         let (cut_short, rest): (Vec<Cause>, Vec<Cause>) = causes
@@ -445,27 +445,31 @@ pub fn unused(tracker: &Tracker, options: QueryOptions) -> Vec<UnusedBehavior> {
 }
 
 /// Descend through an unsatisfied resolution to the behaviors nothing keeps.
-fn leaf_causes(
-    tracker: &Tracker,
-    resolution: &Resolution,
-    needed_by: Option<CauseSite>,
-    out: &mut BTreeSet<Cause>,
-) {
+/// A goal with no offers is a cause by the reason resolution gives for it
+/// ([`Resolution::gap`]); nothing is worked out here.
+fn leaf_causes(resolution: &Resolution, needed_by: Option<CauseSite>, out: &mut BTreeSet<Cause>) {
     let behavior = resolution.get_behavior_name();
     let offers = resolution.get_unsatisfying_offers();
     if offers.is_empty() && resolution.get_satisfying_offers().is_empty() {
-        // Stopped at the work limit with nothing tried: neither unprovided
-        // nor a loop, as far as anyone knows. The want says so.
-        if resolution.is_over_work_limit() {
-            return;
-        }
+        let kind = match resolution.gap() {
+            Some(Gap::Unpromised) => CauseKind::Unprovided,
+            Some(Gap::Loop | Gap::TooDeep) => CauseKind::Cycle,
+            Some(Gap::Unfound {
+                variables,
+                holds_for_any,
+            }) => CauseKind::Unfound {
+                variables: variables.clone(),
+                holds_for_any: holds_for_any.clone(),
+            },
+            // Waiting on a sibling, which is the cause; or never descended
+            // for the work limit, which the want says.
+            Some(Gap::Waiting | Gap::WorkLimit) => return,
+            // A tree resolution did not make says nothing about why.
+            None => return,
+        };
         out.insert(Cause {
             behavior: behavior.to_string(),
-            kind: if tracker.has_provider(behavior) {
-                CauseKind::Cycle
-            } else {
-                CauseKind::Unprovided
-            },
+            kind,
             needed_by,
         });
         return;
@@ -484,113 +488,12 @@ fn leaf_causes(
             // under a gathered row, the concrete promise the offer keeps
             provide: resolution.kept_by(offer).to_string(),
         };
-        let conditions = offer.get_resolved_conditions();
-        let variable_causes = variable_causes(tracker, conditions, &site);
-        for condition in conditions {
-            if condition.is_satisfied() {
-                continue;
-            }
-            match variable_causes.get(condition.get_behavior_name()) {
-                Some(cause) => out.extend(cause.clone()),
-                None => leaf_causes(tracker, condition, Some(site.clone()), out),
+        for condition in offer.get_resolved_conditions() {
+            if !condition.is_satisfied() {
+                leaf_causes(condition, Some(site.clone()), out);
             }
         }
     }
-}
-
-/// The causes among one offer's conditions that still hold a declared
-/// variable and kept nothing, by condition; `None` for one that is not a
-/// cause.
-///
-/// - A row whose variables something names no value for is
-///   [`CauseKind::Unfound`], naming them, with the promises that held for
-///   any value of them.
-/// - A row sharing a variable with a sibling row was never resolved: no
-///   reading of the promise was completed. If something names a value for
-///   each of its variables it is waiting on a sibling, and not a cause while
-///   a sibling is one; with no such sibling it is `Unfound` for all its
-///   variables, because no set of values fills them together.
-/// - A gathered row (its variables its own) whose variables are named in
-///   full was resolved: every name it could stand for is promised, yet none
-///   answered with an offer. That happens only when resolution was cut
-///   short on the way, by a loop or the depth cap, so it is
-///   [`CauseKind::Cycle`]. Named in part only, it is `Unfound` for all its
-///   variables.
-fn variable_causes(
-    tracker: &Tracker,
-    conditions: &[Resolution],
-    site: &CauseSite,
-) -> BTreeMap<String, Option<Cause>> {
-    let rows: Vec<(&str, Pattern)> = conditions
-        .iter()
-        .filter(|c| {
-            c.get_satisfying_offers().is_empty() && c.get_unsatisfying_offers().is_empty()
-        })
-        // A row the work limit refused was never read: not a cause.
-        .filter(|c| !c.is_over_work_limit())
-        .map(|c| (c.get_behavior_name(), Pattern::parse_lossy(c.get_behavior_name())))
-        .filter(|(_, p)| !p.is_ground())
-        .collect();
-    let cause = |behavior: &str, kind: CauseKind| Cause {
-        behavior: behavior.to_string(),
-        kind,
-        needed_by: Some(site.clone()),
-    };
-    let mut ret: BTreeMap<String, Option<Cause>> = BTreeMap::new();
-    let mut waiting: Vec<(&str, Vec<String>)> = vec![];
-    for (i, (behavior, pattern)) in rows.iter().enumerate() {
-        let vars: Vec<String> = pattern.vars().into_iter().map(str::to_string).collect();
-        // With what was filled in on the way here, as resolution had it.
-        let filled = conditions
-            .iter()
-            .find(|c| c.get_behavior_name() == *behavior)
-            .map(|c| c.get_bound().to_vec())
-            .unwrap_or_default();
-        let found = tracker.resolved().propose_pattern(&pattern.clone().with_bound(&filled));
-        let unnamed: Vec<String> = vars.iter().filter(|v| !found.names(v)).cloned().collect();
-        if !unnamed.is_empty() {
-            let holds_for_any = unnamed
-                .iter()
-                .flat_map(|v| found.holding_for_any(v))
-                .cloned()
-                .collect();
-            ret.insert(
-                behavior.to_string(),
-                Some(cause(behavior, CauseKind::Unfound { variables: unnamed, holds_for_any })),
-            );
-            continue;
-        }
-        let shared = rows.iter().enumerate().any(|(j, (_, other))| {
-            j != i && other.vars().iter().any(|v| vars.iter().any(|w| w == v))
-        });
-        let complete = found.values.iter().any(|v| vars.iter().all(|w| v.contains_key(w)));
-        if shared {
-            waiting.push((behavior, vars));
-        } else if complete {
-            ret.insert(behavior.to_string(), Some(cause(behavior, CauseKind::Cycle)));
-        } else {
-            ret.insert(
-                behavior.to_string(),
-                Some(cause(
-                    behavior,
-                    CauseKind::Unfound { variables: vars, holds_for_any: vec![] },
-                )),
-            );
-        }
-    }
-    let sibling_is_cause = ret.values().any(|c| {
-        c.as_ref()
-            .is_some_and(|c| matches!(c.kind, CauseKind::Unfound { .. }))
-    });
-    for (behavior, vars) in waiting {
-        ret.insert(
-            behavior.to_string(),
-            (!sibling_is_cause).then(|| {
-                cause(behavior, CauseKind::Unfound { variables: vars, holds_for_any: vec![] })
-            }),
-        );
-    }
-    ret
 }
 
 /// Merge rows that are equal but for their agents, keeping the order of each
@@ -1120,28 +1023,22 @@ provides:
 
     #[test]
     fn a_goal_the_work_limit_refused_is_not_a_cause() {
-        use crate::resolve::Offer;
-        // `c` is promised only through itself, and so is `a is ready`
-        // through its row.
-        let t = tracker(vec![
-            agent("p", vec![bc("w", &["c"]), bc("c", &["c"])], &["w"]),
-            agent("a", vec![bfs("a is ready", &["x"], &["{{x}} is ready"])], &[]),
-        ]);
+        use crate::resolve::{Gap, Offer};
         let causes_of = |condition: Resolution, promise: &str| {
             let r = Resolution::new(promise)
                 .add_unsatisfying_offer(Offer::new_conditional("p", vec![condition]));
             let mut out = BTreeSet::new();
-            leaf_causes(&t, &r, None, &mut out);
+            leaf_causes(&r, None, &mut out);
             out.into_iter().map(|c| (c.behavior, c.kind)).collect::<Vec<_>>()
         };
-        // With no offers and nothing said, a goal someone promises sits on
-        // a loop, and so does a row whose variables are all named.
+        // A goal, and a row, that resolution says were cut by a loop are
+        // each a cycle.
         assert_eq!(
-            causes_of(Resolution::new("c"), "w"),
+            causes_of(Resolution::new("c").with_gap(Gap::Loop), "w"),
             vec![("c".to_string(), CauseKind::Cycle)]
         );
         assert_eq!(
-            causes_of(Resolution::new("{{x}} is ready"), "a is ready"),
+            causes_of(Resolution::new("{{x}} is ready").with_gap(Gap::Loop), "a is ready"),
             vec![("{{x}} is ready".to_string(), CauseKind::Cycle)]
         );
         // Refused at the work limit, it was never descended: no cause.
@@ -1342,6 +1239,209 @@ provides:
         // and it serializes with the variable
         let json = serde_json::to_string(&rows[0].causes[0].kind).unwrap();
         assert_eq!(json, r#"{"unfound":{"variables":["doc"],"holds_for_any":[]}}"#);
+    }
+
+    #[test]
+    fn a_gathered_row_nothing_names_is_unfound_at_the_depth_cap_too() {
+        // Each `{{x}} on` needs a longer one and a row nothing names. The
+        // row says so wherever it is met, at the cap as above it.
+        let t = tracker(vec![agent(
+            "grower",
+            vec![bfs(
+                "{{x}} on",
+                &["y"],
+                &["{{x}}x on", "{{y}} pairs with {{x}}"],
+            )],
+            &["a on"],
+        )]);
+        let rows = unsatisfied(&t, PLAIN);
+        let unfound = CauseKind::Unfound {
+            variables: names(&["y"]),
+            holds_for_any: vec![],
+        };
+        let deepest = format!("a{}", "x".repeat(crate::resolve::MAX_RESOLVE_DEPTH - 1));
+        let at_cap = format!("{{{{y}}}} pairs with {}", deepest);
+        for row in [at_cap, "{{y}} pairs with a".to_string()] {
+            let found: Vec<&Cause> = rows[0]
+                .causes
+                .iter()
+                .filter(|c| c.behavior == row)
+                .collect();
+            assert_eq!(found.len(), 1, "{}", row);
+            assert_eq!(found[0].kind, unfound, "{}", row);
+        }
+    }
+
+    #[test]
+    fn a_gathered_row_with_names_at_the_depth_cap_is_a_cycle() {
+        // Each `{{x}} g` needs a longer one and the row `{{y}} is ready`,
+        // which names the want (in progress) and `second is ready`. The
+        // two deepest rows keep nothing: one at the cap, one whose names
+        // met the want's loop and the cap.
+        let t = tracker(vec![
+            agent(
+                "a1",
+                vec![bc("first is ready", &["s0 g"])],
+                &["first is ready"],
+            ),
+            agent(
+                "g",
+                vec![bfs("{{x}} g", &["y"], &["{{x}}x g", "{{y}} is ready"])],
+                &[],
+            ),
+        ]);
+        let rows = unsatisfied(&t, PLAIN);
+        let cap = crate::resolve::MAX_RESOLVE_DEPTH;
+        let goal_at = |level: usize| format!("s0{} g", "x".repeat(level - 1));
+        let row_cause = |level: usize| Cause {
+            behavior: "{{y}} is ready".into(),
+            kind: CauseKind::Cycle,
+            needed_by: Some(CauseSite {
+                agent: "g".into(),
+                provide: goal_at(level),
+            }),
+        };
+        assert!(rows[0].causes.contains(&row_cause(cap - 1)));
+        assert!(rows[0].causes.contains(&row_cause(cap - 2)));
+    }
+
+    #[test]
+    fn a_row_at_the_depth_cap_is_read_with_its_own_parts_filled_in() {
+        // The row `web/{{env}} reads R1` has `web` from `{{!self}}`, a value
+        // P's `{{who}}/prod reads R1` can take, so it has a name. Read as
+        // plain text it would have none. At the cap it is a cycle, not a row
+        // nothing names.
+        let t = crate::test_contracts::load(
+            r#"
+kind: Agent
+name: web
+provides:
+  - name: "{{x}} g"
+    forSome: [env]
+    conditions: ["{{x}}x g", "{{!self}}/{{env}} reads R1"]
+wants:
+  - name: s g
+---
+kind: Agent
+name: P
+provides:
+  - name: "{{who}}/prod reads R1"
+    conditions: [nothing-here]
+"#,
+        );
+        let rows = unsatisfied(&t, PLAIN);
+        let at_cap = format!("s{} g", "x".repeat(crate::resolve::MAX_RESOLVE_DEPTH - 1));
+        assert!(rows[0].causes.contains(&Cause {
+            behavior: "web/{{env}} reads R1".into(),
+            kind: CauseKind::Cycle,
+            needed_by: Some(CauseSite {
+                agent: "web".into(),
+                provide: at_cap,
+            }),
+        }));
+        assert!(!rows[0]
+            .causes
+            .iter()
+            .any(|c| matches!(c.kind, CauseKind::Unfound { .. })));
+    }
+
+    #[test]
+    fn a_gathered_row_named_in_two_steps_whose_name_is_on_a_loop_is_a_cycle() {
+        // The row's search names `a` (1) and `b` (2) apart, never together;
+        // filled in a step at a time they make `1 pairs with 2`, the want
+        // itself, in progress: a loop.
+        let t = tracker(vec![
+            agent(
+                "p1",
+                vec![bfs(
+                    "1 pairs with {{z}}",
+                    &["a", "b"],
+                    &["{{a}} pairs with {{b}}"],
+                )],
+                &[],
+            ),
+            agent(
+                "p2",
+                vec![bfs(
+                    "{{w}} pairs with 2",
+                    &["a", "b"],
+                    &["{{a}} pairs with {{b}}"],
+                )],
+                &[],
+            ),
+            agent("u", vec![], &["1 pairs with 2"]),
+        ]);
+        let rows = unsatisfied(&t, PLAIN);
+        let cause = |agent: &str| Cause {
+            behavior: "{{a}} pairs with {{b}}".into(),
+            kind: CauseKind::Cycle,
+            needed_by: Some(CauseSite {
+                agent: agent.into(),
+                provide: "1 pairs with 2".into(),
+            }),
+        };
+        assert_eq!(
+            rows,
+            vec![UnsatisfiedRow {
+                agents: names(&["u"]),
+                behavior: "1 pairs with 2".into(),
+                causes: vec![cause("p1"), cause("p2")],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_goal_nobody_promises_at_the_depth_cap_is_unprovided() {
+        // `{{x}} gone` is promised by nobody, at the cap as above it.
+        let t = tracker(vec![agent(
+            "grower",
+            vec![bc("{{x}} on", &["{{x}}x on", "{{x}} gone"])],
+            &["a on"],
+        )]);
+        let rows = unsatisfied(&t, PLAIN);
+        let cap = crate::resolve::MAX_RESOLVE_DEPTH;
+        for cause in &rows[0].causes {
+            let expected = if cause.behavior.ends_with(" gone") {
+                CauseKind::Unprovided
+            } else {
+                CauseKind::Cycle
+            };
+            assert_eq!(cause.kind, expected, "{}", cause.behavior);
+        }
+        let gone_at_cap = format!("a{} gone", "x".repeat(cap - 1));
+        assert!(rows[0].causes.iter().any(|c| c.behavior == gone_at_cap));
+    }
+
+    #[test]
+    fn a_row_out_of_work_after_a_loop_is_not_a_cause() {
+        // The row names `a is ready` (a loop), then `b is ready`, which runs
+        // out of work: the want says so, and the row is not a cause.
+        let t = tracker(vec![
+            agent(
+                "grower",
+                vec![bc("{{x}} grows", &["{{x}}x grows", "{{x}}y grows"])],
+                &[],
+            ),
+            agent(
+                "a",
+                vec![bfs("a is ready", &["x"], &["{{x}} is ready"])],
+                &["a is ready"],
+            ),
+            agent(
+                "b",
+                vec![bfs("b is ready", &["v"], &["a grows", "zzz"])],
+                &[],
+            ),
+        ]);
+        let rows = unsatisfied(&t, PLAIN);
+        assert_eq!(
+            rows[0].causes,
+            vec![Cause {
+                behavior: "a is ready".into(),
+                kind: CauseKind::WorkLimit,
+                needed_by: None,
+            }]
+        );
     }
 
     #[test]

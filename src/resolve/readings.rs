@@ -1,7 +1,9 @@
 use super::descent::{
-    below, deepest, rotate_to_first, DescentState, Memo, Stored, MAX_RESOLVE_DEPTH,
+    below, deepest, has_offers, refused, rotate_to_first, DescentState, Memo, Stored,
+    MAX_RESOLVE_DEPTH,
 };
-use super::Resolution;
+use super::search::HoldsForAny;
+use super::{settle_offer, Gap, Resolution};
 use crate::components::{self, Behavior, Bindings, Pattern};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -47,8 +49,20 @@ pub(super) enum ConditionGoal {
     /// Still holding a variable its promise declares (`forSome`), shared with
     /// no other condition: one row gathering every match as alternatives.
     Gathered(Pattern),
-    /// Still holding a variable nothing supplied a value for.
-    Unbound(Pattern),
+    /// Still holding a variable nothing supplied a value for, with what the
+    /// search said of it when the readings were built.
+    Unbound(Pattern, Unbound),
+}
+
+/// What the candidate search says of a condition left holding a variable,
+/// asked as the condition stands when the readings are built.
+pub(super) enum Unbound {
+    /// Nothing names a value for these variables (in name order); the
+    /// promises that held for any value of them.
+    Unfound(Vec<String>, Vec<HoldsForAny>),
+    /// Something names a value for each of these (all its variables, in
+    /// name order): settled with its offer ([`settle_offer`]).
+    NamedInFull(Vec<String>),
 }
 
 /// A goal's resolution, as the condition or want `reached` came to it: the
@@ -170,8 +184,13 @@ impl crate::Tracker {
             && groups.iter().filter(|g| g.holding == 0).all(|g| g.uncertain);
         // One group over all the conditions in order: its readings are the
         // offers as they stand, nothing to put together or copy.
+        // Each offer's conditions are settled ([`settle_offer`]) once they
+        // are its own, whole.
         if groups.len() == 1 && groups[0].positions.iter().enumerate().all(|(i, p)| i == *p) {
-            let readings = groups.pop().unwrap().readings;
+            let mut readings = groups.pop().unwrap().readings;
+            for reading in &mut readings {
+                settle_offer(reading);
+            }
             return (readings, height, cut_short);
         }
         let assemble = |choice: &[usize]| -> Vec<Resolution> {
@@ -206,7 +225,14 @@ impl crate::Tracker {
         // Then the other kept combinations, then the rest.
         for_each_choice(&holding, |choice| take(choice.to_vec(), &mut chosen));
         for_each_choice(&all, |choice| take(choice.to_vec(), &mut chosen));
-        let combinations = chosen.iter().map(|choice| assemble(choice)).collect();
+        let combinations = chosen
+            .iter()
+            .map(|choice| {
+                let mut conditions = assemble(choice);
+                settle_offer(&mut conditions);
+                conditions
+            })
+            .collect();
         (combinations, height, cut_short)
     }
 
@@ -234,10 +260,15 @@ impl crate::Tracker {
                     height = below(height, child);
                     resolved_conditions.push(as_reached_by(resolved, &pattern));
                 }
-                ConditionGoal::Unbound(source) => {
-                    resolved_conditions.push(
-                        Resolution::new(source.source()).with_bound(source.bound().to_vec()),
-                    );
+                ConditionGoal::Unbound(source, unbound) => {
+                    let left = Resolution::new(source.source()).with_bound(source.bound().to_vec());
+                    resolved_conditions.push(match unbound {
+                        Unbound::Unfound(variables, holds_for_any) => left.with_gap(Gap::Unfound {
+                            variables,
+                            holds_for_any,
+                        }),
+                        Unbound::NamedInFull(variables) => left.named_in_full(variables),
+                    });
                 }
             }
         }
@@ -262,7 +293,7 @@ impl crate::Tracker {
                     if c.is_ground() {
                         ConditionGoal::Goal(c.clone())
                     } else {
-                        ConditionGoal::Unbound(c.clone())
+                        self.unbound(c.clone(), memo)
                     }
                 })
                 .collect();
@@ -302,7 +333,7 @@ impl crate::Tracker {
             .filter(|v| conditions.iter().filter(|c| uses(c, v)).count() >= 2)
             .cloned()
             .collect();
-        let read = |c: Pattern| {
+        let read = |c: Pattern, memo: &mut Memo| {
             if c.is_ground() {
                 ConditionGoal::Goal(c)
             } else if c.vars().iter().all(|v| declared.iter().any(|d| d == v))
@@ -310,7 +341,7 @@ impl crate::Tracker {
             {
                 ConditionGoal::Gathered(c)
             } else {
-                ConditionGoal::Unbound(c)
+                self.unbound(c, memo)
             }
         };
         // Conditions tied together by a shared variable, by first position.
@@ -350,11 +381,15 @@ impl crate::Tracker {
             let mut order: Vec<String> = mine.iter().map(unnamed_text).collect();
             order.sort();
             let readings = if values.is_empty() {
-                vec![mine.iter().cloned().map(read).collect()]
+                vec![mine.iter().map(|c| read(c.clone(), memo)).collect()]
             } else {
                 values
                     .iter()
-                    .map(|value| mine.iter().map(|c| read(c.substitute(value))).collect())
+                    .map(|value| {
+                        mine.iter()
+                            .map(|c| read(c.substitute(value), memo))
+                            .collect()
+                    })
                     .collect()
             };
             groups.push(ReadingGroup {
@@ -366,6 +401,37 @@ impl crate::Tracker {
         }
         groups.sort_by(|a, b| a.order.cmp(&b.order));
         Readings { groups }
+    }
+
+    /// A condition left holding a variable, with what the candidate search
+    /// says of it as it stands: the variables no proposal names, with the
+    /// promises that held for any value of those, or, when each is named,
+    /// that it is named in full. Asked while the readings are built, which
+    /// is never once the question has run out of work.
+    fn unbound(&self, condition: Pattern, memo: &mut Memo) -> ConditionGoal {
+        let unbound = self.named_or_not(&condition, memo);
+        ConditionGoal::Unbound(condition, unbound)
+    }
+
+    /// What the candidate search, asked of `pattern` as it stands, names
+    /// of its variables ([`Unbound`]).
+    fn named_or_not(&self, pattern: &Pattern, memo: &mut Memo) -> Unbound {
+        let (found, _) = self.search(pattern, &mut vec![], memo);
+        let variables: Vec<String> = pattern.vars().into_iter().map(str::to_string).collect();
+        let unnamed: Vec<String> = variables
+            .iter()
+            .filter(|v| !found.names(v))
+            .cloned()
+            .collect();
+        if unnamed.is_empty() {
+            return Unbound::NamedInFull(variables);
+        }
+        let holders = unnamed
+            .iter()
+            .flat_map(|v| found.holding_for_any(v))
+            .cloned()
+            .collect();
+        Unbound::Unfound(unnamed, holders)
     }
 
     /// Every complete set of values for `shared` the conditions propose,
@@ -496,17 +562,23 @@ impl crate::Tracker {
         let text = pattern.source();
         // Out of work: refused first, as a goal is (`Tracker::descend`).
         if state.refuses() {
-            return (Resolution::new(text).with_over_work_limit(), None);
+            return (refused(text), None);
         }
+        // At both guards the answer is cut short, but a row nothing can
+        // name says so wherever it is met: the reason is the row's own,
+        // and only a row with names is a loop or too deep. The search
+        // never runs once the question is out of work: refused above.
         if let Some(at) = state.in_progress.iter().position(|g| g == text) {
             state
                 .loops
                 .insert(rotate_to_first(&state.in_progress[at..]));
-            return (Resolution::new(text), None);
+            let gap = self.row_gap_or(pattern, &mut state.memo, Gap::Loop);
+            return (Resolution::new(text).with_gap(gap), None);
         }
         let depth = state.in_progress.len();
         if depth >= MAX_RESOLVE_DEPTH {
-            return (Resolution::new(text), None);
+            let gap = self.row_gap_or(pattern, &mut state.memo, Gap::TooDeep);
+            return (Resolution::new(text).with_gap(gap), None);
         }
         let key = gathered_key(pattern);
         if let Some(known) = state.memo.settled_at(&key, depth) {
@@ -517,29 +589,42 @@ impl crate::Tracker {
         let mut r = Resolution::new(text);
         let mut height = Some(0);
         let mut gathered_cut_short = false;
-        for name in self.gathered_names(pattern, &mut state.memo) {
+        let names = self.gathered_names(pattern, &mut state.memo);
+        // Why the first name descended has no offers, if it has none.
+        let mut first_gap: Option<Option<Gap>> = None;
+        for name in &names {
             if state.ran_out {
                 break;
             }
-            let (resolved, child) = self.descend(&name, state);
+            let (resolved, child) = self.descend(name, state);
             height = below(height, child);
+            first_gap.get_or_insert_with(|| resolved.gap().cloned());
             // The row stands for each behavior it gathers: if one of those
             // was cut short, so is the row, unless another keeps it.
             gathered_cut_short |= resolved.is_cut_short();
-            let matched = plain.spans_on(&name).unwrap_or_default();
+            let matched = plain.spans_on(name).unwrap_or_default();
             for offer in resolved.get_satisfying_offers() {
                 r = r.add_satisfying_offer(
-                    offer.clone().answering(&name).with_matched(matched.clone()),
+                    offer.clone().answering(name).with_matched(matched.clone()),
                 );
             }
             for offer in resolved.get_unsatisfying_offers() {
                 r = r.add_unsatisfying_offer(
-                    offer.clone().answering(&name).with_matched(matched.clone()),
+                    offer.clone().answering(name).with_matched(matched.clone()),
                 );
             }
         }
         if gathered_cut_short && !r.is_satisfied() {
             r = r.with_cut_short();
+        }
+        if !has_offers(&r) {
+            r = r.with_gap(if names.is_empty() {
+                self.unfound_row(pattern, &mut state.memo)
+            } else {
+                // The reason the first name met; none descended, the work
+                // ran out first.
+                first_gap.flatten().unwrap_or(Gap::WorkLimit)
+            });
         }
         state.in_progress.pop();
         r = state.finish(r, height);
@@ -553,6 +638,42 @@ impl crate::Tracker {
             );
         }
         (r, height)
+    }
+}
+
+impl crate::Tracker {
+    /// A row stopped at a guard: [`Tracker::unfound_row`] when nothing can
+    /// name it, else `otherwise` (`Loop` or `TooDeep`). Its own search, with
+    /// its own spans, memoized.
+    fn row_gap_or(&self, pattern: &Pattern, memo: &mut Memo, otherwise: Gap) -> Gap {
+        if self.gathered_names(pattern, memo).is_empty() {
+            self.unfound_row(pattern, memo)
+        } else {
+            otherwise
+        }
+    }
+
+    /// Why a gathered row no name was found for has no offers: the
+    /// variables its search names no value for, with the promises that held
+    /// for any value of them; or, when each variable is named somewhere but
+    /// no set of values fills them together, all of them and no holders.
+    /// The search is the one `gathered_names` started from, memoized.
+    fn unfound_row(&self, pattern: &Pattern, memo: &mut Memo) -> Gap {
+        match self.named_or_not(pattern, memo) {
+            Unbound::Unfound(variables, holds_for_any) => Gap::Unfound {
+                variables,
+                holds_for_any,
+            },
+            // Each variable named by some proposal, yet no name completed
+            // a step at a time (`gathered_names`). No contract is known to
+            // reach this: pooling the proposals has completed every one
+            // tried. It is kept so the row still says which variables it
+            // could not fill, as an Unbound condition named in full does.
+            Unbound::NamedInFull(variables) => Gap::Unfound {
+                variables,
+                holds_for_any: vec![],
+            },
+        }
     }
 }
 
@@ -602,5 +723,52 @@ fn for_each_choice(sizes: &[usize], mut each: impl FnMut(&[usize]) -> bool) {
             }
             choice[at] = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gathered_key;
+    use crate::components::{Agent, Behavior, Pattern};
+    use crate::resolve::{DescentState, Gap, HoldsForAny};
+    use crate::Tracker;
+
+    #[test]
+    fn a_gathered_row_taken_from_the_memo_keeps_its_gap() {
+        // `w is covered` and `v is covered` share one row, which nothing
+        // names but a promise holding for any value: stored the first time,
+        // taken from the memo the second.
+        let mut t = Tracker::new();
+        for who in ["v", "w"] {
+            t.add_agent(
+                Agent::build(who).with_provides(vec![Behavior::build(&format!(
+                    "{} is covered",
+                    who
+                ))
+                .with_for_some(vec!["who".into()])
+                .with_conditions(vec![String::from("{{who}} backs up")])]),
+            );
+        }
+        t.add_agent(Agent::build("bk").with_provides(vec![Behavior::build("{{x}} backs up")]));
+        let row = |r: &crate::resolve::Resolution| {
+            r.get_unsatisfying_offers()[0].get_resolved_conditions()[0].clone()
+        };
+        let unfound = Gap::Unfound {
+            variables: vec!["who".into()],
+            holds_for_any: vec![HoldsForAny {
+                variable: "who".into(),
+                agent: "bk".into(),
+                promise: "{{x}} backs up".into(),
+            }],
+        };
+
+        let mut state = DescentState::default();
+        let (w, _) = t.resolve_goal("w is covered", &mut state);
+        assert_eq!(row(&w).gap(), Some(&unfound));
+        let key = gathered_key(&Pattern::parse_lossy("{{who}} backs up"));
+        assert!(state.memo.settled.contains_key(&key));
+        let (v, _) = t.resolve_goal("v is covered", &mut state);
+        assert_eq!(row(&v).get_behavior_name(), "{{who}} backs up");
+        assert_eq!(row(&v).gap(), Some(&unfound));
     }
 }
