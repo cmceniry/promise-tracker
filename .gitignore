@@ -1,4 +1,6 @@
-target/*
+**/.cargo/**
+target/**
+
 
 # misc
 .DS_Store

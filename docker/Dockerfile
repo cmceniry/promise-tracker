@@ -1,5 +1,9 @@
+ARG RUST_VERSION=1.100
+ARG TRUNK_VERSION=0.22.2
+
 # Stage 1: Build frontend and API
-FROM rust:1.92-bookworm AS builder
+FROM rust:${RUST_VERSION}-trixie AS builder
+ARG TRUNK_VERSION
 
 # Install system dependencies for building
 RUN apt-get update && \
@@ -8,7 +12,7 @@ RUN apt-get update && \
 
 # Add wasm target and install trunk (pre-built binary)
 RUN rustup target add wasm32-unknown-unknown
-RUN cargo install trunk
+RUN cargo install --version=${TRUNK_VERSION} trunk
 
 WORKDIR /build
 
@@ -29,7 +33,7 @@ WORKDIR /build
 RUN cargo build --release -p api
 
 # Stage 2: Minimal runtime image
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
