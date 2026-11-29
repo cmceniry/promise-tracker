@@ -637,21 +637,16 @@ pub struct WantSummary {
 
 /// Every want in the contract, by agent then behavior.
 pub fn wants(tracker: &Tracker) -> Vec<WantSummary> {
-    let mut ret = vec![];
-    for agent in tracker.get_working_agent_names() {
-        let mut behaviors: Vec<String> =
-            tracker.get_agent_wants(agent.clone()).into_iter().collect();
-        behaviors.sort();
-        for behavior in behaviors {
-            let satisfied = tracker.resolve(&behavior).is_satisfied();
-            ret.push(WantSummary {
-                agent: agent.clone(),
-                behavior,
-                satisfied,
-            });
-        }
-    }
-    ret
+    tracker
+        .resolved()
+        .wants()
+        .iter()
+        .map(|want| WantSummary {
+            agent: want.agent().to_string(),
+            behavior: want.want().to_string(),
+            satisfied: want.resolution().is_satisfied(),
+        })
+        .collect()
 }
 
 struct TrailBuilder {

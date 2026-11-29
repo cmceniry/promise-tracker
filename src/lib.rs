@@ -2180,6 +2180,93 @@ provides:
     }
 
     #[test]
+    fn test_resolved_wants_lists_every_want_once_and_is_kept() {
+        let mut t = Tracker::new();
+        // Declared out of order, to see the order is the view's own.
+        t.add_agent(
+            Agent::build("c").with_wants(vec![Behavior::build("z up"), Behavior::build("base")]),
+        );
+        t.add_agent(Agent::build("b").with_wants(vec![Behavior::build("{{!self}} reads R1")]));
+        t.add_agent(Agent::build("idle").with_provides(vec![Behavior::build("b reads R1")]));
+        t.add_agent(
+            Agent::build("a")
+                .with_wants(vec![Behavior::build("base")])
+                .with_provides(vec![
+                    Behavior::build("z up").with_conditions(vec![String::from("base")])
+                ]),
+        );
+
+        let wants = t.resolved().wants();
+        let listed: Vec<(&str, &str)> = wants.iter().map(|w| (w.agent(), w.want())).collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("a", "base"),
+                ("b", "b reads R1"),
+                ("c", "base"),
+                ("c", "z up"),
+            ]
+        );
+        for want in wants.iter() {
+            assert_eq!(want.resolution(), &t.resolve(want.want()));
+            let as_written = t.resolve_want(want.agent(), want.want());
+            assert_eq!(want.as_written(), as_written);
+            assert_eq!(want.as_written().marked_name(), as_written.marked_name());
+        }
+        let self_want = &wants[1];
+        assert!(self_want.resolution().is_satisfied());
+        assert_eq!(self_want.resolution().marked_name(), "b reads R1");
+        assert_eq!(self_want.as_written().marked_name(), "<b> reads R1");
+
+        // Asked again, the same list, not resolved again.
+        assert!(std::sync::Arc::ptr_eq(&wants, &t.resolved().wants()));
+
+        // A change makes a new one.
+        t.add_item(Item::Agent(
+            Agent::build("d").with_provides(vec![Behavior::build("base")]),
+        ));
+        let after = t.resolved().wants();
+        assert!(!std::sync::Arc::ptr_eq(&wants, &after));
+        assert!(after.iter().all(|w| w.resolution().is_satisfied()));
+    }
+
+    #[test]
+    fn test_resolved_wants_keeps_every_writing_of_one_want() {
+        // b writes the same want out, through `{{!self}}`, and out again.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("b").with_wants(vec![
+            Behavior::build("b reads R1"),
+            Behavior::build("{{!self}} reads R1"),
+            Behavior::build("b reads R1"),
+        ]));
+        t.add_agent(Agent::build("p").with_provides(vec![Behavior::build("b reads R1")]));
+
+        let wants = t.resolved().wants();
+        assert_eq!(wants.len(), 1);
+        let want = &wants[0];
+        assert_eq!((want.agent(), want.want()), ("b", "b reads R1"));
+        assert_eq!(want.resolution(), &t.resolve("b reads R1"));
+        let each: Vec<(String, String)> = want
+            .each_as_written()
+            .map(|(written, resolved)| (written.marked(), resolved.marked_name()))
+            .collect();
+        let expected = |marked: &str| (marked.to_string(), marked.to_string());
+        assert_eq!(
+            each,
+            vec![
+                expected("b reads R1"),
+                expected("<b> reads R1"),
+                expected("b reads R1"),
+            ]
+        );
+        assert_eq!(want.as_written().marked_name(), "<b> reads R1");
+        assert_eq!(
+            want.as_written().marked_name(),
+            t.resolve_want("b", "b reads R1").marked_name()
+        );
+    }
+
+    #[test]
     fn test_dependency_cycles_reports_only_loops_from_its_own_roots() {
         // `{{x}} up` and `{{x}} power` depend on each other for every x, and
         // b1 and b2 on each other outright. The roots are the behaviors as

@@ -2,7 +2,7 @@ use clap::Parser;
 use promise_tracker::query::{self, Cause, CauseKind, QueryOptions};
 use promise_tracker::resolve::Resolution;
 use promise_tracker::{HoldsForAny, Tracker};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 #[derive(Parser)]
 pub struct Parameters {
@@ -77,14 +77,15 @@ pub fn command(parameters: &Parameters) {
 /// `fold_alternatives`, each without the offers that fail to keep a behavior
 /// another offer already keeps.
 fn resolutions(tracker: &Tracker, fold_alternatives: bool) -> Vec<Resolution> {
-    let mut wants: BTreeSet<String> = BTreeSet::new();
-    for agent_name in tracker.get_working_agent_names() {
-        wants.extend(tracker.get_agent_wants(agent_name.clone()));
+    let every_want = tracker.resolved().wants();
+    let mut wants: BTreeMap<&str, &Resolution> = BTreeMap::new();
+    for want in every_want.iter() {
+        wants.entry(want.want()).or_insert(want.resolution());
     }
     wants
-        .iter()
-        .map(|want| {
-            let resolution = tracker.resolve(want);
+        .into_values()
+        .map(|resolution| {
+            let resolution = resolution.clone();
             if fold_alternatives {
                 resolution.without_unneeded_alternatives()
             } else {

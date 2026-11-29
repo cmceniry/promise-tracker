@@ -214,15 +214,19 @@ pub fn network_diagram(tracker: &Tracker) -> GraphData {
 
     let mut builder = GraphBuilder::new();
 
+    // Every want, by agent then want: each agent's wants sit together, right
+    // where the agent comes in the list.
+    let wants = tracker.resolved().wants();
+    let mut next = wants.iter().peekable();
+
     // Process each agent (component)
     for agent_name in agent_names {
         // Create component node
         builder.get_or_create_node(agent_name, NodeType::Component);
 
-        // Get what this agent wants
-        let wants = tracker.get_agent_wants(agent_name.clone());
-
-        for want_behavior in wants {
+        // What this agent wants, resolved
+        while let Some(want) = next.next_if(|w| w.agent() == agent_name.as_str()) {
+            let want_behavior = want.want().to_string();
             // Create behavior node
             builder.get_or_create_node(&want_behavior, NodeType::Behavior);
 
@@ -237,8 +241,8 @@ pub fn network_diagram(tracker: &Tracker) -> GraphData {
                 });
             }
 
-            // Resolve the behavior to find providers and nested relationships
-            let resolution = tracker.resolve(&want_behavior);
+            // The providers and nested relationships
+            let resolution = want.resolution();
             let has_satisfied_providers = !resolution.get_satisfying_offers().is_empty();
 
             // Update the wants link based on whether there are satisfied providers
@@ -253,7 +257,7 @@ pub fn network_diagram(tracker: &Tracker) -> GraphData {
                 }
             }
 
-            builder.process_resolution(&want_behavior, &resolution);
+            builder.process_resolution(&want_behavior, resolution);
         }
     }
 

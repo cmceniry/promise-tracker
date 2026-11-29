@@ -1,5 +1,6 @@
 use super::readings::as_reached_by;
 use super::search::Proposals;
+use super::view::ResolvedWant;
 use super::{Offer, Resolution};
 use crate::components::Pattern;
 use std::collections::{BTreeSet, HashMap};
@@ -101,7 +102,8 @@ impl crate::Tracker {
     ///
     /// The one place the lock is taken. Nothing called from `question` may
     /// call an entry point (`resolve`, `resolve_conditions`,
-    /// `dependency_cycles`, `propose_pattern`), or it would wait on itself.
+    /// `dependency_cycles`, `propose_pattern`, `resolved().wants()`), or it
+    /// would wait on itself.
     /// Should `question` panic, the memo stays behind empty, never half
     /// written: what it holds while out is only ever whole answers, and it
     /// is put back only when the question is done. A lock poisoned by such
@@ -272,8 +274,13 @@ pub(crate) struct DescentState {
 /// Every answer that stands on its own, kept for as long as the working
 /// agents stay the same. It belongs to the tracker ([`SharedMemo`]).
 ///
-/// Nothing cut short by the cycle guard or a depth cap is held, nor
-/// anything that depends on how a goal was reached (`as_reached_by`).
+/// Among the settled answers, the ones other descents reuse, nothing cut
+/// short by the cycle guard or a depth cap is held, nor anything that
+/// depends on how a goal was reached (`as_reached_by`). The wants list is
+/// not one of those: it is the finished answer to one question, each want
+/// asked from an empty stack, so a want on a loop holds what a cold answer
+/// gives; how each want was written is kept beside its answer and put on
+/// only when asked.
 #[derive(Default)]
 pub(crate) struct Memo {
     /// Settled goals by goal text; gathered rows under their own key
@@ -284,6 +291,10 @@ pub(crate) struct Memo {
     pub(super) searched: HashMap<String, Stored<Proposals>>,
     /// [`Tracker::dependency_cycles`], once asked.
     pub(super) loops: Option<Vec<Vec<String>>>,
+    /// Every want resolved ([`super::Resolved::wants`]), once asked: kept
+    /// apart from the settled answers and never reused by a descent, since
+    /// an entry also holds how its agent wrote the want.
+    pub(super) wants: Option<Arc<[ResolvedWant]>>,
 }
 
 impl Memo {
@@ -335,6 +346,16 @@ impl SharedMemo {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         held.settled.contains_key(goal)
+    }
+
+    /// Does the memo hold every want resolved ([`super::Resolved::wants`])?
+    #[cfg(test)]
+    pub(crate) fn holds_wants(&self) -> bool {
+        let held = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.wants.is_some()
     }
 }
 

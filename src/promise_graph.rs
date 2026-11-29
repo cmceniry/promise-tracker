@@ -244,30 +244,28 @@ pub fn promise_graph_with(tracker: &Tracker, fold_alternatives: bool) -> Promise
     // a promise drawn.
     let mut unfolded = fold_alternatives.then(PromiseGraphBuilder::new);
 
+    // Every want, by agent then want, as the agents are: each agent's wants
+    // sit together, right where the agent comes in the list.
+    let wants = tracker.resolved().wants();
+    let mut next = wants.iter().peekable();
     for agent_name in tracker.get_working_agent_names() {
         builder.add_agent_node(agent_name);
 
-        let mut wants: Vec<String> = tracker
-            .get_agent_wants(agent_name.clone())
-            .into_iter()
-            .collect();
-        wants.sort();
-
-        for want in wants {
-            let resolution = tracker.resolve(&want);
+        while let Some(want) = next.next_if(|w| w.agent() == agent_name.as_str()) {
+            let resolution = want.resolution();
             if !resolution.is_satisfied() {
                 builder.unsatisfied.insert(UnsatisfiedWant {
                     agent: agent_name.clone(),
-                    behavior: want.clone(),
+                    behavior: want.want().to_string(),
                 });
             }
             match unfolded.as_mut() {
                 Some(unfolded) => {
-                    unfolded.emit_requirement(agent_name, PromiseKind::Want, &resolution);
-                    let folded = resolution.without_unneeded_alternatives();
+                    unfolded.emit_requirement(agent_name, PromiseKind::Want, resolution);
+                    let folded = resolution.clone().without_unneeded_alternatives();
                     builder.emit_requirement(agent_name, PromiseKind::Want, &folded);
                 }
-                None => builder.emit_requirement(agent_name, PromiseKind::Want, &resolution),
+                None => builder.emit_requirement(agent_name, PromiseKind::Want, resolution),
             }
         }
     }

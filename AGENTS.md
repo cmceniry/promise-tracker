@@ -58,6 +58,9 @@ just build-wasm       # Build legacy WASM package
   The memo (settled goals, search answers, loops) belongs to the tracker,
   is shared by clones and dropped by `rebuild`; each stored answer keeps its
   height so the depth cap gives the same answer whatever was asked first.
+  `tracker.resolved().wants()` (`view.rs`) is the one way to read every want
+  resolved: one entry per agent and want, by agent then want, built once and
+  kept in the memo; readers iterate it rather than walk agents and `resolve`.
   `Resolution::without_unneeded_alternatives` is the one rule behind the
   "Fold: Unneeded alternatives" display option (`--fold-alternatives`): at
   every depth, a behavior that is kept loses its offers that are not kept,

@@ -352,28 +352,25 @@ pub fn behavior_use(
 /// chain of failing conditions that nothing keeps. Self folding does not
 /// change this list: a want an agent keeps for itself is never unsatisfied.
 pub fn unsatisfied(tracker: &Tracker, options: QueryOptions) -> Vec<UnsatisfiedRow> {
-    let index = Index::new(tracker);
     let mut rows: Vec<UnsatisfiedRow> = vec![];
-    for (agent, wants) in &index.wants {
-        for want in wants {
-            let resolution = tracker.resolve(want);
-            if resolution.is_satisfied() {
-                continue;
-            }
-            let mut causes: BTreeSet<Cause> = BTreeSet::new();
-            leaf_causes(tracker, &resolution, None, &mut causes);
-            // Where the cap cut resolution short, that is said first: the
-            // rest are only as far as resolution went.
-            let (mut first, rest): (Vec<Cause>, Vec<Cause>) = causes
-                .into_iter()
-                .partition(|c| c.kind == CauseKind::CutShort);
-            first.extend(rest);
-            rows.push(UnsatisfiedRow {
-                agents: vec![agent.clone()],
-                behavior: want.clone(),
-                causes: first,
-            });
+    for want in tracker.resolved().wants().iter() {
+        let resolution = want.resolution();
+        if resolution.is_satisfied() {
+            continue;
         }
+        let mut causes: BTreeSet<Cause> = BTreeSet::new();
+        leaf_causes(tracker, resolution, None, &mut causes);
+        // Where the cap cut resolution short, that is said first: the
+        // rest are only as far as resolution went.
+        let (mut first, rest): (Vec<Cause>, Vec<Cause>) = causes
+            .into_iter()
+            .partition(|c| c.kind == CauseKind::CutShort);
+        first.extend(rest);
+        rows.push(UnsatisfiedRow {
+            agents: vec![want.agent().to_string()],
+            behavior: want.want().to_string(),
+            causes: first,
+        });
     }
     if options.bundle {
         rows = bundle(rows, |r| &mut r.agents);
@@ -637,22 +634,25 @@ fn conditions(tracker: &Tracker, promise: &Behavior) -> Vec<ConditionStatus> {
 /// Every working agent's promises and wants, read once.
 struct Index {
     promises: BTreeMap<String, Vec<Behavior>>,
-    wants: BTreeMap<String, Vec<String>>,
+    /// Every want as (agent, want), by agent then want, nothing resolved.
+    wants: Vec<(String, String)>,
 }
 
 impl Index {
     fn new(tracker: &Tracker) -> Self {
         let mut promises = BTreeMap::new();
-        let mut wants = BTreeMap::new();
         for agent in tracker.get_working_agent_names() {
             promises.insert(
                 agent.clone(),
                 tracker.get_agent_promises(agent).unwrap_or_default(),
             );
-            let mut w: Vec<String> = tracker.get_agent_wants(agent.clone()).into_iter().collect();
-            w.sort();
-            wants.insert(agent.clone(), w);
         }
+        let wants = tracker
+            .resolved()
+            .written_wants()
+            .into_iter()
+            .map(|w| (w.agent.to_string(), w.want.to_string()))
+            .collect();
         Index { promises, wants }
     }
 
@@ -674,8 +674,8 @@ impl Index {
     /// per promise carrying it.
     fn consumers(&self, behavior: &str) -> Vec<(String, ConsumerKind)> {
         let mut ret: Vec<(String, ConsumerKind)> = vec![];
-        for (agent, wants) in &self.wants {
-            if wants.iter().any(|w| w == behavior) {
+        for (agent, want) in &self.wants {
+            if want == behavior {
                 ret.push((agent.clone(), ConsumerKind::Want));
             }
         }
@@ -723,10 +723,15 @@ impl Index {
                 }
             }
         }
-        let wants: BTreeSet<&String> = self.wants.values().flatten().collect();
+        // Each distinct want once, by want.
+        let every_want = tracker.resolved().wants();
+        let mut wants: BTreeMap<&str, &Resolution> = BTreeMap::new();
+        for want in every_want.iter() {
+            wants.entry(want.want()).or_insert(want.resolution());
+        }
         let mut walked: BTreeSet<String> = BTreeSet::new();
-        for want in wants {
-            collect_names(&tracker.resolve(want), &mut walked);
+        for resolution in wants.into_values() {
+            collect_names(resolution, &mut walked);
         }
         needed.extend(walked);
         needed
@@ -1956,5 +1961,23 @@ provides:
         let old: QueryOptions =
             serde_json::from_str(r#"{"fold_self":true,"bundle":false}"#).unwrap();
         assert_eq!(old, SELF);
+    }
+
+    #[test]
+    fn providers_and_provides_resolve_no_want() {
+        // They read the wants' names only: every want resolved is never
+        // built for them, whatever the options.
+        let mut t = Tracker::new();
+        t.add_agent(agent("a", vec![b("b1"), bc("b2", &["b3"])], &["b2", "b4"]));
+        t.add_agent(agent("c", vec![b("{{x}} up"), b("b4")], &["b1", "z up"]));
+        for options in [PLAIN, SELF, BUNDLE, ALTERNATIVES] {
+            assert!(behavior_use(&t, "b1", options).is_some());
+            assert!(behavior_use(&t, "b2", options).is_some());
+            assert!(agent_provides(&t, "a", options).is_some());
+        }
+        assert!(!t.memo.holds_wants());
+        // A question about every want builds it.
+        unsatisfied(&t, PLAIN);
+        assert!(t.memo.holds_wants());
     }
 }

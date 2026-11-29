@@ -34,7 +34,6 @@
 
 use crate::components::{mark_spans, merge_spans, Pattern};
 use crate::resolve::{Resolution, Spans};
-use crate::resolve::as_reached_by;
 use crate::Tracker;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -130,22 +129,20 @@ impl Marks {
 
         // What resolution filled in on the way down from every want, and
         // from every behavior that is named outright.
+        // Each want as every one of its agent's variants wrote it, by agent,
+        // then by want, then in declaration order.
         let mut walked = Walked::default();
-        for agent in &agent_names {
-            let mut wants: Vec<Pattern> = tracker.working_agents[*agent]
-                .iter()
-                .flat_map(|variant| variant.wants().iter().map(|w| w.get_name_pattern().clone()))
-                .collect();
-            wants.sort();
-            for want in wants {
-                if !want.is_ground() {
+        for want in tracker.resolved().wants().iter() {
+            for (written, resolved) in want.each_as_written() {
+                if !written.is_ground() {
                     continue;
                 }
-                let resolved = tracker.resolve(want.source());
                 marks.walk(
                     tracker,
-                    Some(Holder::Want { agent }),
-                    &as_reached_by(resolved, &want),
+                    Some(Holder::Want {
+                        agent: want.agent(),
+                    }),
+                    &resolved,
                     &mut walked,
                 );
             }

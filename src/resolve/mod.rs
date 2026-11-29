@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 mod descent;
 mod readings;
 mod search;
+mod view;
 
 pub(crate) use descent::{rotate_to_first, SharedMemo};
 // Named outside `resolve` only by tests that drive the descent by hand,
@@ -12,8 +13,8 @@ pub(crate) use descent::{rotate_to_first, SharedMemo};
 #[cfg(test)]
 pub(crate) use descent::DescentState;
 pub use readings::MAX_CONDITION_READINGS;
-pub(crate) use readings::as_reached_by;
 pub use search::{HoldsForAny, Proposals, UnnamableVariable};
+pub use view::{Resolved, ResolvedWant};
 
 /// Byte ranges of a behavior name that a substitution filled in. Only ever
 /// used to draw the name with those values wrapped in `<>`.

@@ -37,6 +37,20 @@ compiler holds the interface.
 | `wants()` | every want of every working agent, each resolved once, in one stated order |
 | `loops()` | every circular dependency, each once |
 
+`wants()` has one entry per working agent and distinct want text, by agent
+name, then by want text. An entry holds the agent, the want's text, its
+resolution exactly as `goal` gives it, and every way the agent wrote the want
+(its variants can write the same text with different parts substituted). From
+those it gives the want as written, what `want(agent, want)` gives, and the
+same for each writing, which marks reads. Those are made on asking: the list
+is kept in the memo, but nothing that depends on how a want was written goes
+into the settled answers. Asked again, it is the same list, shared.
+
+The crate also has the same list unresolved: every agent's wants as written,
+in the same order, read straight off the working agents with no lock. A
+reader that needs only who wants what (the inventory's consumers) reads that,
+so asking about one behavior does not resolve every want.
+
 Three more are for the crate only, because nothing outside `src/` asks them:
 a promise's conditions resolved together (`resolve_conditions` today) and the
 candidate search's proposals (`propose`, `propose_pattern`).
@@ -101,6 +115,12 @@ Considered and dropped:
   the path it was reached by.
 - **What depends on how a goal was reached**: the spans a substitution filled
   in. They are put on afterwards (`as_reached_by`), as today.
+
+Both rules are about the settled answers, the ones other descents reuse. The
+list `wants()` hands out is not one of those: it is the finished answer to one
+question, each want asked from an empty stack, so even a want on a loop gets
+what a cold `resolve` gives. How each want was written is kept beside its
+answer and put on only when asked for.
 
 ### An answer does not depend on what was resolved first
 
