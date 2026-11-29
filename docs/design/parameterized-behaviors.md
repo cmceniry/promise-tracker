@@ -345,6 +345,19 @@ changing its serialization and reaching the frontend — scope this phase did no
 need. A promise that depends on itself keeps nothing either way, and a test
 asserts the exact shape.
 
+*Amended (2026-11-28, issue #11).* The decision not to add a field is
+reversed. Since it was made, `src/query.rs` has had to work out again, for
+each new kind of failure, what resolution knew when it returned an empty
+result, and a fix to the candidate search had to reach into the queries for
+that reason. And `cut_short` has shown that a fact can be added without
+changing what existing readers see. So `Offer` gains the promise that made
+it and `Resolution` gains the reason it has no offers, both in-process only:
+not serialized, and no part of equality or `Debug`. The serialized form does
+not change and nothing reaches the frontend, which were the two objections.
+Re-entry still yields a resolution with no offers, and the test of that
+shape stands; the resolution now also says it was cut by a loop. See
+`self-explaining-resolution.md`.
+
 **Memoize completed ground goals.** `promise_graph()` calls `resolve()` once per
 want and re-derives the same subtrees repeatedly. A per-query cache keyed on the
 ground goal string is a straight win and becomes more valuable once one pattern

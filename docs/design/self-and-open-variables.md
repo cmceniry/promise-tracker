@@ -599,6 +599,22 @@ command.
   found for `kc`; only B's `…` answers, for any value`. `CauseKind` is no
   longer `Copy` (the new variant carries data), and `Cause` keeps its
   fields, so existing literals still build.
+
+  *Decided (2026-11-28, issue #11); it takes effect with #13.* Each cause
+  will be read from the reason the empty resolution carries
+  (`Resolution::gap`), and `src/query.rs` will run no search and ask the
+  tracker nothing. Until #13 the paragraph above is how it works.
+
+  | Cause | Read from |
+  |---|---|
+  | `Unprovided` | `Gap::Unpromised`: no promise matches the goal |
+  | `Cycle` | `Gap::Loop` (the cycle guard) or `Gap::TooDeep` (the depth cap), on a goal or on a gathered row whose names all met one |
+  | `Unfound` | `Gap::Unfound`, with its variables and holders, decided where the readings are built |
+  | `CutShort` | `Resolution::is_cut_short`, unchanged |
+  | `WorkLimit` | `Resolution::is_over_work_limit` on the want, unchanged |
+  | not a cause | `Gap::Waiting` (a sibling condition is the cause) and `Gap::WorkLimit` (a goal the limit refused) |
+
+  See `self-explaining-resolution.md`.
 - `Tracker::resolve_conditions(conditions, declared)` takes the promise's
   declared names, for `src/query.rs`, whose `conditions(tracker, promise)`
   now takes the promise.
