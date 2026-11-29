@@ -301,7 +301,10 @@ As built:
   stored. `tracker.resolved().want(agent, want)` does the same for a
   top-level want.
 - `src/marks.rs`: `Marks::new(tracker)` reads every declaration and walks
-  every resolution once, and keeps the spans at two grains. Coarse, by
+  every resolution once, and keeps the spans at two grains. A goal's
+  promises are the ones that made its offers (`Offer::promise`), each
+  recorded once per goal with the goal's values filled in; a goal with no
+  offers records none. Coarse, by
   (agent that needs, name) and (agent that promises, name), for the
   Overview (`need`, `promise`, `edge`, `needed`, `any`). Fine, for a list
   row: (agent, want) → `want`; (agent, promise as written, behavior kept) →
@@ -615,9 +618,13 @@ command.
   | not a cause | `Gap::Waiting` (a sibling condition is the cause) and `Gap::WorkLimit` (a goal the limit refused) |
 
   See `self-explaining-resolution.md`.
-- `Tracker::resolve_conditions(conditions, declared)` takes the promise's
-  declared names, for `src/query.rs`, whose `conditions(tracker, promise)`
-  now takes the promise.
+- `src/query.rs`'s `conditions` judges a promise's conditions by the
+  promise's own offers in the resolution of the behavior it keeps, so the
+  conditions sharing a variable are judged together, by the reading where
+  the most hold. Only where that resolution's question ran out of work before
+  reading the promise in full does it resolve them itself, as it did
+  before: each on its own, or with `Resolved::conditions(promise)` where
+  the promise declares variables. See `self-explaining-resolution.md`.
 
 Loops through a variable, as `Resolved::loops` sees them:
 
@@ -817,7 +824,6 @@ completed is dropped.
   spans through the search (`Pattern::canonical` keeps them), the search's
   stack and memo and the gathered-row cache key on text and spans together
   (`Pattern::key`), and `src/query.rs` reads a row with the spans
-  resolution gave it (`Resolved::propose_pattern`,
-  `Resolved::conditions(promise)`), so the Inventory and CLI agree
-  with resolution. `Pattern::canonical()` renames variables
+  resolution gave it (`Resolved::propose_pattern`, and a promise's own
+  offers), so the Inventory and CLI agree with resolution. `Pattern::canonical()` renames variables
   by order of appearance, for the search's in-progress stack.

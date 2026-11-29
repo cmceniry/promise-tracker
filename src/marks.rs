@@ -32,10 +32,10 @@
 //! substituted. A trail reads neither: it carries its own spans
 //! ([`crate::trace::Trail::labels`]).
 
-use crate::components::{mark_spans, merge_spans, Pattern};
+use crate::components::{mark_spans, merge_spans, Behavior, Pattern};
 use crate::resolve::{Resolution, Spans};
 use crate::Tracker;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The substituted parts of every behavior name in a tracker, by who needs
 /// it and who promises it.
@@ -86,8 +86,9 @@ impl<'a> Holder<'a> {
 /// What [`Marks::walk`] has already been through.
 #[derive(Default)]
 struct Walked {
-    /// Goals whose promises' conditions have been recorded.
-    goals: HashSet<String>,
+    /// By goal, the promises (agent, declaration) whose offers for it have
+    /// had the promise's name and conditions recorded.
+    promises: HashMap<String, Vec<(String, Behavior)>>,
     /// A goal, with the offers that answered it: what hangs under those has
     /// been recorded.
     answers: HashSet<(String, Vec<String>)>,
@@ -136,7 +137,6 @@ impl Marks {
                     continue;
                 }
                 marks.walk(
-                    tracker,
                     Some(Holder::Want {
                         agent: want.agent(),
                     }),
@@ -152,7 +152,7 @@ impl Marks {
                 continue;
             }
             let resolved = tracker.resolved().goal(&behavior);
-            marks.walk(tracker, None, &resolved, &mut walked);
+            marks.walk(None, &resolved, &mut walked);
         }
         marks
     }
@@ -229,46 +229,10 @@ impl Marks {
     }
 
     /// Record a resolution `holder` needs, and everything under it.
-    fn walk(
-        &mut self,
-        tracker: &Tracker,
-        holder: Option<Holder>,
-        resolution: &Resolution,
-        walked: &mut Walked,
-    ) {
+    fn walk(&mut self, holder: Option<Holder>, resolution: &Resolution, walked: &mut Walked) {
         let name = resolution.get_behavior_name();
         if let Some(holder) = holder {
             self.add_held(holder, name, resolution.get_bound());
-        }
-        // The conditions of every promise that could keep this goal, with
-        // only the goal's values filled in. Resolution reads on from there —
-        // the declared variables are found next — but the inventory lists
-        // a promise's conditions at this stage, so it is recorded too.
-        if walked.goals.insert(name.to_string()) {
-            for (agent, variants) in tracker.each_working_agent() {
-                for variant in variants {
-                    for (promise, bindings) in variant.get_matching_provides(name) {
-                        // What this one promise names through a variable in
-                        // the goal. A promise that names it outright has
-                        // that from its declaration already.
-                        let written = promise.get_name_pattern();
-                        if !written.is_ground() {
-                            let kept = written.substitute(&bindings);
-                            self.add_made(agent, written.source(), name, kept.bound());
-                        }
-                        for condition in promise.get_condition_patterns() {
-                            let condition = condition.substitute(&bindings);
-                            self.add_need(agent, condition.source(), condition.bound());
-                            self.add_condition(
-                                agent,
-                                name,
-                                condition.source(),
-                                condition.bound(),
-                            );
-                        }
-                    }
-                }
-            }
         }
         let offers = || {
             resolution
@@ -276,6 +240,49 @@ impl Marks {
                 .iter()
                 .chain(resolution.get_unsatisfying_offers())
         };
+        // The conditions of every promise that made an offer for this goal,
+        // with only the goal's values filled in. Resolution reads on from
+        // there — the declared variables are found next — but the inventory
+        // lists a promise's conditions at this stage, so it is recorded too.
+        // An offer under a gathered row is left to the walk of the behavior
+        // it keeps. Each promise once per goal.
+        for offer in offers() {
+            if offer.get_behavior().is_some() {
+                continue;
+            }
+            let Some(promise) = offer.promise() else {
+                continue;
+            };
+            let agent = offer.get_agent_name();
+            let seen = walked.promises.get(name).is_some_and(|seen| {
+                seen.iter()
+                    .any(|(a, p)| a == agent && p.is_same_declaration(promise))
+            });
+            if seen {
+                continue;
+            }
+            walked
+                .promises
+                .entry(name.to_string())
+                .or_default()
+                .push((agent.to_string(), promise.clone()));
+            let Some(bindings) = promise.match_goal(name) else {
+                continue;
+            };
+            // What this one promise names through a variable in the goal.
+            // A promise that names it outright has that from its
+            // declaration already.
+            let written = promise.get_name_pattern();
+            if !written.is_ground() {
+                let kept = written.substitute(&bindings);
+                self.add_made(agent, written.source(), name, kept.bound());
+            }
+            for condition in promise.get_condition_patterns() {
+                let condition = condition.substitute(&bindings);
+                self.add_need(agent, condition.source(), condition.bound());
+                self.add_condition(agent, name, condition.source(), condition.bound());
+            }
+        }
         let mut kept_names: Vec<String> = vec![];
         for offer in offers() {
             let kept = resolution.kept_by(offer);
@@ -304,7 +311,7 @@ impl Marks {
                 promise: resolution.kept_by(offer),
             };
             for condition in offer.get_resolved_conditions() {
-                self.walk(tracker, Some(holder), condition, walked);
+                self.walk(Some(holder), condition, walked);
             }
         }
     }
@@ -844,6 +851,84 @@ provides:
         assert_eq!(
             m.need("S1", "S1 configured for {{agent}}"),
             "<S1> configured for {{agent}}"
+        );
+    }
+
+    #[test]
+    fn a_gathered_rows_offers_are_marked_under_the_behavior_each_keeps() {
+        let m = Marks::new(&tracker(
+            r#"
+kind: Agent
+name: x
+provides:
+- name: p
+  forSome: [w]
+  conditions: ["{{w}} is up"]
+---
+kind: Agent
+name: e1
+provides:
+- name: "{{!self}} is up"
+---
+kind: Agent
+name: s
+provides:
+- name: "{{who}} is up"
+  conditions: ["{{who}} is fed"]
+"#,
+        ));
+        // Under `e1 is up`: as e1 promises it, as x's row matched it, and
+        // on the line between them.
+        assert_eq!(m.promise("e1", "e1 is up"), "<e1> is up");
+        assert_eq!(m.condition("x", "p", "e1 is up"), "<e1> is up");
+        assert_eq!(m.need("x", "e1 is up"), "<e1> is up");
+        assert_eq!(m.edge("x", "e1", "e1 is up"), "<e1> is up");
+        // Nothing under the row's own text: it is no behavior anyone keeps.
+        assert_eq!(m.promise("e1", "{{w}} is up"), "{{w}} is up");
+        assert_eq!(m.made("s", "{{who}} is up", "{{w}} is up"), "{{w}} is up");
+        assert_eq!(m.condition("s", "{{w}} is up", "{{w}} is fed"), "{{w}} is fed");
+        assert_eq!(m.need("s", "{{w}} is fed"), "{{w}} is fed");
+    }
+
+    #[test]
+    fn a_goal_first_met_refused_is_marked_where_it_is_later_met_with_offers() {
+        // a's want grows one `x` a step down to the depth cap, where
+        // `far` is refused; b, walked after a, wants `far` itself.
+        let far = format!("s{}", "x".repeat(64));
+        let t = tracker(&format!(
+            r#"
+kind: Agent
+name: a
+wants:
+- name: s
+---
+kind: Agent
+name: b
+wants:
+- name: {far}
+---
+kind: Agent
+name: grower
+provides:
+- name: "{{{{x}}}}"
+  conditions: ["{{{{x}}}}x"]
+"#
+        ));
+        // The walk meets `far` first under a's want, with no offers.
+        let mut r = t.resolved().want("a", "s");
+        while r.get_behavior_name() != far {
+            let next = r.get_unsatisfying_offers()[0].get_resolved_conditions()[0].clone();
+            r = next;
+        }
+        assert!(r.get_satisfying_offers().is_empty());
+        assert!(r.get_unsatisfying_offers().is_empty());
+        assert!(!t.resolved().want("b", &far).get_unsatisfying_offers().is_empty());
+
+        let m = Marks::new(&t);
+        assert_eq!(m.made("grower", "{{x}}", &far), format!("<{}>", far));
+        assert_eq!(
+            m.condition("grower", &far, &format!("{}x", far)),
+            format!("<{}>x", far)
         );
     }
 }

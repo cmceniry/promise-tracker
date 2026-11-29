@@ -81,20 +81,25 @@ just build-wasm       # Build legacy WASM package
   "Fold: Unneeded alternatives" display option (`--fold-alternatives`): at
   every depth, a behavior that is kept loses its offers that are not kept,
   each with everything it rests on; a behavior nobody keeps keeps them all.
-  Display only (see `docs/design/fold-alternatives.md`)
+  Display only (see `docs/design/fold-alternatives.md`).
+  `Offer::promise()` is the declaration that made an offer (in-process
+  only; see `docs/design/self-explaining-resolution.md`)
 - `query.rs` - Inventory queries as data: an agent's provides, a behavior's
   providers/consumers, unsatisfied wants with leaf causes (a condition still
   holding a declared variable is `CauseKind::Unfound`, naming the variable
   and any promise that only held for any value; a want that stopped at the
   work limit gets `CauseKind::WorkLimit` first, and a goal the limit refused
-  is not a cause), unused promises.
+  is not a cause), unused promises. A promise's conditions are judged by
+  its own offers in the resolution of the behavior it keeps (resolved
+  apart only when that question ran out of work before reading it in full).
   `QueryOptions::fold_alternatives` drops promises that are not held, for a
   behavior something else keeps, from a behavior's providers and an agent's
   provides; unsatisfied and unused ignore it
 - `marks.rs` - Where substituted values sit in behavior names, for the "Mark:
   Bound values" display option (labels only, never identity): by agent and
   name for the Overview graph, and by want, by one promise and by one
-  promise's condition for the Inventory and CLI rows. A trace carries its own
+  promise's condition for the Inventory and CLI rows, from the promises that
+  made each goal's offers. A trace carries its own
   spans (`Trail::labels`); the text and sequence views read them off the
   resolution
 - `components/` - Domain models: `Agent`, `Behavior`, `SuperAgent`, `Item`

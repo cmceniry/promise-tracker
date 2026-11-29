@@ -46,14 +46,16 @@ simulation, that panel says "not present in this simulation".
 - Searchable agent picker (agent names as the tracker currently presents
   them: SuperAgents when folded, members when unfolded).
 - The agent's provides, one row per behavior. A conditional provide lists its
-  conditions, each marked held / broken (resolved against the tracker).
+  conditions, each marked held / broken, as the promise's own offer in the
+  behavior's resolution has them (see `self-explaining-resolution.md`).
 - Pattern provides are listed apart and marked as patterns.
 
 ### Behaviors (who provides a behavior)
 
 - Searchable behavior picker.
 - **Providers**: each agent offering the behavior, unconditional or
-  conditional; conditional ones list their conditions held / broken.
+  conditional; conditional ones list their conditions held / broken, read
+  the same way.
 - **Consumers**: each agent that wants the behavior, and each agent that needs
   it in a condition (noting which of its provides carries that condition).
 

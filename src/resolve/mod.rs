@@ -1,6 +1,7 @@
-use crate::components::{mark_spans, merge_spans};
+use crate::components::{mark_spans, merge_spans, Behavior};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 mod descent;
 mod readings;
@@ -751,6 +752,11 @@ pub struct Offer {
     /// serialized form.
     #[serde(skip)]
     matched: Spans,
+    /// The promise that made this offer, as its agent declares it, shared
+    /// by every offer it makes for one goal. In-process only: no part of
+    /// equality, of `Debug` or of the serialized form.
+    #[serde(skip)]
+    promise: Option<Arc<Behavior>>,
 }
 
 impl Offer {
@@ -761,6 +767,7 @@ impl Offer {
             behavior: None,
             bound: vec![],
             matched: vec![],
+            promise: None,
         }
     }
 
@@ -771,7 +778,23 @@ impl Offer {
             behavior: None,
             bound: vec![],
             matched: vec![],
+            promise: None,
         }
+    }
+
+    /// This offer, as made by `promise`. Only resolution says which promise
+    /// made an offer.
+    pub(super) fn made_by(mut self, promise: Arc<Behavior>) -> Offer {
+        self.promise = Some(promise);
+        self
+    }
+
+    /// The promise that made this offer, as its agent declares it: before
+    /// the goal's bindings are filled in, so its name is the name as written
+    /// (`{{x}} is up`). None for an offer built by hand or read back from
+    /// JSON.
+    pub fn promise(&self) -> Option<&Behavior> {
+        self.promise.as_deref()
     }
 
     /// This offer, as the answer to a gathered row by way of the concrete
@@ -924,7 +947,7 @@ impl Offer {
     }
 }
 
-/// As [`Resolution`]'s: without the display-only spans.
+/// As [`Resolution`]'s: without the display-only spans or the promise.
 impl std::fmt::Debug for Offer {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("Offer")
@@ -937,7 +960,7 @@ impl std::fmt::Debug for Offer {
 
 /// Equal when the agent, the kept behavior and the conditions are, in any
 /// order. `bound` and `matched` are left out: they only say how to draw the
-/// behavior.
+/// behavior. So is the promise that made it.
 impl PartialEq for Offer {
     fn eq(&self, other: &Self) -> bool {
         if self.agent_name != other.agent_name {

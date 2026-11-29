@@ -30,7 +30,7 @@
 //!   [`unsatisfied`] or [`unused`].
 
 use crate::components::{Behavior, Pattern};
-use crate::resolve::Resolution;
+use crate::resolve::{Offer, Resolution};
 use crate::{HoldsForAny, Tracker};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -250,7 +250,7 @@ pub fn agent_provides(
         if options.fold_self && index.is_self_promise(agent, promise.get_name()) {
             continue;
         }
-        let conditions = conditions(tracker, promise);
+        let conditions = conditions(tracker, agent, promise, promise.get_name());
         let held = conditions.iter().all(|c| c.held);
         // An unneeded alternative: this promise is not held, so if the
         // behavior is kept at all, some other offer keeps it.
@@ -295,13 +295,13 @@ pub fn behavior_use(
 
     let mut providers: Vec<ProviderRow> = vec![];
     for (agent, promise) in index.promises() {
-        let Some(bindings) = promise.match_goal(behavior) else {
+        if promise.match_goal(behavior).is_none() {
             continue;
-        };
+        }
         if folded_away {
             continue;
         }
-        let conditions = conditions(tracker, &promise.instantiate(&bindings));
+        let conditions = conditions(tracker, agent, promise, behavior);
         let pattern = (!promise.get_name_pattern().is_ground()).then(|| promise.get_name().clone());
         let row = ProviderRow {
             agents: vec![agent.clone()],
@@ -623,30 +623,84 @@ fn bundle<T: PartialEq>(rows: Vec<T>, agents: fn(&mut T) -> &mut Vec<String>) ->
     out
 }
 
-/// Whether each of a promise's conditions holds. Conditions that share a
-/// value are judged together, by the value that lets the most of them
-/// hold — all of them, where any value does.
-fn conditions(tracker: &Tracker, promise: &Behavior) -> Vec<ConditionStatus> {
-    let conditions = promise.get_conditions();
-    let declared = promise.get_for_some();
-    let held: Vec<bool> = if !declared.is_empty() {
-        let readings = tracker.resolved().conditions(promise);
-        let count = |r: &Vec<Resolution>| r.iter().filter(|c| c.is_satisfied()).count();
-        let mut best: Option<&Vec<Resolution>> = None;
+/// Whether each of `agent`'s `promise`'s conditions holds, for the behavior
+/// `kept` it keeps. `promise` is as the agent declares it, and each row's
+/// text is its condition with what `kept` bound filled in.
+///
+/// The promise's own offers say it: those in `kept`'s resolution that
+/// `agent` made by this promise. All conditions hold if one of them is kept;
+/// otherwise the first with the most conditions holding says which do.
+fn conditions(
+    tracker: &Tracker,
+    agent: &str,
+    promise: &Behavior,
+    kept: &str,
+) -> Vec<ConditionStatus> {
+    let instantiated;
+    let shown = match promise.match_goal(kept) {
+        Some(bindings) if !bindings.is_empty() => {
+            instantiated = promise.instantiate(&bindings);
+            &instantiated
+        }
+        _ => promise,
+    };
+    let conditions = shown.get_conditions();
+    if conditions.is_empty() {
+        return vec![];
+    }
+    let resolved = tracker.resolved().goal(kept);
+    let own = |o: &&Offer| {
+        o.get_agent_name() == agent && o.promise().is_some_and(|p| p.is_same_declaration(promise))
+    };
+    let held: Vec<bool> = if resolved.get_satisfying_offers().iter().any(|o| own(&o)) {
+        vec![true; conditions.len()]
+    } else {
+        let offers: Vec<&Offer> = resolved.get_unsatisfying_offers().iter().filter(own).collect();
+        // Did the goal's question read this promise in full? Not when it
+        // ran out of work first: the promise then has no offer, or one
+        // resting on a condition the work limit stopped.
+        let read_in_full = !offers.is_empty()
+            && !offers
+                .iter()
+                .flat_map(|o| o.get_resolved_conditions())
+                .any(|c| !c.is_satisfied() && c.is_over_work_limit());
+        let readings: Vec<Vec<bool>> = if read_in_full {
+            offers
+                .iter()
+                .map(|o| {
+                    o.get_resolved_conditions()
+                        .iter()
+                        .map(|c| c.is_satisfied())
+                        .collect()
+                })
+                .collect()
+        } else if shown.get_for_some().is_empty() {
+            // The one case where the conditions are resolved here, apart
+            // from the goal: each as a question of its own, or, just
+            // below, conditions that share a value as one question.
+            vec![conditions
+                .iter()
+                .map(|c| tracker.resolved().goal(c).is_satisfied())
+                .collect()]
+        } else {
+            tracker
+                .resolved()
+                .conditions(shown)
+                .iter()
+                .map(|r| r.iter().map(|c| c.is_satisfied()).collect())
+                .collect()
+        };
+        let count = |r: &Vec<bool>| r.iter().filter(|held| **held).count();
+        let mut best: Option<&Vec<bool>> = None;
         for reading in &readings {
             if best.map_or(true, |b| count(reading) > count(b)) {
                 best = Some(reading);
             }
         }
         match best {
-            Some(reading) => reading.iter().map(|c| c.is_satisfied()).collect(),
+            Some(reading) => reading.clone(),
             None => vec![false; conditions.len()],
         }
-    } else {
-        conditions
-            .iter()
-            .map(|c| tracker.resolved().goal(c).is_satisfied())
-            .collect()
     };
     conditions
         .into_iter()
@@ -2079,5 +2133,375 @@ provides:
         // A question about every want builds it.
         unsatisfied(&t, PLAIN);
         assert!(t.memo().holds_wants());
+    }
+
+    // --- A promise judged by its own offer ---------------------------------
+
+    /// `q` is kept outright by Q1, and by Q2 if `p`; `p` is kept by P1 if
+    /// `q`. Q2's offer reaches `q` again on the way down, so in `q`'s
+    /// resolution its `p` is not kept, though `p` asked on its own is.
+    fn kept_only_through_itself() -> Tracker {
+        tracker(vec![
+            agent("w", vec![], &["q"]),
+            agent("Q1", vec![b("q")], &[]),
+            agent("Q2", vec![bc("q", &["p"])], &[]),
+            agent("P1", vec![bc("p", &["q"])], &[]),
+        ])
+    }
+
+    #[test]
+    fn a_promise_held_only_by_way_of_what_it_keeps_is_not_held() {
+        let t = kept_only_through_itself();
+        // The chain: Q2's offer for `q` is not kept, its `p` not kept.
+        let q = t.resolved().goal("q");
+        assert!(q.is_satisfied());
+        let q2 = &q.get_unsatisfying_offers()[0];
+        assert_eq!(q2.get_agent_name(), "Q2");
+        assert!(!q2.get_resolved_conditions()[0].is_satisfied());
+        assert!(t.resolved().goal("p").is_satisfied());
+
+        // The inventory says the same.
+        let providers = behavior_use(&t, "q", PLAIN).unwrap().providers;
+        assert_eq!(
+            providers,
+            vec![
+                ProviderRow {
+                    agents: names(&["Q1"]),
+                    pattern: None,
+                    conditions: vec![],
+                    held: true,
+                },
+                ProviderRow {
+                    agents: names(&["Q2"]),
+                    pattern: None,
+                    conditions: vec![cond("p", false)],
+                    held: false,
+                },
+            ]
+        );
+        assert_eq!(
+            agent_provides(&t, "Q2", PLAIN).unwrap().provides,
+            vec![ProvideRow {
+                behavior: "q".into(),
+                conditions: vec![cond("p", false)],
+                held: false,
+            }]
+        );
+        // So folding alternatives drops Q2's row, as it drops Q2's offer.
+        let folded = behavior_use(&t, "q", ALTERNATIVES).unwrap().providers;
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].agents, names(&["Q1"]));
+        assert_eq!(
+            q.clone()
+                .without_unneeded_alternatives()
+                .get_unsatisfying_offers()
+                .len(),
+            0
+        );
+        assert!(agent_provides(&t, "Q2", ALTERNATIVES)
+            .unwrap()
+            .provides
+            .is_empty());
+        // P1's own promise is judged in `p`'s resolution, where `q` is kept.
+        assert_eq!(
+            agent_provides(&t, "P1", PLAIN).unwrap().provides,
+            vec![ProvideRow {
+                behavior: "p".into(),
+                conditions: vec![cond("q", true)],
+                held: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn two_promises_of_one_name_are_each_judged_by_their_own_offer() {
+        let t = tracker(vec![
+            agent("a", vec![bc("s", &["c1"]), bc("s", &["c2"])], &[]),
+            agent("cprov", vec![b("c1")], &[]),
+            agent("w", vec![], &["s"]),
+        ]);
+        // The declarations the inventory holds are the ones on the offers.
+        let declared = t.get_agent_promises("a").unwrap();
+        let s = t.resolved().goal("s");
+        assert_eq!(s.get_satisfying_offers()[0].promise(), Some(&declared[0]));
+        assert_eq!(s.get_unsatisfying_offers()[0].promise(), Some(&declared[1]));
+
+        let rows = agent_provides(&t, "a", PLAIN).unwrap().provides;
+        assert_eq!(
+            rows,
+            vec![
+                ProvideRow {
+                    behavior: "s".into(),
+                    conditions: vec![cond("c1", true)],
+                    held: true,
+                },
+                ProvideRow {
+                    behavior: "s".into(),
+                    conditions: vec![cond("c2", false)],
+                    held: false,
+                },
+            ]
+        );
+        let providers = behavior_use(&t, "s", PLAIN).unwrap().providers;
+        assert_eq!(
+            providers
+                .iter()
+                .map(|r| (r.conditions.clone(), r.held))
+                .collect::<Vec<_>>(),
+            vec![
+                (vec![cond("c1", true)], true),
+                (vec![cond("c2", false)], false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_promise_the_work_ran_out_before_is_judged_on_its_own() {
+        // `c on` runs out of work (issue #23's contract); zlast comes last
+        // in name order, so its conditional promise is never tried.
+        let mut t = crate::test_contracts::load(crate::test_contracts::EVER_LONGER_NAMES);
+        t.add_agent(agent("zlast", vec![bc("c on", &["zfed"])], &[]));
+        t.add_agent(agent("zz", vec![b("zfed")], &[]));
+        let c_on = t.resolved().goal("c on");
+        assert!(c_on.is_over_work_limit());
+        assert!(!c_on
+            .get_satisfying_offers()
+            .iter()
+            .chain(c_on.get_unsatisfying_offers())
+            .any(|o| o.get_agent_name() == "zlast"));
+
+        // With no offer to read, its conditions are resolved for it.
+        let row = ProvideRow {
+            behavior: "c on".into(),
+            conditions: vec![cond("zfed", true)],
+            held: true,
+        };
+        assert_eq!(agent_provides(&t, "zlast", PLAIN).unwrap().provides, vec![row]);
+        let providers = behavior_use(&t, "c on", PLAIN).unwrap().providers;
+        let zlast = providers
+            .iter()
+            .find(|r| r.agents == names(&["zlast"]))
+            .unwrap();
+        assert_eq!(zlast.conditions, vec![cond("zfed", true)]);
+        assert!(zlast.held);
+    }
+
+    #[test]
+    fn a_promise_the_work_ran_out_on_is_judged_on_its_own() {
+        // C's chain is deeper than the depth cap, so nothing on it is
+        // stored, and K's five conditions use up the work. zlast's promise
+        // is then read, but its condition is refused: the offer is there,
+        // resting on a goal the limit stopped.
+        let chain: Vec<Behavior> = (0..70)
+            .map(|i| bc(&format!("c{}", i), &[&format!("c{}", i + 1)]))
+            .collect();
+        let t = tracker(vec![
+            agent("C", chain, &[]),
+            agent("K", vec![bc("k", &["c0", "c1", "c2", "c3", "c4"])], &[]),
+            agent("zlast", vec![bc("k", &["zfed"])], &[]),
+            agent("zz", vec![b("zfed")], &[]),
+        ]);
+        let k = t.resolved().goal("k");
+        let offer = k
+            .get_unsatisfying_offers()
+            .iter()
+            .find(|o| o.get_agent_name() == "zlast")
+            .unwrap();
+        let zfed = &offer.get_resolved_conditions()[0];
+        assert!(!zfed.is_satisfied());
+        assert!(zfed.is_over_work_limit());
+
+        // Its conditions are resolved for it: `zfed` is kept outright.
+        let row = ProvideRow {
+            behavior: "k".into(),
+            conditions: vec![cond("zfed", true)],
+            held: true,
+        };
+        assert_eq!(agent_provides(&t, "zlast", PLAIN).unwrap().provides, vec![row]);
+        let providers = behavior_use(&t, "k", PLAIN).unwrap().providers;
+        let zlast = providers
+            .iter()
+            .find(|r| r.agents == names(&["zlast"]))
+            .unwrap();
+        assert_eq!(zlast.conditions, vec![cond("zfed", true)]);
+        assert!(zlast.held);
+    }
+
+    #[test]
+    fn a_name_written_two_ways_is_judged_by_the_declaration_listed() {
+        // `web` writes one name outright and through `{{!self}}`. The two
+        // read alike, but only the second has `web` as a value R's
+        // `{{who}}/prod reads R1` can take, so only its offer is kept. The
+        // inventory lists the first, and judges it by its own offer.
+        let t = crate::test_contracts::load(
+            r#"
+kind: Agent
+name: web
+provides:
+  - name: "web is served"
+    forSome: [env]
+    conditions: ["web/{{env}} reads R1"]
+  - name: "{{!self}} is served"
+    forSome: [env]
+    conditions: ["{{!self}}/{{env}} reads R1"]
+---
+kind: Agent
+name: R
+provides:
+  - name: "{{who}}/prod reads R1"
+"#,
+        );
+        let served = t.resolved().goal("web is served");
+        assert_eq!(served.get_satisfying_offers().len(), 1);
+        assert_eq!(served.get_unsatisfying_offers().len(), 1);
+        assert_eq!(t.get_agent_promises("web").unwrap().len(), 1);
+
+        let rows = agent_provides(&t, "web", PLAIN).unwrap().provides;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].behavior, "web is served");
+        assert!(!rows[0].held);
+    }
+
+    #[test]
+    fn a_promise_whose_own_conditions_use_up_the_work_is_judged_condition_by_condition() {
+        // K's first five conditions use up the work, so `zfed` is refused
+        // in `k`'s resolution. Asked on its own it is kept outright.
+        let chain: Vec<Behavior> = (0..70)
+            .map(|i| bc(&format!("c{}", i), &[&format!("c{}", i + 1)]))
+            .collect();
+        let t = tracker(vec![
+            agent("C", chain, &[]),
+            agent("K", vec![bc("k", &["c0", "c1", "c2", "c3", "c4", "zfed"])], &[]),
+            agent("zz", vec![b("zfed")], &[]),
+        ]);
+        let k = t.resolved().goal("k");
+        let refused = &k.get_unsatisfying_offers()[0].get_resolved_conditions()[5];
+        assert_eq!(refused.get_behavior_name(), "zfed");
+        assert!(!refused.is_satisfied());
+        assert!(refused.is_over_work_limit());
+
+        let rows = agent_provides(&t, "K", PLAIN).unwrap().provides;
+        assert_eq!(
+            rows[0].conditions,
+            vec![
+                cond("c0", false),
+                cond("c1", false),
+                cond("c2", false),
+                cond("c3", false),
+                cond("c4", false),
+                cond("zfed", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_promises_alike_but_for_a_conditions_filled_in_part_are_told_apart() {
+        // Both promises read `web is served` if `web/{{env}} reads R1`. Only
+        // the second has `web` in its condition as a value, which R's
+        // `{{who}}/prod reads R1` can take; the first is listed.
+        let t = crate::test_contracts::load(
+            r#"
+kind: Agent
+name: web
+provides:
+  - name: "web is served"
+    forSome: [env]
+    conditions: ["web/{{env}} reads R1"]
+  - name: "web is served"
+    forSome: [env]
+    conditions: ["{{!self}}/{{env}} reads R1"]
+---
+kind: Agent
+name: R
+provides:
+  - name: "{{who}}/prod reads R1"
+"#,
+        );
+        let served = t.resolved().goal("web is served");
+        assert_eq!(served.get_satisfying_offers().len(), 1);
+        assert_eq!(served.get_unsatisfying_offers().len(), 1);
+        let rows = agent_provides(&t, "web", PLAIN).unwrap().provides;
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].held);
+    }
+
+    #[test]
+    fn the_declarations_compared_are_the_ones_resolution_wrapped() {
+        // A SuperAgent's members, an Instance and `{{!self}}`, folded and
+        // unfolded: every promise the inventory holds for an agent is the
+        // one on that agent's offers, filled-in parts and all.
+        let yaml = r#"
+kind: SuperAgent
+name: sa1
+agents: [m1, m2]
+---
+kind: Agent
+name: m1
+provides:
+  - name: "{{!self}} is up"
+    conditions: ["{{!self}} is fed"]
+---
+kind: Agent
+name: m2
+provides:
+  - name: "{{!self}} is fed"
+---
+kind: Agent
+name: base
+provides:
+  - name: "{{!self}} serves {{x}}"
+    conditions: ["{{x}} is up"]
+---
+kind: Instance
+name: inst
+base: base
+bindings:
+  x: m1
+---
+kind: Agent
+name: w
+wants:
+  - name: "inst serves m1"
+  - name: "m1 is up"
+  - name: "sa1 is up"
+"#;
+        for fold in [true, false] {
+            let mut t = crate::test_contracts::load(yaml);
+            t.set_fold_collectives(fold);
+            let mut checked: BTreeSet<String> = BTreeSet::new();
+            let agents: Vec<String> = t.get_working_agent_names().into_iter().cloned().collect();
+            for agent in agents {
+                for promise in t.get_agent_promises(&agent).unwrap() {
+                    if !promise.get_name_pattern().is_ground() {
+                        continue;
+                    }
+                    let r = t.resolved().goal(promise.get_name());
+                    let mine: Vec<&Offer> = r
+                        .get_satisfying_offers()
+                        .iter()
+                        .chain(r.get_unsatisfying_offers())
+                        .filter(|o| o.get_agent_name() == agent)
+                        .collect();
+                    assert!(!mine.is_empty(), "{} {}", agent, promise.get_name());
+                    checked.insert(format!("{}: {}", agent, promise.get_name()));
+                    assert!(
+                        mine.iter().any(|o| o
+                            .promise()
+                            .is_some_and(|p| p.is_same_declaration(&promise))),
+                        "{} {}",
+                        agent,
+                        promise.get_name()
+                    );
+                }
+            }
+            let expected: &[&str] = if fold {
+                &["inst: inst serves m1", "sa1: m1 is up", "sa1: m2 is fed"]
+            } else {
+                &["inst: inst serves m1", "m1: m1 is up", "m2: m2 is fed"]
+            };
+            for e in expected {
+                assert!(checked.contains(*e), "{:?} lacks {}", checked, e);
+            }
+        }
     }
 }

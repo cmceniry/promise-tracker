@@ -46,11 +46,13 @@ The resolution is a finite tree (cycles are cut while resolving), so the rule
 is plain recursion. An offer that failed only because it ran into a cycle is
 an unsatisfying offer like any other.
 
-Known divergence: such an offer can be held when resolved on its own (`Q2`
-provides `q` if `p`, `P1` provides `p` if `q`, `Q1` provides `q` outright).
-The chain views then fold `Q2` away under `q`, while the Inventory, which
-judges each promise from the top, still lists it as a held provider. The
-cycle cut is older than this option; the option only makes it visible.
+One offer of this kind fails only by way of the behavior it keeps (`Q2`
+provides `q` if `p`, `P1` provides `p` if `q`, `Q1` provides `q` outright):
+under `q`, `Q2`'s `p` reaches `q` again and is cut, though `p` asked on its
+own is kept. The Inventory reads a promise's own offer in the resolution of the
+behavior it keeps (`self-explaining-resolution.md`), so it says what the
+chain views say: `Q2`'s row for `q` is not held, `p` broken, and with this
+option on it is dropped, as `Q2`'s offer is under `q`.
 
 It runs first, on the tree; Self promises and Bundle then apply to what is
 left, as they always have.

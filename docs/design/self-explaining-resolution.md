@@ -1,8 +1,8 @@
 # A resolution that explains itself
 
-**Status**: Decided in issue #11. To be implemented in #12 (the promise
-behind an offer) and #13 (the reason behind a gap). #14 (the behavior an
-offer keeps) is implemented
+**Status**: Decided in issue #11. #12 (the promise behind an offer) and
+#14 (the behavior an offer keeps) are implemented; #13 (the reason behind a
+gap) is to come
 **Date**: 2026-11-28
 
 ## Goal
@@ -144,3 +144,64 @@ a gathered row's provider under the row's pattern text, never under the
 behavior the offer keeps. Its only consumer, the `PromiseNetworkGraph`
 component, is not mounted in any view. Making it agree means deciding how
 that graph draws a gathered row, a view decision left open.
+
+## The promise behind an offer, as implemented
+
+Issue #12. `descend` wraps each matching declaration, as the working agent
+holds it, in one `Arc` and puts it on every offer that promise makes for
+the goal: the unconditional one, the kept ones and the ones not kept. A
+gathered row's copies, `as_reached_by` and
+`without_unneeded_alternatives` clone offers, and keep it. Nothing
+serialized, compared or printed changed.
+
+**The Inventory.** `src/query.rs`'s `conditions` takes the agent, the
+promise as declared and the behavior it keeps, and reads the offers in that
+behavior's resolution that the agent made by that promise. All conditions
+hold if one of them is kept; otherwise the first with the most conditions
+holding says which do. The declarations compared are the ones
+`get_agent_promises` holds, read off the same working agents, so they are
+the ones on the offers, for a SuperAgent folded or unfolded, an Instance
+and `{{!self}}` alike; they are compared with their filled-in parts
+(`Behavior::is_same_declaration`).
+
+"Held" now means one thing: what the promise's offer says in the resolution
+of the behavior it keeps. Before, the Inventory resolved a promise's
+conditions on their own, one step lower and with nothing in progress above
+them. For a valid contract inside the work limit the two differ in two
+cases, and in both the Inventory now says what the chain views say:
+
+- a promise held only by way of the behavior it keeps, the case
+  `fold-alternatives.md` describes: not held;
+- a promise whose chain of conditions reaches the depth cap from the
+  behavior it keeps but not from its first condition (a chain exactly at the
+  cap): not held.
+
+One case remains where it resolves the conditions itself: the question for
+the behavior ran out of work before it read the promise in full. The promise
+then has no offer there, or some offer of it rests on a condition the work
+limit stopped. Such an offer says how far resolution went, not whether the
+condition holds. The conditions are then judged exactly as they were before
+this change: each as a question of its own, or, for a promise that declares
+variables, together through `Resolved::conditions(promise)`, by the reading
+where the most hold. The code says so in that one place.
+
+Inside that case the Inventory can still differ from the chain views, as it
+did before: a condition the chain shows as stopped at the limit can show as
+held, and so can a promise held only by way of the behavior it keeps. A
+contract none of whose questions runs out of work never takes this path. A
+question can run out and still keep its goal, and then nothing is marked
+over the limit (`resolved-view.md`), so `validate` passing does not by
+itself mean the path was not taken.
+
+**Marks.** `Marks` walks the offers, not the working agents: for each offer
+to a concrete goal, the offer's promise and `promise.match_goal(goal)` give
+what was recorded before, the promise's name as kept and its conditions
+with the goal's values filled in, once per goal, agent and promise. It
+records what resolution reached, so two things are no longer marked:
+
+- the conditions of a promise that matches a goal but made no offer for
+  it: the goal was refused at the depth cap or the work limit, or the
+  promise was skipped once the question ran out;
+- what a parameterized promise "kept" by matching a gathered row's pattern
+  text (`{{doc}} shows usage` with `x = {{doc}}`). The offers under a row
+  are left to the walk of the concrete behavior each keeps.

@@ -148,6 +148,10 @@ impl crate::Tracker {
                     if state.ran_out && !behavior.is_unconditional() {
                         continue;
                     }
+                    // The promise as its agent declares it, once, for every
+                    // offer it makes here.
+                    let promise = Arc::new(behavior);
+                    let behavior: &crate::components::Behavior = &promise;
                     // The parts of the goal this promise names through a
                     // variable, for display: what its agent's own name or
                     // an Instance binding filled in, and what a
@@ -159,7 +163,11 @@ impl crate::Tracker {
                         .to_vec();
                     // if unconditional, add this as a satisfied Offer
                     if behavior.is_unconditional() {
-                        r = r.add_satisfying_offer(Offer::new(agent_name).with_bound(bound));
+                        r = r.add_satisfying_offer(
+                            Offer::new(agent_name)
+                                .with_bound(bound)
+                                .made_by(promise.clone()),
+                        );
                         continue;
                     }
                     // resolve conditions, with whatever the goal bound
@@ -170,7 +178,7 @@ impl crate::Tracker {
                         .iter()
                         .map(|c| c.substitute(&bindings))
                         .collect();
-                    let readings = self.readings(&behavior, &conditions, &mut state.memo);
+                    let readings = self.readings(behavior, &conditions, &mut state.memo);
                     let (combinations, below, cut_short) =
                         self.resolve_readings(readings, conditions.len(), state);
                     height = deepest(height, below);
@@ -180,13 +188,15 @@ impl crate::Tracker {
                         if resolved_conditions.iter().all(|x| x.is_satisfied()) {
                             r = r.add_satisfying_offer(
                                 Offer::new_conditional(agent_name, resolved_conditions)
-                                    .with_bound(bound.clone()),
+                                    .with_bound(bound.clone())
+                                    .made_by(promise.clone()),
                             );
                         // otherwise, add this as an unsatisfied Offer
                         } else {
                             r = r.add_unsatisfying_offer(
                                 Offer::new_conditional(agent_name, resolved_conditions)
-                                    .with_bound(bound.clone()),
+                                    .with_bound(bound.clone())
+                                    .made_by(promise.clone()),
                             );
                         }
                     }
@@ -575,5 +585,109 @@ mod tests {
         assert!(!kept.get_unsatisfying_offers().is_empty());
         assert_eq!(t.resolved().goal("c on").is_over_work_limit(), false);
         assert!(!t.resolved().over_work_limit().contains(&"c on".to_string()));
+    }
+
+    #[test]
+    fn an_offer_names_the_promise_that_made_it() {
+        use crate::resolve::{Offer, Resolution};
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("s").with_conditions(vec![String::from("c1")]),
+            Behavior::build("s").with_conditions(vec![String::from("c2")]),
+            Behavior::build("c1"),
+        ]));
+        t.add_agent(Agent::build("u").with_provides(vec![Behavior::build("s")]));
+        let a = t.get_agent_promises("a").unwrap();
+        let u = t.get_agent_promises("u").unwrap();
+
+        // Two promises of one name: each offer names its own, and an
+        // offer with no conditions carries its promise too.
+        let s = t.resolved().goal("s");
+        let named = |o: &Offer| (o.get_agent_name().to_string(), o.promise().cloned());
+        assert_eq!(
+            s.get_satisfying_offers().iter().map(named).collect::<Vec<_>>(),
+            vec![
+                ("a".to_string(), Some(a[0].clone())),
+                ("u".to_string(), Some(u[0].clone())),
+            ]
+        );
+        assert_eq!(
+            s.get_unsatisfying_offers().iter().map(named).collect::<Vec<_>>(),
+            vec![("a".to_string(), Some(a[1].clone()))]
+        );
+
+        // An offer built by hand names none.
+        assert_eq!(Offer::new("a").promise(), None);
+        assert_eq!(Offer::new_conditional("a", vec![]).promise(), None);
+
+        // It is no part of equality, of `Debug` or of the serialized form.
+        let by_hand = Resolution::new("s")
+            .add_satisfying_offer(Offer::new_conditional(
+                "a",
+                vec![Resolution::new("c1").add_satisfying_offer(Offer::new("a"))],
+            ))
+            .add_satisfying_offer(Offer::new("u"))
+            .add_unsatisfying_offer(Offer::new_conditional("a", vec![Resolution::new("c2")]));
+        assert_eq!(s, by_hand);
+        assert_eq!(format!("{:?}", s), format!("{:?}", by_hand));
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(text, serde_json::to_string(&by_hand).unwrap());
+        let back: Resolution = serde_json::from_str(&text).unwrap();
+        assert!(back.get_satisfying_offers().iter().all(|o| o.promise().is_none()));
+
+        // Folding alternatives keeps it.
+        let folded = s.clone().without_unneeded_alternatives();
+        assert_eq!(
+            folded.get_satisfying_offers().iter().map(named).collect::<Vec<_>>(),
+            vec![
+                ("a".to_string(), Some(a[0].clone())),
+                ("u".to_string(), Some(u[0].clone())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_gathered_rows_offers_and_a_want_name_their_promises() {
+        let yaml = r#"
+kind: Agent
+name: x
+provides:
+  - name: p
+    forSome: [w]
+    conditions: ["{{w}} is up"]
+---
+kind: Agent
+name: e1
+wants:
+  - name: "{{!self}} is up"
+provides:
+  - name: "{{!self}} is up"
+"#;
+        let t = crate::test_contracts::load(yaml);
+        let x = t.get_agent_promises("x").unwrap();
+        let e1 = t.get_agent_promises("e1").unwrap();
+
+        let p = t.resolved().goal("p");
+        let offer = &p.get_satisfying_offers()[0];
+        assert!(offer.promise().unwrap().is_same_declaration(&x[0]));
+        // The row's offer is a copy of the concrete behavior's, and names
+        // the same promise, filled-in parts and all.
+        let row = &offer.get_resolved_conditions()[0];
+        assert_eq!(row.get_behavior_name(), "{{w}} is up");
+        let under_row = &row.get_satisfying_offers()[0];
+        assert_eq!(under_row.get_behavior(), Some("e1 is up"));
+        assert!(under_row.promise().unwrap().is_same_declaration(&e1[0]));
+        let concrete = t.resolved().goal("e1 is up");
+        assert!(concrete.get_satisfying_offers()[0]
+            .promise()
+            .unwrap()
+            .is_same_declaration(&e1[0]));
+
+        // A want, put on as its agent wrote it, keeps it as well.
+        let want = t.resolved().want("e1", "e1 is up");
+        assert!(want.get_satisfying_offers()[0]
+            .promise()
+            .unwrap()
+            .is_same_declaration(&e1[0]));
     }
 }

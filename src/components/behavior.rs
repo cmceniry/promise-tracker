@@ -164,6 +164,21 @@ impl Behavior {
         self.instantiate(&crate::components::pattern::self_bindings(name))
     }
 
+    /// Equal, and with the same parts of the name and of each condition
+    /// filled in by a substitution. `==` compares the text alone, so an
+    /// agent that writes one name outright and again through `{{!self}}`
+    /// has two equal promises; they are not the same declaration, and the
+    /// wording rule can read their conditions differently.
+    pub(crate) fn is_same_declaration(&self, other: &Behavior) -> bool {
+        self == other
+            && self.name.bound() == other.name.bound()
+            && self
+                .conditions
+                .iter()
+                .zip(&other.conditions)
+                .all(|(a, b)| a.bound() == b.bound())
+    }
+
     pub fn has_none_of_these_conditions(&self, conditions: &HashSet<String>) -> bool {
         !self
             .conditions
