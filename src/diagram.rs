@@ -10,11 +10,10 @@ use crate::resolve::{Offer, Resolution};
 pub struct DiagramInput<'a> {
     pub component: &'a str,
     pub behavior: &'a str,
-    pub satisfied: &'a [Offer],
-    pub unsatisfied: &'a [Offer],
-    /// The parts of `behavior` whoever needs it filled in; see
-    /// [`Resolution::get_bound`]. Only read when marking is on.
-    pub bound: &'a [(usize, usize)],
+    /// The resolution of `behavior`: its offers, the behavior each keeps
+    /// ([`Resolution::kept_by`]), and the parts whoever needs it filled in
+    /// ([`Resolution::get_bound`], only read when marking is on).
+    pub resolution: &'a Resolution,
 }
 
 /// What to draw.
@@ -147,8 +146,7 @@ fn arrow_label(promises: &[Promise]) -> String {
 /// The steps for one offer: its arrow, unless hidden, then its conditions.
 fn offer_steps(
     component: &str,
-    behavior: &str,
-    bound: &[(usize, usize)],
+    resolution: &Resolution,
     offer: &Offer,
     held: bool,
     options: DiagramOptions,
@@ -157,7 +155,7 @@ fn offer_steps(
     let hidden = !options.show_self_promises && component == agent_name;
     // An offer answering a gathered row is drawn under the concrete behavior
     // it keeps.
-    let behavior = offer.get_behavior().unwrap_or(behavior);
+    let behavior = resolution.kept_by(offer);
 
     let mut ret = Vec::new();
     if !hidden {
@@ -167,7 +165,11 @@ fn offer_steps(
             promises: vec![Promise {
                 behavior: behavior.to_string(),
                 held,
-                label: marked(behavior, &offer.kept_spans(bound), options),
+                label: marked(
+                    behavior,
+                    &offer.kept_spans(resolution.get_bound()),
+                    options,
+                ),
             }],
         });
     }
@@ -178,9 +180,7 @@ fn offer_steps(
             DiagramInput {
                 component: agent_name,
                 behavior: condition.get_behavior_name(),
-                satisfied: condition.get_satisfying_offers(),
-                unsatisfied: condition.get_unsatisfying_offers(),
-                bound: condition.get_bound(),
+                resolution: condition,
             },
             options,
         ));
@@ -205,15 +205,14 @@ fn only_self_offers(component: &str, offers: &[Offer], options: DiagramOptions) 
 /// left in it is dropped when the diagram is written out.
 fn group_step(
     component: &str,
-    behavior: &str,
-    bound: &[(usize, usize)],
+    resolution: &Resolution,
     offers: &[Offer],
     held: bool,
     options: DiagramOptions,
 ) -> Step {
     let body: Vec<Step> = offers
         .iter()
-        .flat_map(|offer| offer_steps(component, behavior, bound, offer, held, options))
+        .flat_map(|offer| offer_steps(component, resolution, offer, held, options))
         .collect();
     let rect = if only_self_offers(component, offers, options) {
         None
@@ -228,14 +227,15 @@ fn generate_steps(input: DiagramInput, options: DiagramOptions) -> Vec<Step> {
     let DiagramInput {
         component,
         behavior,
-        satisfied,
-        unsatisfied,
-        bound,
+        resolution,
     } = input;
+    let satisfied = resolution.get_satisfying_offers();
+    let unsatisfied = resolution.get_unsatisfying_offers();
+    let bound = resolution.get_bound();
 
     let mut ret = vec![
-        group_step(component, behavior, bound, satisfied, true, options),
-        group_step(component, behavior, bound, unsatisfied, false, options),
+        group_step(component, resolution, satisfied, true, options),
+        group_step(component, resolution, unsatisfied, false, options),
     ];
 
     // Handle case with no offers (error state - red rectangle with X).
@@ -377,9 +377,7 @@ pub fn diagram_with(
         DiagramInput {
             component,
             behavior,
-            satisfied: resolution.get_satisfying_offers(),
-            unsatisfied: resolution.get_unsatisfying_offers(),
-            bound: resolution.get_bound(),
+            resolution,
         },
         options,
     );

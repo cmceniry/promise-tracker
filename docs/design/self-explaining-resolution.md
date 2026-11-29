@@ -1,8 +1,8 @@
 # A resolution that explains itself
 
 **Status**: Decided in issue #11. To be implemented in #12 (the promise
-behind an offer), #13 (the reason behind a gap) and #14 (the behavior an
-offer keeps)
+behind an offer) and #13 (the reason behind a gap). #14 (the behavior an
+offer keeps) is implemented
 **Date**: 2026-11-28
 
 ## Goal
@@ -122,3 +122,25 @@ nothing else.
 What the report prints does not change. `Loop` and `TooDeep` are both
 printed as a cycle, as before; telling them apart in print would be a new
 decision.
+
+## The behavior an offer keeps
+
+Issue #14. An offer under a gathered row names the concrete behavior it
+keeps; an offer for a concrete goal names none, since the goal's name
+already says it. Every reader wrote the same fallback: the offer's
+behavior, or else the goal's name.
+
+The resolution answers it: `Resolution::kept_by(offer)` gives the offer's
+own behavior when it answers a gathered row, and otherwise the resolution's
+name. The diagram, the promise graph, the trace, the marks, the unsatisfied
+report and `marked_offer` all ask it. No field was added, so nothing
+serialized, compared or printed changes.
+
+`Offer::get_behavior()` remains, for the other question: whether an offer
+answers a gathered row at all.
+
+`src/network_diagram.rs` was checked and gives a different answer. It links
+a gathered row's provider under the row's pattern text, never under the
+behavior the offer keeps. Its only consumer, the `PromiseNetworkGraph`
+component, is not mounted in any view. Making it agree means deciding how
+that graph draws a gathered row, a view decision left open.

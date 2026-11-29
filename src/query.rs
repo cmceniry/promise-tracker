@@ -482,7 +482,7 @@ fn leaf_causes(
         let site = CauseSite {
             agent: offer.get_agent_name().to_string(),
             // under a gathered row, the concrete promise the offer keeps
-            provide: offer.get_behavior().unwrap_or(behavior).to_string(),
+            provide: resolution.kept_by(offer).to_string(),
         };
         let conditions = offer.get_resolved_conditions();
         let variable_causes = variable_causes(tracker, conditions, &site);

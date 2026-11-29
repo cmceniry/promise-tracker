@@ -155,11 +155,11 @@ impl PromiseGraphBuilder {
         // An offer answering a gathered row is drawn under the concrete
         // behavior it keeps; the goal itself names none.
         for offer in satisfied {
-            let kept = offer.get_behavior().unwrap_or(behavior);
+            let kept = resolution.kept_by(offer);
             self.emit_offer(requirer, kind, kept, offer, true);
         }
         for offer in unsatisfied {
-            let kept = offer.get_behavior().unwrap_or(behavior);
+            let kept = resolution.kept_by(offer);
             self.emit_offer(requirer, kind, kept, offer, false);
         }
     }

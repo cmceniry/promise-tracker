@@ -278,7 +278,7 @@ impl Marks {
         };
         let mut kept_names: Vec<String> = vec![];
         for offer in offers() {
-            let kept = offer.get_behavior().unwrap_or(name);
+            let kept = resolution.kept_by(offer);
             self.add_offer(offer.get_agent_name(), kept, offer.get_bound());
             match (holder, offer.get_behavior()) {
                 (Some(Holder::Want { agent }), Some(kept)) => {
@@ -301,7 +301,7 @@ impl Marks {
             // offer keeps.
             let holder = Holder::Condition {
                 agent: offer.get_agent_name(),
-                promise: offer.get_behavior().unwrap_or(name),
+                promise: resolution.kept_by(offer),
             };
             for condition in offer.get_resolved_conditions() {
                 self.walk(tracker, Some(holder), condition, walked);

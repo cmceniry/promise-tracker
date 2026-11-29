@@ -735,7 +735,7 @@ impl TrailBuilder {
                 Some(_) => offer.get_matched(),
                 None => resolution.get_bound(),
             };
-            let behavior = offer.get_behavior().unwrap_or(behavior);
+            let behavior = resolution.kept_by(offer);
             let agent = offer.get_agent_name();
             let filled = need_spans(behavior, filled);
             self.spans.add_offer(agent, behavior, offer.get_bound());

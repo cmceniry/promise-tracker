@@ -133,10 +133,13 @@ impl Resolution {
     /// filled in marked. For a gathered row that is the concrete behavior the
     /// offer matched, marked where the goal's variables fell.
     pub fn marked_offer(&self, offer: &Offer) -> String {
-        mark_spans(
-            offer.get_behavior().unwrap_or(&self.behavior_name),
-            &offer.kept_spans(&self.bound),
-        )
+        mark_spans(self.kept_by(offer), &offer.kept_spans(&self.bound))
+    }
+
+    /// The behavior `offer` keeps for this resolution: its own, when it
+    /// answers a gathered row; otherwise this goal's name.
+    pub fn kept_by<'a>(&'a self, offer: &'a Offer) -> &'a str {
+        offer.get_behavior().unwrap_or(&self.behavior_name)
     }
 
     /// The whole resolution with its marks, one line per name: this goal as
@@ -448,6 +451,36 @@ impl Eq for Resolution {}
 #[cfg(test)]
 mod tests_resolution {
     use super::*;
+
+    #[test]
+    fn test_kept_by_is_the_goal_or_the_gathered_rows_own_behavior() {
+        // By hand: a concrete goal, and a gathered row.
+        let concrete = Resolution::new("b1").add_satisfying_offer(Offer::new("a1"));
+        assert_eq!(concrete.kept_by(&concrete.get_satisfying_offers()[0]), "b1");
+        let row = Resolution::new("{{who}} reads r1")
+            .add_unsatisfying_offer(Offer::new("s1").answering("a1 reads r1"));
+        assert_eq!(row.kept_by(&row.get_unsatisfying_offers()[0]), "a1 reads r1");
+
+        // Resolved from a contract: `configured` is concrete, and its one
+        // condition holds a declared variable, so it is a gathered row.
+        let mut t = crate::Tracker::new();
+        t.add_agent(
+            crate::components::Agent::build("op").with_provides(vec![
+                crate::components::Behavior::build("configured")
+                    .with_for_some(vec!["doc".into()])
+                    .with_conditions(vec![String::from("{{doc}} shows usage")]),
+            ]),
+        );
+        t.add_agent(crate::components::Agent::build("d1").with_provides(vec![
+            crate::components::Behavior::build("{{!self}} shows usage"),
+        ]));
+        let goal = t.resolved().goal("configured");
+        let offer = &goal.get_satisfying_offers()[0];
+        assert_eq!(goal.kept_by(offer), "configured");
+        let row = &offer.get_resolved_conditions()[0];
+        assert_eq!(row.get_behavior_name(), "{{doc}} shows usage");
+        assert_eq!(row.kept_by(&row.get_satisfying_offers()[0]), "d1 shows usage");
+    }
 
     #[test]
     fn test_over_work_limit_is_carried_but_is_not_part_of_what_a_resolution_is() {
