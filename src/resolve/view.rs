@@ -3,7 +3,7 @@ use super::readings::as_reached_by;
 use super::search::Proposals;
 use super::Resolution;
 use crate::components::{Behavior, Pattern};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The resolved view of a tracker: what its contracts resolve to, asked
@@ -68,8 +68,8 @@ impl<'a> Resolved<'a> {
         }
     }
 
-    /// Every circular dependency the contract holds, as the loop of goals that
-    /// comes back around to itself.
+    /// The circular dependencies resolution meets in the contract, each as the
+    /// loop of goals that comes back around to itself.
     ///
     /// [`Resolved::goal`] keeps nothing from a promise that depends on
     /// itself: the guard returns an empty resolution, which reads exactly like
@@ -87,6 +87,12 @@ impl<'a> Resolved<'a> {
     /// descent state, and what it recorded is read back. Only the loops
     /// met from those roots: what an earlier question met is not kept. The
     /// finished answer is kept in the memo.
+    ///
+    /// Each root has its own work allowance ([`crate::MAX_QUESTION_WORK`]).
+    /// A root that runs out stops there, so these are the loops met before
+    /// the limit, not necessarily all of them.
+    /// [`Resolved::over_work_limit`] names the roots that ran out and are
+    /// not kept; a root that ran out but is kept is not named anywhere.
     pub fn loops(&self) -> Vec<Vec<String>> {
         let tracker = self.tracker;
         let mut roots: Vec<String> = tracker.get_working_behaviors().into_iter().collect();
@@ -102,6 +108,51 @@ impl<'a> Resolved<'a> {
             let loops: Vec<Vec<String>> = std::mem::take(&mut state.loops).into_iter().collect();
             state.memo.loops = Some(loops.clone());
             loops
+        })
+    }
+
+    /// Every goal that was not resolved in full: each working behavior and
+    /// each want whose resolution stopped at the work limit
+    /// ([`crate::MAX_QUESTION_WORK`]) before it was kept
+    /// ([`Resolution::is_over_work_limit`]). Sorted, each once. Empty for
+    /// any contract resolution gets through.
+    ///
+    /// Each is asked as a question of its own, as [`Resolved::goal`] asks
+    /// it. The finished list is kept in the memo, and so is the wants list
+    /// it reads ([`Resolved::wants`]).
+    pub fn over_work_limit(&self) -> Vec<String> {
+        let tracker = self.tracker;
+        let mut roots: Vec<String> = tracker.get_working_behaviors().into_iter().collect();
+        roots.sort();
+
+        tracker.with_state(|state| {
+            if let Some(known) = &state.memo.over_work_limit {
+                return known.clone();
+            }
+            let mut over: BTreeSet<String> = BTreeSet::new();
+            for root in roots {
+                if tracker.resolve_goal(&root, state).0.is_over_work_limit() {
+                    over.insert(root);
+                }
+            }
+            let wants = match &state.memo.wants {
+                Some(known) => known.clone(),
+                None => {
+                    let built = tracker.resolve_every_want(state);
+                    state.memo.wants = Some(built.clone());
+                    built
+                }
+            };
+            for want in wants.iter() {
+                if want.resolution().is_over_work_limit() {
+                    over.insert(want.want().to_string());
+                }
+            }
+            // The loops met on the way belong to this question, not to
+            // `loops()`: they are not kept.
+            let over: Vec<String> = over.into_iter().collect();
+            state.memo.over_work_limit = Some(over.clone());
+            over
         })
     }
 

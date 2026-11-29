@@ -90,6 +90,11 @@ impl crate::Tracker {
     /// cut group has no reading that holds, and every group with no reading
     /// that holds was cut or fails on a condition itself cut short. Groups
     /// that read alike are ordered by what their readings came to.
+    ///
+    /// Once the question has run out of work (`DescentState::ran_out`) no
+    /// further reading is resolved. A group may then have fewer readings
+    /// than it was given, or none; with none in some group, and more than
+    /// one group, there is nothing to put together and no offer is made.
     pub(super) fn resolve_readings(
         &self,
         readings: Readings,
@@ -113,6 +118,13 @@ impl crate::Tracker {
             let mut held = vec![];
             let mut not_held = vec![];
             for reading in group.readings {
+                // Out of work: the readings left are not tried, here or in
+                // the groups after. A reading under way is finished, each
+                // condition left in it refused at once, so no reading is
+                // ever short of a condition.
+                if state.ran_out {
+                    break;
+                }
                 let (resolved, reading_height) = self.resolve_reading(reading, state);
                 height = deepest(height, reading_height);
                 if resolved.iter().all(|c| c.is_satisfied()) {
@@ -482,6 +494,10 @@ impl crate::Tracker {
         state: &mut DescentState,
     ) -> (Resolution, Option<usize>) {
         let text = pattern.source();
+        // Out of work: refused first, as a goal is (`Tracker::descend`).
+        if state.refuses() {
+            return (Resolution::new(text).with_over_work_limit(), None);
+        }
         if let Some(at) = state.in_progress.iter().position(|g| g == text) {
             state
                 .loops
@@ -502,6 +518,9 @@ impl crate::Tracker {
         let mut height = Some(0);
         let mut gathered_cut_short = false;
         for name in self.gathered_names(pattern, &mut state.memo) {
+            if state.ran_out {
+                break;
+            }
             let (resolved, child) = self.descend(&name, state);
             height = below(height, child);
             // The row stands for each behavior it gathers: if one of those
@@ -523,6 +542,7 @@ impl crate::Tracker {
             r = r.with_cut_short();
         }
         state.in_progress.pop();
+        r = state.finish(r, height);
         if let Some(height) = height {
             state.memo.settled.insert(
                 key,

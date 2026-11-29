@@ -70,7 +70,63 @@ pub fn command(parameters: &Parameters) {
         );
     }
 
+    for problem in work_limit_problems(&tracker) {
+        problems += 1;
+        eprintln!("{}", problem);
+    }
+
     if problems > 0 {
         process::exit(1);
+    }
+}
+
+/// One problem per goal resolution could not get through
+/// (`Resolved::over_work_limit`).
+fn work_limit_problems(tracker: &Tracker) -> Vec<String> {
+    tracker
+        .resolved()
+        .over_work_limit()
+        .iter()
+        .map(|goal| {
+            format!(
+                "`{}` is not resolved in full: its promises lead back to themselves, or on to ever longer names, along too many paths; resolution stopped after {} descents it could not reuse",
+                goal,
+                promise_tracker::MAX_QUESTION_WORK
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use promise_tracker::components::{Agent, Behavior};
+
+    #[test]
+    fn a_goal_not_resolved_in_full_is_a_problem() {
+        let conditional = |name: &str, conditions: &[&str]| {
+            Behavior::build(name).with_conditions(conditions.iter().map(|c| c.to_string()).collect())
+        };
+        // An ordinary loop is resolved in full.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("p").with_provides(vec![
+            conditional("b1", &["b2"]),
+            conditional("b2", &["b1"]),
+        ]));
+        assert!(work_limit_problems(&t).is_empty());
+
+        // Every name needs two longer ones: `a` is never resolved in full.
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("grower")
+                .with_provides(vec![conditional("{{x}}", &["{{x}}x", "{{x}}y"])])
+                .with_wants(vec![Behavior::build("a")]),
+        );
+        assert_eq!(
+            work_limit_problems(&t),
+            vec![
+                "`a` is not resolved in full: its promises lead back to themselves, or on to ever longer names, along too many paths; resolution stopped after 256 descents it could not reuse".to_string(),
+            ]
+        );
     }
 }

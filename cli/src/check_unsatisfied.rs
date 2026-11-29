@@ -125,6 +125,10 @@ fn causes(causes: &[Cause]) -> String {
                     "was cut short: a promise for it has more readings than the cap of {}, and not every one was tried",
                     promise_tracker::MAX_CONDITION_READINGS
                 ),
+                CauseKind::WorkLimit => format!(
+                    "was not resolved in full: resolution stopped after {} descents that a loop or the depth limit kept it from reusing",
+                    promise_tracker::MAX_QUESTION_WORK
+                ),
                 CauseKind::Unfound {
                     variables,
                     holds_for_any,
@@ -233,6 +237,26 @@ mod tests {
             "web runs on {{node}} finds no value for `node`: only host's `{{app}} runs on {{node}}` answered, holding for any value (condition of web is served by op); \
              {{node}} serves web finds no value for `node` (condition of web is served by op)"
         );
+    }
+
+    #[test]
+    fn a_want_not_resolved_in_full_says_what_stopped_it() {
+        // Every name needs two longer ones: more paths than the work limit
+        // lets one want walk.
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("grower")
+                .with_provides(vec![bc("{{x}}", &["{{x}}x", "{{x}}y"])])
+                .with_wants(vec![Behavior::build("a")]),
+        );
+        let rows = query::unsatisfied(&t, QueryOptions::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].causes[0].kind, CauseKind::WorkLimit);
+        assert_eq!(
+            causes(&rows[0].causes[..1]),
+            "a was not resolved in full: resolution stopped after 256 descents that a loop or the depth limit kept it from reusing"
+        );
+        assert!(causes(&rows[0].causes).starts_with("a was not resolved in full: "));
     }
 
     #[test]

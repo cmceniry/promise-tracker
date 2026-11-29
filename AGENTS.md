@@ -60,14 +60,23 @@ just build-wasm       # Build legacy WASM package
   (`resolve_goal`, cycles), `readings.rs` a promise's conditions read as
   groups of readings, `search.rs` the candidate search. `tracker.resolved()`
   (`view.rs`) is the one way to ask: `goal(name)`, `want(agent, want)`,
-  `wants()`, `loops()`, and for the crate only `conditions` and
-  `propose_pattern`; `Tracker` has no resolving methods of its own.
+  `wants()`, `loops()`, `over_work_limit()`, and for the crate only
+  `conditions` and `propose_pattern`; `Tracker` has no resolving methods of
+  its own.
   The memo (settled goals, search answers, loops) belongs to the tracker,
   is shared by clones and dropped by `rebuild`; each stored answer keeps its
   height so the depth cap gives the same answer whatever was asked first.
   `wants()` is the one way to read every want
   resolved: one entry per agent and want, by agent then want, built once and
   kept in the memo; readers iterate it rather than walk agents and `goal`.
+  One question (a goal or want asked from an empty stack) runs until 256
+  descents have finished unstored (`MAX_QUESTION_WORK`): a goal on a
+  loop or over the depth cap is never stored, and is otherwise descended
+  again on every path to it. Past that the question stops; a goal not kept
+  by then is marked (`Resolution::is_over_work_limit`), a kept one never.
+  The check comes before the memo lookup, so the answer is the same cold or
+  warm. `over_work_limit()` lists the marked behaviors and wants; `loops()`
+  gives the loops met before the limit (see `docs/design/resolved-view.md`)
   `Resolution::without_unneeded_alternatives` is the one rule behind the
   "Fold: Unneeded alternatives" display option (`--fold-alternatives`): at
   every depth, a behavior that is kept loses its offers that are not kept,
@@ -76,7 +85,9 @@ just build-wasm       # Build legacy WASM package
 - `query.rs` - Inventory queries as data: an agent's provides, a behavior's
   providers/consumers, unsatisfied wants with leaf causes (a condition still
   holding a declared variable is `CauseKind::Unfound`, naming the variable
-  and any promise that only held for any value), unused promises.
+  and any promise that only held for any value; a want that stopped at the
+  work limit gets `CauseKind::WorkLimit` first, and a goal the limit refused
+  is not a cause), unused promises.
   `QueryOptions::fold_alternatives` drops promises that are not held, for a
   behavior something else keeps, from a behavior's providers and an agent's
   provides; unsatisfied and unused ignore it
@@ -119,8 +130,9 @@ Commands: `agents`, `behavior`, `check-unsatisfied`, `provides` (alias
 `--unfold` (SuperAgent members as agents), `--fold-self`, `--bundle`;
 `check-unsatisfied --summary` lists unsatisfied wants with leaf causes.
 `validate` also runs the checks that need every file: membership cycles,
-dangling instance bases, non-ground wants, and declared variables that can
-be anything (`Tracker::unnamable_variables`).
+dangling instance bases, non-ground wants, declared variables that can
+be anything (`Tracker::unnamable_variables`), and goals not resolved in full
+(`over_work_limit()`).
 `--mark-bound` on `provides` / `providers` / `unused` wraps substituted
 values in `<>` (see `docs/design/self-and-open-variables.md`).
 `--fold-alternatives` on `check-unsatisfied` / `simulate` / `providers` /

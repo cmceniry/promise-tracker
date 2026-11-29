@@ -1,6 +1,6 @@
 # The resolved view
 
-**Status**: Implemented, in issues #6 to #10 and #22
+**Status**: Implemented, in issues #6 to #10, #22 and #23
 **Date**: 2026-11-28
 
 ## Goal
@@ -39,14 +39,15 @@ working agents as written and the view, and nothing else.
 
 ## The interface
 
-`tracker.resolved()` hands out the view. Four questions are public:
+`tracker.resolved()` hands out the view. Five questions are public:
 
 | Question | Answer |
 |---|---|
 | `goal(name)` | one concrete goal, resolved |
 | `want(agent, want)` | a want as its agent wrote it: the same offers, with what the agent's `{{!self}}` or Instance binding filled in |
 | `wants()` | every want of every working agent, each resolved once, in one stated order |
-| `loops()` | every circular dependency, each once |
+| `loops()` | the circular dependencies resolution meets, each once (all of them unless a root ran out of work; see The work limit) |
+| `over_work_limit()` | every goal that was not resolved in full (see The work limit), sorted, each once |
 
 `wants()` has one entry per working agent and distinct want text, by agent
 name, then by want text. An entry holds the agent, the want's text, its
@@ -124,6 +125,7 @@ Considered and dropped:
 - The loops, once asked for: the finished answer, not a running list. A loop
   met while answering some other question is not kept (see Loops).
 - Every want resolved, once asked for (#9).
+- The goals over the work limit, once asked for (#23): the finished list.
 
 ### What is never stored
 
@@ -169,6 +171,120 @@ Considered and dropped: stating the depth cap as the one exception and fixing
 the resolving order. Repeatable, but an answer would still depend on which
 question came first.
 
+## The work limit
+
+Added in issue #23. Two small contracts took minutes or never finished.
+
+### Why one is needed
+
+A goal on a loop, above one, or above a chain that reaches the depth cap is
+never stored (see What is never stored). So it is descended again on every
+path that reaches it: the descent walks every path through such goals, not
+every goal. A few goals tied into loops have more paths than anyone will
+wait for. In ten seconds one of the issue's contracts ran about 12,000
+descents over 18 distinct goals; the other ran about 100,000 and stored
+nothing, because `{{x}}` needing `{{x}}x` answers every goal and every goal
+reaches the cap.
+
+Storing more would not bound it. A resolution is a tree, and for these
+contracts the tree itself unrolls every path. Something has to stop the
+work.
+
+### What is counted
+
+One question is one goal asked from an empty stack: `goal(name)`, each want
+of `wants()`, each root of `loops()` and of `over_work_limit()`. Each has an
+allowance of its own. `conditions(promise)` is one question, with one
+allowance for all the promise's conditions.
+
+A question may start descents until `MAX_QUESTION_WORK` (256) of them have
+finished without their answer being stored. A descent is of a goal or of a
+gathered row. Once that many have finished, the next descent is refused: it
+returns the goal with no offers, marked, and is not stored. The goals under
+way at that moment, at most one per level of the depth cap, still finish.
+
+Only the descents that are not stored are counted, for two reasons. They are
+the only ones the memo cannot save, so they are where the time goes. And
+their number is the same whatever was resolved before: a subtree that can be
+stored costs nothing when it is already in the memo, and counts nothing when
+it is descended cold.
+
+The most any test from before the limit needs is 64, a single chain down to
+the depth cap. The Kubernetes example needs none.
+
+The candidate search keeps the same storing rule and has no limit of its
+own. It costs nothing in either of the issue's contracts.
+
+### An answer still does not depend on what was asked first
+
+The refusal is checked first on the way into a descent: before the cycle
+guard, before the depth cap, and before the memo. Checked after the memo, a
+goal already stored would be handed out where a cold question would have
+been refused, and the answer would depend on what was asked before.
+
+Checked first, the count at every point of a question is the same cold or
+warm, so the question runs out at the same place and gives the same answer.
+The tests ask one contract's wants in two orders, and each want cold and
+after everything else, and compare the answers, the marks and the serialized
+form. One more asks a goal that runs out before it reaches a condition
+someone promises outright, cold and with that condition already stored: it
+is refused both times.
+
+### What a goal that ran out looks like
+
+- A goal refused has no offers and is marked
+  (`Resolution::is_over_work_limit`).
+- Once a question has run out it tries nothing more. The goals under way
+  finish with what they have: no further reading is resolved and no further
+  candidate search is run. A promise with no conditions costs nothing and is
+  still taken.
+- A goal that is kept stays kept, and is never marked: an offer found is an
+  offer. It may show fewer alternatives than a full resolution would.
+- A goal first met after the question ran out is refused whoever promises
+  it, even outright. So a goal whose only keeping offer comes after the
+  point where the work ran out shows as not kept, and marked. Which offers
+  come first is fixed (agents by name, then declaration order), so this is
+  the same every time; it is what "as far as resolution went" means.
+- A goal not kept when its question ran out is marked. It is reported as not
+  resolved in full, not as unprovided and not as a loop.
+- The mark is treated like the one for the reading cap (`is_cut_short`): it
+  is left out of equality and `Debug`, and serialized only when set.
+- A question that ran out is not stored among the settled answers, so asking
+  it again costs the same 256. "An answer cut short is never stored" holds
+  as before. `wants()`, `loops()` and `over_work_limit()` keep their
+  finished lists, as before.
+
+`over_work_limit()` lists every working behavior and every want whose
+resolution is marked. `validate` reports each as a problem and fails. The
+unsatisfied report gives `CauseKind::WorkLimit` first for such a want, and
+does not name a goal that was refused as a cause: it was never descended.
+
+A root that ran out but is kept is not marked, so `over_work_limit()` does
+not list it and `validate` passes it. Its answer is right; the alternatives
+shown for it, and the loops met from it, may be fewer than there are, and
+nothing says so.
+
+### What the limit does not bound
+
+The limit is on descents that cannot be stored. A contract with no loop and
+no chain to the depth cap spends none of it, however large its answer. A
+resolution is a tree, so a contract whose goals share conditions many levels
+deep (each of 24 goals needing the next twice) has an answer of millions of
+nodes, and building it takes as long as it did before the limit. That is a
+different cause from the one in #23, and it is not addressed here.
+
+`validate` asks `over_work_limit()`, which resolves every root, so
+`validate` now takes as long on such a contract as `check-unsatisfied`
+does. Before #23 it resolved nothing.
+
+Considered and dropped:
+
+- *Storing answers cut short, keyed by the stack they met.* It bounds
+  nothing: the answer itself is as large as the paths.
+- *A limit on all descents, stored or not.* Simpler to state, but the count
+  would then depend on what the memo already held, and so would the answer.
+- *A time limit.* Not repeatable.
+
 ## Loops
 
 The descent records each loop as it meets it (#7); there is no second walk.
@@ -176,6 +292,12 @@ Nothing on a loop is ever stored, so a loop is met again by every descent
 that reaches it, and reusing a stored answer can never hide one. `loops()`
 resolves every root (each working behavior, in sort order) and reports what was recorded: each loop once,
 rotated to its first name in sort order.
+
+Each root has its own work allowance (see The work limit), and a root that
+runs out stops there. So `loops()` gives the loops met before the limit, not
+necessarily all of them. `over_work_limit()` names the roots that ran out
+and are not kept. A root that ran out but is kept is not named, so an empty
+`over_work_limit()` does not by itself mean the loops are all of them.
 
 The loops met are kept per question, not across questions. A goal that is
 not one of those roots can sit on a loop the roots never reach, and resolving
@@ -192,3 +314,4 @@ what was asked before. Only the finished report is stored.
 | #9 | `wants()`, read by every reader |
 | #10 | marks reads the view; the engine's parts become private |
 | #22 | callers move to the view; `Tracker`'s six methods go |
+| #23 | the work limit, and `over_work_limit()` |

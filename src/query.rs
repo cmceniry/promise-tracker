@@ -149,6 +149,12 @@ pub enum CauseKind {
     /// for the behavior whose promise was cut, or for a gathered row
     /// standing for it.
     CutShort,
+    /// The want is not kept, but it was not resolved in full: resolution
+    /// stopped at the work limit ([`crate::MAX_QUESTION_WORK`]), after that
+    /// many descents a loop or the depth cap kept it from reusing, with
+    /// promises still untried. Reported for the want itself, first; the
+    /// other causes are only as far as resolution went.
+    WorkLimit,
     /// A condition still holding a declared (`forSome`) variable that no
     /// promise names a value for.
     Unfound {
@@ -186,7 +192,8 @@ pub struct UnsatisfiedRow {
     /// One agent, or several when bundled.
     pub agents: Vec<String>,
     pub behavior: String,
-    /// Sorted, without repeats; a [`CauseKind::CutShort`] cause comes first.
+    /// Sorted, without repeats; a [`CauseKind::WorkLimit`] cause comes
+    /// first, then any [`CauseKind::CutShort`].
     pub causes: Vec<Cause>,
 }
 
@@ -362,9 +369,19 @@ pub fn unsatisfied(tracker: &Tracker, options: QueryOptions) -> Vec<UnsatisfiedR
         leaf_causes(tracker, resolution, None, &mut causes);
         // Where the cap cut resolution short, that is said first: the
         // rest are only as far as resolution went.
-        let (mut first, rest): (Vec<Cause>, Vec<Cause>) = causes
+        let (cut_short, rest): (Vec<Cause>, Vec<Cause>) = causes
             .into_iter()
             .partition(|c| c.kind == CauseKind::CutShort);
+        // And before that, that the want itself was not resolved in full.
+        let mut first: Vec<Cause> = vec![];
+        if resolution.is_over_work_limit() {
+            first.push(Cause {
+                behavior: want.want().to_string(),
+                kind: CauseKind::WorkLimit,
+                needed_by: None,
+            });
+        }
+        first.extend(cut_short);
         first.extend(rest);
         rows.push(UnsatisfiedRow {
             agents: vec![want.agent().to_string()],
@@ -437,6 +454,11 @@ fn leaf_causes(
     let behavior = resolution.get_behavior_name();
     let offers = resolution.get_unsatisfying_offers();
     if offers.is_empty() && resolution.get_satisfying_offers().is_empty() {
+        // Stopped at the work limit with nothing tried: neither unprovided
+        // nor a loop, as far as anyone knows. The want says so.
+        if resolution.is_over_work_limit() {
+            return;
+        }
         out.insert(Cause {
             behavior: behavior.to_string(),
             kind: if tracker.has_provider(behavior) {
@@ -504,6 +526,8 @@ fn variable_causes(
         .filter(|c| {
             c.get_satisfying_offers().is_empty() && c.get_unsatisfying_offers().is_empty()
         })
+        // A row the work limit refused was never read: not a cause.
+        .filter(|c| !c.is_over_work_limit())
         .map(|c| (c.get_behavior_name(), Pattern::parse_lossy(c.get_behavior_name())))
         .filter(|(_, p)| !p.is_ground())
         .collect();
@@ -1038,6 +1062,82 @@ provides:
                 }),
             }]
         );
+    }
+
+    #[test]
+    fn a_goal_the_work_limit_refused_is_not_a_cause() {
+        use crate::resolve::Offer;
+        // `c` is promised only through itself, and so is `a is ready`
+        // through its row.
+        let t = tracker(vec![
+            agent("p", vec![bc("w", &["c"]), bc("c", &["c"])], &["w"]),
+            agent("a", vec![bfs("a is ready", &["x"], &["{{x}} is ready"])], &[]),
+        ]);
+        let causes_of = |condition: Resolution, promise: &str| {
+            let r = Resolution::new(promise)
+                .add_unsatisfying_offer(Offer::new_conditional("p", vec![condition]));
+            let mut out = BTreeSet::new();
+            leaf_causes(&t, &r, None, &mut out);
+            out.into_iter().map(|c| (c.behavior, c.kind)).collect::<Vec<_>>()
+        };
+        // With no offers and nothing said, a goal someone promises sits on
+        // a loop, and so does a row whose variables are all named.
+        assert_eq!(
+            causes_of(Resolution::new("c"), "w"),
+            vec![("c".to_string(), CauseKind::Cycle)]
+        );
+        assert_eq!(
+            causes_of(Resolution::new("{{x}} is ready"), "a is ready"),
+            vec![("{{x}} is ready".to_string(), CauseKind::Cycle)]
+        );
+        // Refused at the work limit, it was never descended: no cause.
+        assert_eq!(causes_of(Resolution::new("c").with_over_work_limit(), "w"), vec![]);
+        assert_eq!(
+            causes_of(
+                Resolution::new("{{x}} is ready").with_over_work_limit(),
+                "a is ready"
+            ),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn a_want_out_of_work_says_so_first_and_names_no_goal_never_tried() {
+        // Every name needs two longer ones, each down to the depth cap.
+        let t = tracker(vec![agent(
+            "grower",
+            vec![bc("{{x}}", &["{{x}}x", "{{x}}y"])],
+            &["a"],
+        )]);
+        let rows = unsatisfied(&t, PLAIN);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].causes[0],
+            Cause {
+                behavior: "a".into(),
+                kind: CauseKind::WorkLimit,
+                needed_by: None,
+            }
+        );
+        // The rest are as far as resolution went: goals that reached the
+        // depth cap. A goal refused at the limit is not among them.
+        let want = t.resolved().goal("a");
+        fn refused(r: &Resolution, out: &mut Vec<String>) {
+            let offers = r.get_unsatisfying_offers();
+            if offers.is_empty() && r.is_over_work_limit() {
+                out.push(r.get_behavior_name().to_string());
+            }
+            for condition in offers.iter().flat_map(|o| o.get_resolved_conditions()) {
+                refused(condition, out);
+            }
+        }
+        let mut never_tried = vec![];
+        refused(&want, &mut never_tried);
+        assert!(!never_tried.is_empty());
+        for cause in &rows[0].causes[1..] {
+            assert_eq!(cause.kind, CauseKind::Cycle);
+            assert!(!never_tried.contains(&cause.behavior), "{}", cause.behavior);
+        }
     }
 
     #[test]

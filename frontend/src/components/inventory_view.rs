@@ -1059,6 +1059,10 @@ fn unsatisfied_list(panel: Panel, rows: Vec<UnsatisfiedRow>) -> AnyView {
                             "cut short: more readings than the cap of {}, not every one tried",
                             promise_tracker::MAX_CONDITION_READINGS
                         ),
+                        CauseKind::WorkLimit => format!(
+                            "not resolved in full: stopped after {} descents a loop or the depth limit kept from being reused",
+                            promise_tracker::MAX_QUESTION_WORK
+                        ),
                         CauseKind::Unfound {
                             variables,
                             holds_for_any,

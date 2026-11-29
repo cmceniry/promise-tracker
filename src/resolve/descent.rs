@@ -11,6 +11,19 @@ use std::sync::{Arc, Mutex};
 /// condition can do indefinitely.
 pub(super) const MAX_RESOLVE_DEPTH: usize = 64;
 
+/// How many descents one question (one goal or want, asked from an empty
+/// stack) may finish without their answer being stored. A goal on a loop,
+/// above one, or above a chain that reaches the depth cap is never stored,
+/// so it is descended again on every path that reaches it; a few goals tied
+/// into loops can then take longer than anyone will wait. Past this many,
+/// the question stops: what it had not kept by then says so
+/// ([`Resolution::is_over_work_limit`]).
+///
+/// Only the descents that are not stored count, because those are the ones
+/// the memo cannot save, and their number is the same whatever was resolved
+/// before. See `docs/design/resolved-view.md`.
+pub const MAX_QUESTION_WORK: usize = 256;
+
 impl crate::Tracker {
     /// `want` as `agent` wrote it, when the agent wants it and a
     /// substitution filled part of it in.
@@ -81,7 +94,12 @@ impl crate::Tracker {
     ///
     /// A goal found on the in-progress stack closes a loop, which is recorded
     /// in `state` ([`DescentState`]) as it is met.
+    ///
+    /// This is where a question starts: the goal gets a work allowance of
+    /// its own ([`MAX_QUESTION_WORK`]), whatever `state` answered before.
     pub(super) fn resolve_goal(&self, goal: &str, state: &mut DescentState) -> (Resolution, bool) {
+        state.work = 0;
+        state.ran_out = false;
         let (r, height) = self.descend(goal, state);
         (r, height.is_some())
     }
@@ -94,6 +112,12 @@ impl crate::Tracker {
         goal: &str,
         state: &mut DescentState,
     ) -> (Resolution, Option<usize>) {
+        // Out of work: refused, before anything else is looked at. Before
+        // the memo above all, so that a question runs out at the same place
+        // whatever the memo already holds.
+        if state.refuses() {
+            return (Resolution::new(goal).with_over_work_limit(), None);
+        }
         // A promise that depends on itself, however far around, keeps nothing.
         if let Some(at) = state.in_progress.iter().position(|g| g == goal) {
             state
@@ -118,6 +142,12 @@ impl crate::Tracker {
         for (agent_name, variants) in self.each_working_agent() {
             for variant_agent in variants {
                 for (behavior, bindings) in variant_agent.get_matching_provides(goal) {
+                    // Once the question has run out, nothing more is tried:
+                    // no reading, no candidate search. A promise with no
+                    // conditions costs nothing and still counts.
+                    if state.ran_out && !behavior.is_unconditional() {
+                        continue;
+                    }
                     // The parts of the goal this promise names through a
                     // variable, for display: what its agent's own name or
                     // an Instance binding filled in, and what a
@@ -169,6 +199,7 @@ impl crate::Tracker {
             r = r.with_cut_short();
         }
         state.in_progress.pop();
+        r = state.finish(r, height);
         if let Some(height) = height {
             state.memo.settled.insert(
                 goal.to_string(),
@@ -208,6 +239,11 @@ pub(super) struct DescentState {
     /// Every loop met at a cycle guard, each rotated to its first name in sort
     /// order ([`rotate_to_first`]), so each is held once.
     pub(super) loops: BTreeSet<Vec<String>>,
+    /// The descents finished in this question whose answer was not stored
+    /// (counted towards [`MAX_QUESTION_WORK`]).
+    pub(super) work: usize,
+    /// Some descent of this question was refused: the work ran out.
+    pub(super) ran_out: bool,
 }
 
 /// Every answer that stands on its own, kept for as long as the working
@@ -234,6 +270,8 @@ pub(super) struct Memo {
     /// apart from the settled answers and never reused by a descent, since
     /// an entry also holds how its agent wrote the want.
     pub(super) wants: Option<Arc<[ResolvedWant]>>,
+    /// [`super::Resolved::over_work_limit`], once asked.
+    pub(super) over_work_limit: Option<Vec<String>>,
 }
 
 impl Memo {
@@ -308,6 +346,31 @@ impl std::fmt::Debug for SharedMemo {
 }
 
 impl DescentState {
+    /// Is the question out of work? Asked on the way into a descent (a goal
+    /// or a gathered row), first; a yes is remembered (`ran_out`), and the
+    /// descent is refused.
+    pub(super) fn refuses(&mut self) -> bool {
+        if self.work >= MAX_QUESTION_WORK {
+            self.ran_out = true;
+        }
+        self.work >= MAX_QUESTION_WORK
+    }
+
+    /// The way out of a descent's body: one that will not be stored (no
+    /// `height`) counts as work, and an answer not kept, in a question that
+    /// has run out, says it was not resolved in full. An answer that is
+    /// kept is never marked.
+    pub(super) fn finish(&mut self, r: Resolution, height: Option<usize>) -> Resolution {
+        if height.is_none() {
+            self.work += 1;
+        }
+        if self.ran_out && !r.is_satisfied() {
+            r.with_over_work_limit()
+        } else {
+            r
+        }
+    }
+
     /// The loops recorded so far, in sort order.
     #[cfg(test)]
     pub(super) fn loops(&self) -> Vec<Vec<String>> {
@@ -442,5 +505,75 @@ mod tests {
                 vec!["b is ready".to_string(), "{{x}} is ready".to_string()],
             ]
         );
+    }
+
+    #[test]
+    fn test_a_chain_to_the_depth_cap_is_well_inside_the_work_limit() {
+        // One descent per goal down to the cap, none of them stored.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("grower").with_provides(vec![
+            Behavior::build("{{x}}").with_conditions(vec![String::from("{{x}}x")]),
+        ]));
+        let mut state = resolve::DescentState::default();
+        let (resolved, stands_alone) = t.resolve_goal("a", &mut state);
+        assert!(!stands_alone);
+        assert_eq!(state.work, super::MAX_RESOLVE_DEPTH);
+        assert!(!state.ran_out);
+        assert!(!resolved.is_over_work_limit());
+    }
+
+    #[test]
+    fn test_a_question_out_of_work_stops_and_says_so() {
+        // Every name needs two longer ones, each down to the depth cap:
+        // more paths than anyone could walk.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("grower").with_provides(vec![
+            Behavior::build("{{x}}")
+                .with_conditions(vec![String::from("{{x}}x"), String::from("{{x}}y")]),
+        ]));
+        let mut state = resolve::DescentState::default();
+        let (resolved, stands_alone) = t.resolve_goal("a", &mut state);
+        assert!(!stands_alone);
+        assert!(state.ran_out);
+        // Refused at the limit: only the goals under way finish after it.
+        assert!(state.work <= super::MAX_QUESTION_WORK + super::MAX_RESOLVE_DEPTH);
+        assert!(!resolved.is_satisfied());
+        assert!(resolved.is_over_work_limit());
+        assert!(!t.memo().holds("a"));
+
+        // The next question starts with an allowance of its own.
+        t.add_agent(Agent::build("plain").with_provides(vec![Behavior::build("b1")]));
+        let (resolved, _) = t.resolve_goal("b1x", &mut state);
+        assert!(state.ran_out);
+        assert!(resolved.is_over_work_limit());
+        let (resolved, stands_alone) = t.resolve_goal("b1", &mut state);
+        assert!(resolved.is_satisfied());
+        assert!(!resolved.is_over_work_limit());
+        // `b1` is also a name the grower answers, so it ran out all the same.
+        assert!(state.ran_out);
+        assert!(!stands_alone);
+    }
+
+    #[test]
+    fn test_a_goal_kept_is_not_marked_when_its_question_runs_out() {
+        // Issue #23's first contract, where `c on` runs out, and one agent
+        // that keeps it outright: last in name order, so it is reached
+        // after the work has run out.
+        let mut t = crate::test_contracts::load(crate::test_contracts::EVER_LONGER_NAMES);
+        let mut state = resolve::DescentState::default();
+        let (unkept, _) = t.resolve_goal("c on", &mut state);
+        assert!(state.ran_out);
+        assert!(unkept.is_over_work_limit());
+
+        t.add_agent(Agent::build("zlast").with_provides(vec![Behavior::build("c on")]));
+        let (kept, stands_alone) = t.resolve_goal("c on", &mut state);
+        assert!(state.ran_out);
+        assert!(!stands_alone);
+        assert!(kept.is_satisfied());
+        assert!(!kept.is_over_work_limit());
+        // The promises that ran out are still there, as offers not kept.
+        assert!(!kept.get_unsatisfying_offers().is_empty());
+        assert_eq!(t.resolved().goal("c on").is_over_work_limit(), false);
+        assert!(!t.resolved().over_work_limit().contains(&"c on".to_string()));
     }
 }

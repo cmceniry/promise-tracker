@@ -361,6 +361,13 @@ first: a cached answer records how deep its descent went and is reused only
 where a cold descent from the same place would not have reached the cap. See
 `resolved-view.md`.
 
+*Amended (2026-11-28, issue #23).* Because a goal cut short is not cached, it
+is descended again on every path that reaches it, and a few goals tied into
+loops could take minutes or never finish. One question may now finish at
+most 256 descents whose answer is not cached (`MAX_QUESTION_WORK`); past
+that it stops, and what it had not kept says it was not resolved in full.
+Both rules above are kept. See `resolved-view.md`, "The work limit".
+
 ### 5.5 `src/lib.rs` — enumeration split
 
 The enumeration APIs become ill-defined once a declaration is not a name. Split

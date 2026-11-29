@@ -20,9 +20,212 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 
 pub mod resolve;
-pub use resolve::{HoldsForAny, Proposals, UnnamableVariable, MAX_CONDITION_READINGS};
+pub use resolve::{
+    HoldsForAny, Proposals, UnnamableVariable, MAX_CONDITION_READINGS, MAX_QUESTION_WORK,
+};
 pub mod validate;
 pub use tracker::Tracker;
+
+/// Contracts the tests of more than one module load.
+#[cfg(test)]
+pub(crate) mod test_contracts {
+    use crate::components::Item;
+    use crate::Tracker;
+
+    /// A tracker holding every document of `yaml`.
+    pub(crate) fn load(yaml: &str) -> Tracker {
+        let mut t = Tracker::new();
+        for document in serde_yaml::Deserializer::from_str(yaml) {
+            t.add_item(<Item as serde::Deserialize>::deserialize(document).unwrap());
+        }
+        t
+    }
+
+    /// Issue #23's first contract. `{{x}}` needing `{{x}}x` answers every
+    /// goal, so every goal reaches the depth cap and nothing is ever stored.
+    pub(crate) const EVER_LONGER_NAMES: &str = r#"kind: Agent
+name: a0
+provides:
+  - name: "{{x}} on {{y}}"
+    conditions:
+      - "{{x}} up"
+  - name: "{{x}} on"
+    conditions:
+      - "b4"
+      - "{{x}} up"
+wants:
+  - name: "a1 ready"
+  - name: "b1"
+---
+kind: Agent
+name: a1
+wants:
+  - name: "{{!self}} up"
+  - name: "c on"
+---
+kind: Agent
+name: a2
+provides:
+  - name: "x up a"
+    forSome: [z, w]
+    conditions:
+      - "{{z}}"
+      - "{{z}} ready"
+  - name: "{{x}}"
+    conditions:
+      - "{{x}}x"
+  - name: "{{x}} on"
+    conditions:
+      - "{{x}} up {{x}}"
+wants:
+  - name: "b6"
+  - name: "b4"
+---
+kind: Agent
+name: a3
+provides:
+  - name: "{{x}} ready {{y}}"
+    conditions:
+      - "{{y}} ready {{x}}"
+  - name: "{{x}} up {{y}}"
+    conditions:
+      - "{{y}} ready {{x}}"
+      - "{{x}} ready"
+  - name: "{{x}} up {{y}}"
+    conditions:
+      - "{{x}} up"
+      - "{{y}} ready"
+---
+kind: Agent
+name: a4
+provides:
+  - name: "b on"
+    forSome: [z]
+    conditions:
+      - "{{z}} on"
+      - "{{z}} on"
+  - name: "b2"
+  - name: "x on"
+    conditions:
+      - "b3"
+      - "b2"
+      - "b3"
+wants:
+  - name: "a1 up b"
+  - name: "x ready"
+"#;
+
+    /// Issue #23's second contract (without the `provides` its SuperAgent
+    /// `sa0` had, which the loader refuses): a few goals tied into loops,
+    /// each descended again on every path to it. The depth cap is never
+    /// reached.
+    pub(crate) const MANY_PATHS_AROUND_LOOPS: &str = r#"kind: Agent
+name: a0
+provides:
+  - name: "{{!self}} ready"
+    conditions:
+      - "x ready"
+  - name: "b4"
+    forSome: [z]
+    conditions:
+      - "a ready"
+---
+kind: Agent
+name: a1
+provides:
+  - name: "{{x}} up"
+---
+kind: Agent
+name: a2
+provides:
+  - name: "x up"
+    conditions:
+      - "b3"
+      - "b up"
+      - "c ready"
+  - name: "{{x}} ready"
+    forSome: [z]
+    conditions:
+      - "{{z}} on"
+      - "{{z}} up"
+wants:
+  - name: "{{!self}} ready"
+  - name: "b4"
+---
+kind: Agent
+name: a3
+provides:
+  - name: "{{x}} on {{y}}"
+    conditions:
+      - "{{y}} up {{x}}"
+      - "{{x}} up"
+  - name: "a ready"
+    conditions:
+      - "b2"
+      - "b up"
+      - "b2"
+  - name: "c on"
+    forSome: [z, w]
+    conditions:
+      - "b6"
+      - "{{z}}"
+      - "{{z}}"
+wants:
+  - name: "b2"
+  - name: "{{!self}} on"
+---
+kind: Agent
+name: a4
+provides:
+  - name: "{{x}} ready"
+    forSome: [z, w]
+    conditions:
+      - "{{z}} up"
+      - "{{z}} ready"
+      - "{{w}} up {{z}}"
+  - name: "b up"
+    forSome: [z]
+    conditions:
+      - "{{z}} ready"
+      - "{{z}} up"
+wants:
+  - name: "x ready"
+  - name: "x on"
+---
+kind: SuperAgent
+name: sa0
+agents:
+  - a1
+  - a4
+---
+kind: Instance
+name: i0_0
+base: SuperAgent/sa0
+---
+kind: Instance
+name: i0_1
+base: SuperAgent/sa0
+---
+kind: SuperAgent
+name: sa1
+agents:
+  - a0
+  - a2
+---
+kind: Instance
+name: i1_0
+base: SuperAgent/sa1
+---
+kind: Instance
+name: i1_1
+base: SuperAgent/sa1
+---
+kind: Agent
+name: zfast
+provides:
+  - name: "fastthing"
+"#;
+}
 
 #[cfg(test)]
 mod tests {
@@ -3555,5 +3758,214 @@ bindings:
             .without_unneeded_alternatives();
         assert_eq!(pruned.marked_name(), "<a1> reads r1");
         assert!(pruned.get_unsatisfying_offers().is_empty());
+    }
+
+    /// Issue #23: resolution used to walk every path through goals it could
+    /// never store. Without the work limit this test does not return.
+    #[test]
+    fn test_ever_longer_names_resolve_within_the_work_limit() {
+        let t = crate::test_contracts::load(crate::test_contracts::EVER_LONGER_NAMES);
+        let wants = t.resolved().wants();
+        assert_eq!(wants.len(), 8);
+        assert!(!t.resolved().loops().is_empty());
+
+        // `c on` ran out: not kept, and said to be not resolved in full.
+        let c_on = wants.iter().find(|w| w.want() == "c on").unwrap();
+        assert_eq!(c_on.agent(), "a1");
+        assert!(!c_on.resolution().is_satisfied());
+        assert!(c_on.resolution().is_over_work_limit());
+        // `b1` is one chain down to the depth cap, well inside the limit.
+        let b1 = wants.iter().find(|w| w.want() == "b1").unwrap();
+        assert!(!b1.resolution().is_over_work_limit());
+
+        let rows = crate::query::unsatisfied(&t, crate::query::QueryOptions::default());
+        let row = rows.iter().find(|r| r.behavior == "c on").unwrap();
+        assert_eq!(
+            row.causes[0],
+            crate::query::Cause {
+                behavior: "c on".into(),
+                kind: crate::query::CauseKind::WorkLimit,
+                needed_by: None,
+            }
+        );
+        // said once, and only for a want that ran out
+        let work_limit = |r: &crate::query::UnsatisfiedRow| {
+            r.causes
+                .iter()
+                .filter(|c| c.kind == crate::query::CauseKind::WorkLimit)
+                .count()
+        };
+        assert_eq!(work_limit(row), 1);
+        let row = rows.iter().find(|r| r.behavior == "b1").unwrap();
+        assert_eq!(work_limit(row), 0);
+    }
+
+    /// Issue #23, the second contract: no depth cap reached, a few goals
+    /// tied into loops. Without the work limit this test does not return.
+    #[test]
+    fn test_many_paths_around_loops_resolve_within_the_work_limit() {
+        let t = crate::test_contracts::load(crate::test_contracts::MANY_PATHS_AROUND_LOOPS);
+        let wants = t.resolved().wants();
+        assert_eq!(wants.len(), 10);
+        assert!(!t.resolved().loops().is_empty());
+
+        let x_ready = wants
+            .iter()
+            .find(|w| w.agent() == "i0_0" && w.want() == "x ready")
+            .unwrap();
+        assert!(!x_ready.resolution().is_satisfied());
+        assert!(x_ready.resolution().is_over_work_limit());
+        // Nobody promises `b2` at all: resolved in full, and not kept.
+        let b2 = wants.iter().find(|w| w.want() == "b2").unwrap();
+        assert!(!b2.resolution().is_over_work_limit());
+
+        let rows = crate::query::unsatisfied(&t, crate::query::QueryOptions::default());
+        let row = rows
+            .iter()
+            .find(|r| r.agents == ["i0_0"] && r.behavior == "x ready")
+            .unwrap();
+        assert_eq!(
+            row.causes[0],
+            crate::query::Cause {
+                behavior: "x ready".into(),
+                kind: crate::query::CauseKind::WorkLimit,
+                needed_by: None,
+            }
+        );
+        let row = rows.iter().find(|r| r.behavior == "b2").unwrap();
+        assert_eq!(row.causes[0].kind, crate::query::CauseKind::Unprovided);
+    }
+
+    #[test]
+    fn test_running_out_of_work_does_not_depend_on_what_was_asked_first() {
+        let contract = || crate::test_contracts::load(crate::test_contracts::EVER_LONGER_NAMES);
+        let wants = [
+            "a1 ready", "a1 up", "a1 up b", "b1", "b4", "b6", "c on", "x ready",
+        ];
+        // Equality leaves the flag out, so it is compared by itself, and
+        // the serialized form holds it at every depth.
+        let same = |a: &Resolution, b: &Resolution, how: &str| {
+            assert_eq!(a, b, "{}", how);
+            assert_eq!(a.is_over_work_limit(), b.is_over_work_limit(), "{}", how);
+            assert_eq!(
+                serde_json::to_string(a).unwrap(),
+                serde_json::to_string(b).unwrap(),
+                "{}",
+                how
+            );
+        };
+
+        // Each want asked first, of a tracker that has resolved nothing.
+        let cold: Vec<Resolution> = wants.iter().map(|w| contract().resolved().goal(w)).collect();
+        assert!(cold.iter().any(|r| r.is_over_work_limit()));
+        assert!(cold.iter().any(|r| !r.is_over_work_limit()));
+
+        // In one order and the other, each on one tracker.
+        let forward = contract();
+        let backward = contract();
+        for (want, cold) in wants.iter().zip(&cold) {
+            same(&forward.resolved().goal(want), cold, want);
+        }
+        for (want, cold) in wants.iter().zip(&cold).rev() {
+            same(&backward.resolved().goal(want), cold, want);
+        }
+
+        // After everything else was asked, and as `wants()` holds it.
+        let warm = contract();
+        warm.resolved().loops();
+        warm.resolved().over_work_limit();
+        let every_want = warm.resolved().wants();
+        assert_eq!(every_want.len(), wants.len());
+        for (want, cold) in wants.iter().zip(&cold) {
+            same(&warm.resolved().goal(want), cold, want);
+            let held = every_want.iter().find(|w| w.want() == *want).unwrap();
+            same(held.resolution(), cold, want);
+        }
+    }
+
+    #[test]
+    fn test_a_stored_goal_is_refused_where_a_cold_question_would_refuse_it() {
+        // `a` needs `s g`, which runs its question out of work, and then
+        // `b2`, which someone promises outright. Cold, `b2` is refused. With
+        // `b2` already in the memo it must be refused all the same: the
+        // refusal comes before the memo is read.
+        let contract = || {
+            crate::test_contracts::load(
+                r#"
+kind: Agent
+name: grower
+provides:
+  - name: "{{x}} g"
+    conditions:
+      - "{{x}}x g"
+      - "{{x}}y g"
+---
+kind: Agent
+name: m
+provides:
+  - name: "a"
+    conditions:
+      - "s g"
+      - "b2"
+wants:
+  - name: "a"
+---
+kind: Agent
+name: p
+provides:
+  - name: "b2"
+"#,
+            )
+        };
+        let cold = contract().resolved().goal("a");
+        assert!(cold.is_over_work_limit());
+        let refused = &cold.get_unsatisfying_offers()[0].get_resolved_conditions()[1];
+        assert_eq!(refused.get_behavior_name(), "b2");
+        assert!(refused.is_over_work_limit());
+        assert!(!refused.is_satisfied());
+
+        let warm = contract();
+        assert!(warm.resolved().goal("b2").is_satisfied());
+        assert!(warm.memo().holds("b2"));
+        let asked_second = warm.resolved().goal("a");
+        assert_eq!(asked_second, cold);
+        assert_eq!(
+            serde_json::to_string(&asked_second).unwrap(),
+            serde_json::to_string(&cold).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_over_work_limit_names_the_goals_that_ran_out() {
+        // An ordinary loop is resolved in full: nothing to name.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("x").with_wants(vec![Behavior::build("b1")]));
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("b2").with_conditions(vec![String::from("b1")]),
+        ]));
+        t.add_agent(Agent::build("b").with_provides(vec![
+            Behavior::build("b1").with_conditions(vec![String::from("b2")]),
+        ]));
+        assert_eq!(t.resolved().loops().len(), 1);
+        assert!(t.resolved().over_work_limit().is_empty());
+        assert!(!t.resolved().goal("b1").is_over_work_limit());
+
+        let t = crate::test_contracts::load(crate::test_contracts::EVER_LONGER_NAMES);
+        let over = t.resolved().over_work_limit();
+        // wants and behaviors as written alike, sorted, each once
+        assert_eq!(over, vec!["a1 up b", "b on", "c on", "x on", "x up a"]);
+        for goal in &over {
+            let r = t.resolved().goal(goal);
+            assert!(r.is_over_work_limit(), "{}", goal);
+            assert!(!r.is_satisfied(), "{}", goal);
+        }
+        // kept once asked, and nothing it met is taken for a loop of `loops()`
+        assert_eq!(t.resolved().over_work_limit(), over);
+        assert_eq!(
+            t.resolved().loops(),
+            crate::test_contracts::load(crate::test_contracts::EVER_LONGER_NAMES)
+                .resolved()
+                .loops()
+        );
     }
 }

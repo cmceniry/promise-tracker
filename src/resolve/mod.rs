@@ -13,6 +13,7 @@ pub(crate) use descent::{rotate_to_first, SharedMemo};
 // For the tests that drive the descent by hand (`descent.rs`).
 #[cfg(test)]
 use descent::DescentState;
+pub use descent::MAX_QUESTION_WORK;
 pub use readings::MAX_CONDITION_READINGS;
 pub use search::{HoldsForAny, Proposals, UnnamableVariable};
 pub use view::{Resolved, ResolvedWant};
@@ -45,6 +46,14 @@ pub struct Resolution {
     /// only when set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cut_short: bool,
+    /// Not kept, but resolution stopped at the work limit
+    /// (`MAX_QUESTION_WORK`) before it had tried everything, so what was
+    /// never tried could have kept it. Also set on a goal that was refused
+    /// outright, which then has no offers at all. Never set on a goal that
+    /// is kept. Like `cut_short`, left out of equality and `Debug`, and
+    /// serialized only when set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    over_work_limit: bool,
 }
 
 impl Resolution {
@@ -55,7 +64,21 @@ impl Resolution {
             unsatisfying_offers: vec![],
             bound: vec![],
             cut_short: false,
+            over_work_limit: false,
         }
+    }
+
+    /// This resolution, marked as one resolution stopped on at the work
+    /// limit before it was kept.
+    pub fn with_over_work_limit(mut self) -> Resolution {
+        self.over_work_limit = true;
+        self
+    }
+
+    /// Is this goal not kept only as far as resolution went before the
+    /// work limit (`MAX_QUESTION_WORK`) stopped it?
+    pub fn is_over_work_limit(&self) -> bool {
+        self.over_work_limit
     }
 
     /// This resolution, marked as one where the reading cap dropped some of
@@ -425,6 +448,37 @@ impl Eq for Resolution {}
 #[cfg(test)]
 mod tests_resolution {
     use super::*;
+
+    #[test]
+    fn test_over_work_limit_is_carried_but_is_not_part_of_what_a_resolution_is() {
+        let plain = Resolution::new("b1").add_unsatisfying_offer(Offer::new_conditional(
+            "alt",
+            vec![Resolution::new("c")],
+        ));
+        let marked = Resolution::new("b1")
+            .add_unsatisfying_offer(Offer::new_conditional(
+                "alt",
+                vec![Resolution::new("c").with_over_work_limit()],
+            ))
+            .with_over_work_limit();
+        assert!(marked.is_over_work_limit());
+        assert!(!plain.is_over_work_limit());
+        assert_eq!(marked, plain);
+        assert_eq!(format!("{:?}", marked), format!("{:?}", plain));
+
+        // Serialized only when set, and read back.
+        let text = serde_json::to_string(&marked).unwrap();
+        assert_eq!(text.matches("\"over_work_limit\":true").count(), 2);
+        assert!(!serde_json::to_string(&plain).unwrap().contains("over_work_limit"));
+        let back: Resolution = serde_json::from_str(&text).unwrap();
+        assert!(back.is_over_work_limit());
+        assert!(back.get_unsatisfying_offers()[0].get_resolved_conditions()[0].is_over_work_limit());
+
+        // Folding alternatives away keeps it.
+        let folded = marked.without_unneeded_alternatives();
+        assert!(folded.is_over_work_limit());
+        assert!(folded.get_unsatisfying_offers()[0].get_resolved_conditions()[0].is_over_work_limit());
+    }
 
     #[test]
     fn test_without_unneeded_alternatives_satisfied_root_drops_broken_offer_and_subtree() {

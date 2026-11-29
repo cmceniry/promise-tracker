@@ -587,6 +587,12 @@ command.
   the promise that proposed it, so having no offer at all means resolution
   was cut short on the way, by a loop or the depth cap, and `Cycle` is
   what it is. Named in part only, it is `Unfound` for all its variables.
+  A want whose resolution stopped at the work limit (issue #23,
+  `Resolution::is_over_work_limit`) gets `CauseKind::WorkLimit` first,
+  before any `CutShort`, naming the want; a goal or row the limit refused
+  has no offers either, but was never descended, and is not reported as
+  `Cycle`, `Unprovided` or `Unfound`. See `resolved-view.md`, "The work
+  limit".
   CLI `check-unsatisfied
   --summary` prints `… finds no value for `kc`: only B's `…` answered,
   holding for any value`; the Inventory's Unsatisfied tab says `no value
