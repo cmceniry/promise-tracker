@@ -82,7 +82,7 @@ pub fn CycleBanner(
     let dependency = Memo::new(move |_| {
         tracker
             .get()
-            .map(|t| t.dependency_cycles())
+            .map(|t| t.resolved().loops())
             .unwrap_or_default()
     });
     // What the loops are shown as. Nothing to mark without a loop, so the

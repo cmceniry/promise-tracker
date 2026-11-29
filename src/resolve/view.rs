@@ -1,7 +1,8 @@
 use super::descent::DescentState;
 use super::readings::as_reached_by;
+use super::search::Proposals;
 use super::Resolution;
-use crate::components::Pattern;
+use crate::components::{Behavior, Pattern};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -45,6 +46,102 @@ impl crate::Tracker {
 }
 
 impl<'a> Resolved<'a> {
+    /// One concrete goal, resolved: who provides it, and on what.
+    ///
+    /// As a rule of thumb:
+    /// - satisfied conditions will result in an Offer
+    /// - unsatisfied conditions will result in an Resolution
+    pub fn goal(&self, name: &str) -> Resolution {
+        self.tracker
+            .with_state(|state| self.tracker.resolve_goal(name, state).0)
+    }
+
+    /// [`Resolved::goal`] for a want as `agent` declares it, so that the
+    /// answer also knows which parts of the want the agent's own
+    /// `{{!self}}` or Instance binding filled in
+    /// ([`Resolution::marked_name`]). The offers are the same either way.
+    pub fn want(&self, agent: &str, want: &str) -> Resolution {
+        let resolved = self.goal(want);
+        match self.tracker.declared_want(agent, want) {
+            Some(pattern) => as_reached_by(resolved, pattern),
+            None => resolved,
+        }
+    }
+
+    /// Every circular dependency the contract holds, as the loop of goals that
+    /// comes back around to itself.
+    ///
+    /// [`Resolved::goal`] keeps nothing from a promise that depends on
+    /// itself: the guard returns an empty resolution, which reads exactly like
+    /// nobody having promised the goal at all. That is the right answer — a
+    /// circular promise keeps nothing — but it is not the whole story, and this
+    /// is what tells the two apart for anything that wants to say so.
+    ///
+    /// Each loop is listed once, rotated to start at its first name in sort
+    /// order so that the same loop reached from two different goals is
+    /// recognized as one. The loop closes back on its first entry: `["b1",
+    /// "b2"]` is b1 depending on b2 depending on b1.
+    ///
+    /// The loops are the ones the descent records as it meets them: every
+    /// working behavior is resolved, in sort order, with one shared
+    /// descent state, and what it recorded is read back. Only the loops
+    /// met from those roots: what an earlier question met is not kept. The
+    /// finished answer is kept in the memo.
+    pub fn loops(&self) -> Vec<Vec<String>> {
+        let tracker = self.tracker;
+        let mut roots: Vec<String> = tracker.get_working_behaviors().into_iter().collect();
+        roots.sort();
+
+        tracker.with_state(|state| {
+            if let Some(known) = &state.memo.loops {
+                return known.clone();
+            }
+            for root in &roots {
+                tracker.resolve_goal(root, state);
+            }
+            let loops: Vec<Vec<String>> = std::mem::take(&mut state.loops).into_iter().collect();
+            state.memo.loops = Some(loops.clone());
+            loops
+        })
+    }
+
+    /// A promise's conditions, resolved together: one list per reading, in
+    /// the order the conditions were given. There is more than one reading
+    /// only where a condition finds a value its siblings share, and then one
+    /// for each value found.
+    ///
+    /// `promise` is taken as it stands, conditions, declared variables and
+    /// what was filled in alike, so that its conditions are read exactly as
+    /// resolution reads them.
+    pub(crate) fn conditions(&self, promise: &Behavior) -> Vec<Vec<Resolution>> {
+        let tracker = self.tracker;
+        let patterns = promise.get_condition_patterns();
+        tracker.with_state(|state| {
+            let readings = tracker.readings(promise, patterns, &mut state.memo);
+            tracker.resolve_readings(readings, patterns.len(), state).0
+        })
+    }
+
+    /// What promises propose for the variables of `goal`, a name still
+    /// holding some: the candidate search, two-sided
+    /// ([`Pattern::unify`]). See [`Proposals`].
+    ///
+    /// Display and checks use this; resolution uses it to choose candidates
+    /// and leaves deciding what holds to the concrete resolver.
+    ///
+    /// Only the tests ask for it by text; the crate asks by pattern.
+    #[cfg(test)]
+    pub(crate) fn propose(&self, goal: &str) -> Proposals {
+        self.propose_pattern(&Pattern::parse_lossy(goal))
+    }
+
+    /// `propose` for a name with the parts already filled in
+    /// marked ([`Pattern::bound`]), which the wording rule treats as values.
+    pub(crate) fn propose_pattern(&self, goal: &Pattern) -> Proposals {
+        self.tracker
+            .with_state(|state| self.tracker.search(goal, &mut vec![], &mut state.memo).0)
+    }
+
     /// Every want of every working agent as written, nothing resolved: one
     /// entry per agent and distinct want text, in the order of
     /// [`Resolved::wants`]. Read straight off the working agents, so it
@@ -119,7 +216,7 @@ impl ResolvedWant {
         &self.want
     }
 
-    /// The want resolved, exactly as [`crate::Tracker::resolve`] gives it:
+    /// The want resolved, exactly as [`Resolved::goal`] gives it:
     /// nothing in it depends on how the want was written.
     pub fn resolution(&self) -> &Resolution {
         &self.resolution
@@ -127,7 +224,7 @@ impl ResolvedWant {
 
     /// The want as its agent wrote it: [`ResolvedWant::resolution`] with
     /// what the agent's `{{!self}}` or Instance binding filled in, as
-    /// [`crate::Tracker::resolve_want`] gives it. Made on asking, never
+    /// [`Resolved::want`] gives it. Made on asking, never
     /// stored.
     pub fn as_written(&self) -> Resolution {
         match self.written.iter().find(|p| p.has_bound()) {

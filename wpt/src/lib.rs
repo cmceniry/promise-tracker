@@ -95,7 +95,7 @@ impl PT {
     }
 
     pub fn resolve(&mut self, input: &str) -> JsValue {
-        let r = self.tracker.resolve(input);
+        let r = self.tracker.resolved().goal(input);
         serde_wasm_bindgen::to_value(&r).unwrap()
     }
 }

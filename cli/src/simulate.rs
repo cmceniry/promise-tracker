@@ -30,7 +30,7 @@ pub fn command(parameters: &Parameters) {
         }
     }
     cli::require_concrete(&parameters.behavior);
-    let mut resolution = tracker.resolve(&parameters.behavior);
+    let mut resolution = tracker.resolved().goal(&parameters.behavior);
     if parameters.fold_alternatives {
         resolution = resolution.without_unneeded_alternatives();
     }

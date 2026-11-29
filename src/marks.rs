@@ -151,7 +151,7 @@ impl Marks {
             if !Pattern::parse_lossy(&behavior).is_ground() {
                 continue;
             }
-            let resolved = tracker.resolve(&behavior);
+            let resolved = tracker.resolved().goal(&behavior);
             marks.walk(tracker, None, &resolved, &mut walked);
         }
         marks

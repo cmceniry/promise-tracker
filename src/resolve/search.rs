@@ -3,7 +3,7 @@ use crate::components::{Bindings, Pattern};
 use std::collections::BTreeMap;
 
 /// What the candidate search proposes for the variables of one goal
-/// ([`Tracker::propose`]).
+/// (the view's `propose_pattern`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Proposals {
     /// Values for the goal's variables, each the set one answering promise
@@ -108,22 +108,6 @@ impl Proposals {
 }
 
 impl crate::Tracker {
-    /// What promises propose for the variables of `goal`, a name still
-    /// holding some: the candidate search, two-sided
-    /// ([`Pattern::unify`]). See [`Proposals`].
-    ///
-    /// Display and checks use this; resolution uses it to choose candidates
-    /// and leaves deciding what holds to the concrete resolver.
-    pub fn propose(&self, goal: &str) -> Proposals {
-        self.propose_pattern(&Pattern::parse_lossy(goal))
-    }
-
-    /// [`Tracker::propose`] for a name with the parts already filled in
-    /// marked ([`Pattern::bound`]), which the wording rule treats as values.
-    pub fn propose_pattern(&self, goal: &Pattern) -> Proposals {
-        self.with_state(|state| self.search(goal, &mut vec![], &mut state.memo).0)
-    }
-
     /// The candidate search. For each promise whose name matches `goal`
     /// two-sided: a variable that took the promise's text has that text as a
     /// value; one lined up with a promise variable is looked for in the

@@ -132,7 +132,7 @@ mod tests {
         let mut t = Tracker::new();
         t.add_agent(Agent::build("a1").with_provides(vec![Behavior::build("b1")]));
         assert_eq!(
-            t.resolve("b1"),
+            t.resolved().goal("b1"),
             Resolution::new("b1").add_satisfying_offer(Offer::new("a1"))
         );
 
@@ -140,7 +140,7 @@ mod tests {
             Behavior::build("b1").with_conditions(vec![String::from("b2")]),
         ]));
         assert_eq!(
-            t.resolve("b1"),
+            t.resolved().goal("b1"),
             Resolution::new("b1")
                 .add_satisfying_offer(Offer::new("a1"))
                 .add_unsatisfying_offer(Offer::new_conditional("a2", vec!(Resolution::new("b2"))))
@@ -148,7 +148,7 @@ mod tests {
 
         t.add_agent(Agent::build("a3").with_provides(vec![Behavior::build("b2")]));
         assert_eq!(
-            t.resolve("b1"),
+            t.resolved().goal("b1"),
             Resolution::new("b1")
                 .add_satisfying_offer(Offer::new("a1"))
                 .add_satisfying_offer(Offer::new_conditional(
@@ -168,7 +168,7 @@ mod tests {
             .add_satisfying_offer(Offer::new("a1"))
             .add_satisfying_offer(Offer::new("a2"))
             .add_satisfying_offer(Offer::new("a3"));
-        assert_eq!(t.resolve("b1"), resolve_b1);
+        assert_eq!(t.resolved().goal("b1"), resolve_b1);
     }
 
     #[test]
@@ -180,7 +180,7 @@ mod tests {
         t.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b2a")]));
 
         assert_eq!(
-            t.resolve("b1"),
+            t.resolved().goal("b1"),
             Resolution::new("b1").add_unsatisfying_offer(Offer::new_conditional(
                 "a1",
                 vec!(
@@ -218,7 +218,7 @@ mod tests {
                 )),
             ],
         ));
-        assert_eq!(t.resolve("b1"), satisfied_part);
+        assert_eq!(t.resolved().goal("b1"), satisfied_part);
         t.add_agent(Agent::build("a0").with_provides(vec![
             Behavior::build("b0").with_conditions(vec![String::from("b1"), String::from("b1b")]),
         ]));
@@ -226,7 +226,7 @@ mod tests {
             Behavior::build("b1b").with_conditions(vec![String::from("b2b")]),
         ]));
         assert_eq!(
-            t.resolve("b0"),
+            t.resolved().goal("b0"),
             Resolution::new("b0").add_unsatisfying_offer(Offer::new_conditional(
                 "a0",
                 vec!(
@@ -253,15 +253,15 @@ mod tests {
                 .with_agent("a3"),
         );
         assert_eq!(
-            t.resolve("b1"),
+            t.resolved().goal("b1"),
             Resolution::new("b1").add_satisfying_offer(Offer::new("sa1"))
         );
         assert_eq!(
-            t.resolve("b2"),
+            t.resolved().goal("b2"),
             Resolution::new("b2").add_satisfying_offer(Offer::new("sa1"))
         );
         assert_eq!(
-            t.resolve("b3"),
+            t.resolved().goal("b3"),
             Resolution::new("b3").add_satisfying_offer(Offer::new("sa1"))
         );
     }
@@ -273,7 +273,7 @@ mod tests {
         t.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b1")]));
         for _ in 0..1_000 {
             assert_eq!(
-                t.resolve("b1").to_strings_compressed(false),
+                t.resolved().goal("b1").to_strings_compressed(false),
                 vec!["b1 |-> a1".to_string(), "   |-> a2".to_string(),]
             )
         }
@@ -307,14 +307,14 @@ mod tests {
 
         // fully internally resolved, by both instances
         assert_eq!(
-            t.resolve("b1"),
+            t.resolved().goal("b1"),
             Resolution::new("b1")
                 .add_satisfying_offer(Offer::new("i1"))
                 .add_satisfying_offer(Offer::new("i2"))
         );
         // partially internally resolved but otherwise unresolved
         assert_eq!(
-            t.resolve("b3"),
+            t.resolved().goal("b3"),
             Resolution::new("b3")
                 .add_unsatisfying_offer(Offer::new_conditional("i1", vec![Resolution::new("b4")],))
                 .add_unsatisfying_offer(Offer::new_conditional("i2", vec![Resolution::new("b4")],)),
@@ -322,7 +322,7 @@ mod tests {
         // one outside provider satisfies the same condition for both instances
         t.add_agent(Agent::build("a4").with_provides(vec![Behavior::build("b4")]));
         assert_eq!(
-            t.resolve("b3"),
+            t.resolved().goal("b3"),
             Resolution::new("b3")
                 .add_satisfying_offer(Offer::new_conditional(
                     "i1",
@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(working, vec!["sa2", "w1"]);
 
         assert_eq!(
-            t.resolve("w"),
+            t.resolved().goal("w"),
             Resolution::new("w").add_satisfying_offer(Offer::new("sa2"))
         );
     }
@@ -398,7 +398,7 @@ mod tests {
         t.add_agent(Agent::build("w1").with_wants(vec![Behavior::build("w")]));
 
         assert_eq!(
-            t.resolve("w"),
+            t.resolved().goal("w"),
             Resolution::new("w").add_satisfying_offer(Offer::new("sa2"))
         );
     }
@@ -436,7 +436,7 @@ mod tests {
 
         assert_eq!(t.get_working_agent_names(), vec!["sa3"]);
         assert_eq!(
-            t.resolve("w"),
+            t.resolved().goal("w"),
             Resolution::new("w").add_satisfying_offer(Offer::new("sa3"))
         );
     }
@@ -465,7 +465,7 @@ mod tests {
         // Each names the other, so both are templates and neither stands as a
         // working agent; what matters here is that the rebuild terminates.
         assert!(t.get_working_agent_names().is_empty());
-        assert_eq!(t.resolve("w"), Resolution::new("w"));
+        assert_eq!(t.resolved().goal("w"), Resolution::new("w"));
     }
 
     /// A copy of a nested collective carries the whole nesting, not just the
@@ -487,7 +487,7 @@ mod tests {
         t.add_instance(Instance::new("i1", "SuperAgent/sa2"));
 
         assert_eq!(
-            t.resolve("w"),
+            t.resolved().goal("w"),
             Resolution::new("w").add_satisfying_offer(Offer::new("i1"))
         );
     }
@@ -511,7 +511,7 @@ mod tests {
         working.sort();
         assert_eq!(working, vec!["c", "sa1", "sa2"]);
         assert_eq!(
-            t.resolve("b"),
+            t.resolved().goal("b"),
             Resolution::new("b")
                 .add_satisfying_offer(Offer::new("sa1"))
                 .add_satisfying_offer(Offer::new("sa2"))
@@ -523,7 +523,7 @@ mod tests {
         working.sort();
         assert_eq!(working, vec!["c", "m", "x"]);
         assert_eq!(
-            t.resolve("b"),
+            t.resolved().goal("b"),
             Resolution::new("b").add_satisfying_offer(Offer::new("m"))
         );
     }
@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(working, vec!["c", "i1", "sa"]);
         assert_eq!(t.get_agent_provides("sa"), Some(HashSet::new()));
         assert_eq!(
-            t.resolve("b"),
+            t.resolved().goal("b"),
             Resolution::new("b").add_satisfying_offer(Offer::new("i1"))
         );
     }
@@ -567,7 +567,7 @@ mod tests {
 
         // p1's binary is installed, so the host can keep its promise to p1
         assert_eq!(
-            t.resolve("process-execution/p1"),
+            t.resolved().goal("process-execution/p1"),
             Resolution::new("process-execution/p1").add_satisfying_offer(Offer::new_conditional(
                 "host",
                 vec![Resolution::new("binary-installed/p1")
@@ -577,7 +577,7 @@ mod tests {
         // p2's is not — and that is now sayable separately, which is the whole
         // point of the exercise
         assert_eq!(
-            t.resolve("process-execution/p2"),
+            t.resolved().goal("process-execution/p2"),
             Resolution::new("process-execution/p2").add_unsatisfying_offer(Offer::new_conditional(
                 "host",
                 vec![Resolution::new("binary-installed/p2")]
@@ -593,14 +593,14 @@ mod tests {
 
         // No specificity ordering: a wanter sees everyone who can help.
         assert_eq!(
-            t.resolve("run/x"),
+            t.resolved().goal("run/x"),
             Resolution::new("run/x")
                 .add_satisfying_offer(Offer::new("generic"))
                 .add_satisfying_offer(Offer::new("special"))
         );
         // The ground provider only answers its own name.
         assert_eq!(
-            t.resolve("run/y"),
+            t.resolved().goal("run/y"),
             Resolution::new("run/y").add_satisfying_offer(Offer::new("generic"))
         );
     }
@@ -618,7 +618,7 @@ mod tests {
         // Coming back around to a goal already being resolved yields nothing,
         // so neither promise can be kept and the walk ends.
         assert_eq!(
-            t.resolve("b1"),
+            t.resolved().goal("b1"),
             Resolution::new("b1").add_unsatisfying_offer(Offer::new_conditional(
                 "a",
                 vec![
@@ -658,7 +658,7 @@ mod tests {
         assert_eq!(t.membership_cycles(), vec![vec!["sa1".to_string()]]);
         // a1 is folded in, and sa1 makes a template of itself, so b1 is gone
         assert!(t.get_working_agent_names().is_empty());
-        assert_eq!(t.resolve("b1"), Resolution::new("b1"));
+        assert_eq!(t.resolved().goal("b1"), Resolution::new("b1"));
     }
 
     #[test]
@@ -733,7 +733,7 @@ agents:
 
         // The same loop is reachable from either goal; it is reported once.
         assert_eq!(
-            t.dependency_cycles(),
+            t.resolved().loops(),
             vec![vec!["b1".to_string(), "b2".to_string()]]
         );
     }
@@ -765,11 +765,11 @@ provides:
         }
 
         assert_eq!(
-            t.dependency_cycles(),
+            t.resolved().loops(),
             vec![vec!["db".to_string(), "web".to_string()]]
         );
         // and the resolution it explains: the want reads as unpromised
-        assert!(!t.resolve("web").is_satisfied());
+        assert!(!t.resolved().goal("web").is_satisfied());
     }
 
     #[test]
@@ -781,12 +781,12 @@ provides:
         ]));
         t.add_agent(Agent::build("b").with_provides(vec![Behavior::build("b2")]));
 
-        assert!(t.dependency_cycles().is_empty());
+        assert!(t.resolved().loops().is_empty());
         // An unanswered goal is not a loop either, however deep the chain.
         t.add_agent(Agent::build("c").with_provides(vec![
             Behavior::build("b3").with_conditions(vec![String::from("nobody-promises-this")]),
         ]));
-        assert!(t.dependency_cycles().is_empty());
+        assert!(t.resolved().loops().is_empty());
     }
 
     #[test]
@@ -802,7 +802,7 @@ provides:
         ]));
 
         assert_eq!(
-            t.dependency_cycles(),
+            t.resolved().loops(),
             vec![
                 vec!["b1".to_string(), "b2".to_string()],
                 vec!["b3".to_string(), "b4".to_string(), "b5".to_string()],
@@ -821,7 +821,7 @@ provides:
             Behavior::build("b2").with_conditions(vec![String::from("b2")]),
         ]));
 
-        assert_eq!(t.dependency_cycles(), vec![vec!["b2".to_string()]]);
+        assert_eq!(t.resolved().loops(), vec![vec!["b2".to_string()]]);
     }
 
     #[test]
@@ -845,10 +845,10 @@ provides:
         // left the collective promising web outright. What the collective can
         // say is that each half needs itself.
         assert_eq!(
-            t.dependency_cycles(),
+            t.resolved().loops(),
             vec![vec!["db".to_string()], vec!["web".to_string()]]
         );
-        assert!(!t.resolve("web").is_satisfied());
+        assert!(!t.resolved().goal("web").is_satisfied());
     }
 
     #[test]
@@ -865,7 +865,7 @@ provides:
         // The loop only exists once a want grounds the family, so it is named
         // by the concrete goals the want reaches.
         assert_eq!(
-            t.dependency_cycles(),
+            t.resolved().loops(),
             vec![vec!["p/x".to_string(), "q/x".to_string()]]
         );
     }
@@ -885,7 +885,7 @@ provides:
         t.add_superagent(SuperAgent::new(String::from("sa2")).with_agent("a2"));
 
         assert_eq!(
-            t.dependency_cycles(),
+            t.resolved().loops(),
             vec![vec!["b1".to_string(), "b2".to_string()]]
         );
     }
@@ -900,7 +900,7 @@ provides:
             Behavior::build("{{x}}").with_conditions(vec![String::from("{{x}}x")]),
         ]));
 
-        let r = t.resolve("a");
+        let r = t.resolved().goal("a");
         assert!(!r.is_satisfied());
     }
 
@@ -922,7 +922,7 @@ provides:
 
         let shared = Resolution::new("shared").add_satisfying_offer(Offer::new("s"));
         assert_eq!(
-            t.resolve("top"),
+            t.resolved().goal("top"),
             Resolution::new("top").add_satisfying_offer(Offer::new_conditional(
                 "t",
                 vec![
@@ -1014,12 +1014,12 @@ provides:
         for (agent, want) in &wants {
             first.insert(
                 (agent.clone(), want.clone()),
-                forwards.resolve_want(agent, want),
+                forwards.resolved().want(agent, want),
             );
         }
         for (agent, want) in wants.iter().rev() {
-            let alone = memo_contract().resolve_want(agent, want);
-            let answer = backwards.resolve_want(agent, want);
+            let alone = memo_contract().resolved().want(agent, want);
+            let answer = backwards.resolved().want(agent, want);
             assert_eq!(answer, alone, "{want}, last to first");
             assert_eq!(
                 first[&(agent.clone(), want.clone())],
@@ -1030,7 +1030,7 @@ provides:
         // Asked again, the memo gives the same.
         for (agent, want) in &wants {
             assert_eq!(
-                forwards.resolve_want(agent, want),
+                forwards.resolved().want(agent, want),
                 first[&(agent.clone(), want.clone())]
             );
         }
@@ -1058,11 +1058,11 @@ provides:
     fn test_a_chain_deeper_than_the_cap_resolves_alike_whatever_came_first() {
         // g63 is met with 63 goals on the stack, under the cap; g64 with
         // 64, where the cap stops it.
-        assert!(chain(63).resolve("g0").is_satisfied());
-        assert!(!chain(64).resolve("g0").is_satisfied());
+        assert!(chain(63).resolved().goal("g0").is_satisfied());
+        assert!(!chain(64).resolved().goal("g0").is_satisfied());
 
         for last in [63, 64, 70] {
-            let cold = chain(last).resolve("g0");
+            let cold = chain(last).resolved().goal("g0");
             // The longest lower part that is kept on its own starts at
             // `g{last - 63}`.
             for lower in [(last - 63).max(1), last / 2, last - 1] {
@@ -1070,8 +1070,8 @@ provides:
                 // stored; met again under `g0` it may stand in only where a
                 // cold descent would not have reached the cap.
                 let t = chain(last);
-                assert!(t.resolve(&format!("g{lower}")).is_satisfied());
-                assert_eq!(t.resolve("g0"), cold, "chain to g{last}, g{lower} first");
+                assert!(t.resolved().goal(&format!("g{lower}")).is_satisfied());
+                assert_eq!(t.resolved().goal("g0"), cold, "chain to g{last}, g{lower} first");
             }
         }
     }
@@ -1098,16 +1098,16 @@ provides:
     fn test_the_search_proposes_alike_whatever_was_searched_first() {
         // `s{last}` is searched with `last` goals on the stack: under the
         // cap for 63, cut by it from 64.
-        assert!(search_chain(63).propose("s0 {{a}}").names("a"));
-        assert!(!search_chain(64).propose("s0 {{a}}").names("a"));
+        assert!(search_chain(63).resolved().propose("s0 {{a}}").names("a"));
+        assert!(!search_chain(64).resolved().propose("s0 {{a}}").names("a"));
 
         for last in [63, 64, 70] {
-            let cold = search_chain(last).propose("s0 {{a}}");
+            let cold = search_chain(last).resolved().propose("s0 {{a}}");
             for lower in [(last - 63).max(1), last / 2, last - 1] {
                 let t = search_chain(last);
-                assert!(t.propose(&format!("s{lower} {{{{a}}}}")).names("a"));
+                assert!(t.resolved().propose(&format!("s{lower} {{{{a}}}}")).names("a"));
                 assert_eq!(
-                    t.propose("s0 {{a}}"),
+                    t.resolved().propose("s0 {{a}}"),
                     cold,
                     "search chain to s{last}, s{lower} first"
                 );
@@ -1150,18 +1150,18 @@ provides:
         // last` goals on the stack: the gathered row, `x link` and `h0`
         // come between `g{rows}` and the rest of the chain.
         let rows = 10;
-        assert!(gathered_chain(rows, 50).resolve("g0").is_satisfied());
-        assert!(!gathered_chain(rows, 51).resolve("g0").is_satisfied());
+        assert!(gathered_chain(rows, 50).resolved().goal("g0").is_satisfied());
+        assert!(!gathered_chain(rows, 51).resolved().goal("g0").is_satisfied());
 
         for last in [50, 51, 55] {
-            let cold = gathered_chain(rows, last).resolve("g0");
+            let cold = gathered_chain(rows, last).resolved().goal("g0");
             // Lower goals that are kept on their own: the one holding the
             // row, and one halfway down the chain.
             for lower in [format!("g{rows}"), format!("g{}", rows / 2)] {
                 let t = gathered_chain(rows, last);
-                assert!(t.resolve(&lower).is_satisfied());
+                assert!(t.resolved().goal(&lower).is_satisfied());
                 assert_eq!(
-                    t.resolve("g0"),
+                    t.resolved().goal("g0"),
                     cold,
                     "row over a chain to h{last}, {lower} first"
                 );
@@ -1198,8 +1198,8 @@ provides:
             ]
         );
         for want in wants.iter() {
-            assert_eq!(want.resolution(), &t.resolve(want.want()));
-            let as_written = t.resolve_want(want.agent(), want.want());
+            assert_eq!(want.resolution(), &t.resolved().goal(want.want()));
+            let as_written = t.resolved().want(want.agent(), want.want());
             assert_eq!(want.as_written(), as_written);
             assert_eq!(want.as_written().marked_name(), as_written.marked_name());
         }
@@ -1235,7 +1235,7 @@ provides:
         assert_eq!(wants.len(), 1);
         let want = &wants[0];
         assert_eq!((want.agent(), want.want()), ("b", "b reads R1"));
-        assert_eq!(want.resolution(), &t.resolve("b reads R1"));
+        assert_eq!(want.resolution(), &t.resolved().goal("b reads R1"));
         let each: Vec<(String, String)> = want
             .each_as_written()
             .map(|(written, resolved)| (written.marked(), resolved.marked_name()))
@@ -1252,7 +1252,7 @@ provides:
         assert_eq!(want.as_written().marked_name(), "<b> reads R1");
         assert_eq!(
             want.as_written().marked_name(),
-            t.resolve_want("b", "b reads R1").marked_name()
+            t.resolved().want("b", "b reads R1").marked_name()
         );
     }
 
@@ -1281,9 +1281,9 @@ provides:
             t.get_agent_wants(String::from("A1")),
             HashSet::from([String::from("A1 reads R1")])
         );
-        assert!(t.resolve("A1 reads R1").is_satisfied());
+        assert!(t.resolved().goal("A1 reads R1").is_satisfied());
         assert_eq!(
-            t.resolve("D1 shows usage of R1 by A1"),
+            t.resolved().goal("D1 shows usage of R1 by A1"),
             Resolution::new("D1 shows usage of R1 by A1").add_satisfying_offer(Offer::new("D1"))
         );
 
@@ -1311,13 +1311,13 @@ provides:
         let want = "Read Secret Contents appsecret by appname";
 
         // Resolved by text alone, nobody's declaration is in play.
-        assert_eq!(t.resolve(want).marked_name(), want);
+        assert_eq!(t.resolved().goal(want).marked_name(), want);
         // As appname wants it.
-        let r = t.resolve_want("appname", want);
+        let r = t.resolved().want("appname", want);
         assert_eq!(r.marked_name(), "Read Secret Contents appsecret by <appname>");
-        assert_eq!(r, t.resolve(want));
+        assert_eq!(r, t.resolved().goal(want));
         // An agent that does not want it adds nothing.
-        assert_eq!(t.resolve_want("manager", want).marked_name(), want);
+        assert_eq!(t.resolved().want("manager", want).marked_name(), want);
 
         // AWSSM's parameterized name took both values from the goal.
         let awssm = &r.get_satisfying_offers()[0];
@@ -1377,7 +1377,7 @@ provides:
             ]
         );
         assert_eq!(
-            t.resolve(want).marked_outline()[0],
+            t.resolved().goal(want).marked_outline()[0],
             "Read Secret Contents appsecret by appname"
         );
     }
@@ -1416,7 +1416,7 @@ provides:
         for (agent, want) in [("a1", "a1 is up"), ("a1", "a2 is up"), ("a2", "a2 is up")] {
             assert_eq!(
                 t.marked_want(agent, want),
-                t.resolve_want(agent, want).marked_name()
+                t.resolved().want(agent, want).marked_name()
             );
         }
     }
@@ -1430,7 +1430,7 @@ provides:
             .with_conditions(vec!["{{who}} backs up {{!self}}".into()])]));
         t.add_agent(Agent::build("b1").with_provides(vec![Behavior::build("{{!self}} backs up a1")]));
 
-        let r = t.resolve("a1 is safe");
+        let r = t.resolved().goal("a1 is safe");
         let row = &r.get_satisfying_offers()[0].get_resolved_conditions()[0];
         // As a1 wrote it: its own name, and what `{{who}}` matched.
         assert_eq!(row.marked_name(), "{{who}} backs up <a1>");
@@ -1448,7 +1448,7 @@ provides:
             ]
         );
         // By text alone, nobody's declaration is in play.
-        assert_eq!(t.resolve("b1 backs up a1").marked_outline(), vec![
+        assert_eq!(t.resolved().goal("b1 backs up a1").marked_outline(), vec![
             "b1 backs up a1",
             "  b1: <b1> backs up a1",
         ]);
@@ -1471,7 +1471,7 @@ provides:
             ]));
             t.add_agent(Agent::build("a3").with_provides(vec![Behavior::build("a2 is up")]));
 
-            let r = t.resolve("top");
+            let r = t.resolved().goal("top");
             let under = |mid: &str| -> String {
                 r.get_satisfying_offers()[0]
                     .get_resolved_conditions()
@@ -1515,8 +1515,8 @@ provides:
             ])
         );
         assert!(t.non_ground_wants().is_empty());
-        assert!(t.resolve("r-prod/prod is up").is_satisfied());
-        assert!(!t.resolve("reader/prod is up").is_satisfied());
+        assert!(t.resolved().goal("r-prod/prod is up").is_satisfied());
+        assert!(!t.resolved().goal("reader/prod is up").is_satisfied());
         // both kinds of substitution are marked
         assert_eq!(
             t.marked_name("r-prod", "r-prod/prod is up"),
@@ -1545,7 +1545,7 @@ provides:
             folded.get_agent_wants(String::from("site")),
             HashSet::from([String::from("db reads R1")])
         );
-        assert!(folded.resolve("web serves").is_satisfied());
+        assert!(folded.resolved().goal("web serves").is_satisfied());
         assert_eq!(
             folded.marked_name("site", "db reads R1"),
             Some("<db> reads R1".to_string())
@@ -1556,7 +1556,7 @@ provides:
             unfolded.get_agent_wants(String::from("db")),
             HashSet::from([String::from("db reads R1")])
         );
-        assert!(unfolded.resolve("web serves").is_satisfied());
+        assert!(unfolded.resolved().goal("web serves").is_satisfied());
     }
 
     /// The documented wrinkle: a collective's members keep their own names, so
@@ -1613,7 +1613,7 @@ provides:
 
     /// The row O1's `{{doc}}` condition resolves to, under its first offer.
     fn usage_row(t: &Tracker) -> Resolution {
-        let r = t.resolve("S1 configured to allow R1 read access for A1");
+        let r = t.resolved().goal("S1 configured to allow R1 read access for A1");
         let offer = r
             .get_satisfying_offers()
             .iter()
@@ -1627,7 +1627,7 @@ provides:
     #[test]
     fn test_open_condition_is_met_by_whoever_provides_a_match() {
         let t = open_chain(&[("D1", true)]);
-        assert!(t.resolve("A1 reads R1").is_satisfied());
+        assert!(t.resolved().goal("A1 reads R1").is_satisfied());
         assert_eq!(
             usage_row(&t),
             Resolution::new("{{doc}} shows usage of R1 by A1").add_satisfying_offer(
@@ -1638,7 +1638,7 @@ provides:
                 .answering("D1 shows usage of R1 by A1")
             )
         );
-        assert!(t.dependency_cycles().is_empty());
+        assert!(t.resolved().loops().is_empty());
     }
 
     #[test]
@@ -1656,18 +1656,18 @@ provides:
             r.get_unsatisfying_offers()[0].get_behavior(),
             Some("D1 shows usage of R1 by A1")
         );
-        assert!(t.resolve("A1 reads R1").is_satisfied());
+        assert!(t.resolved().goal("A1 reads R1").is_satisfied());
 
         // neither approved: every match fails, and so does the chain
         let t = open_chain(&[("D1", false), ("D2", false)]);
-        assert!(!t.resolve("A1 reads R1").is_satisfied());
+        assert!(!t.resolved().goal("A1 reads R1").is_satisfied());
     }
 
     #[test]
     fn test_open_goal_with_no_match_is_unsatisfied_under_its_own_text() {
         let t = open_chain(&[]);
         assert_eq!(usage_row(&t), Resolution::new("{{doc}} shows usage of R1 by A1"));
-        assert!(!t.resolve("A1 reads R1").is_satisfied());
+        assert!(!t.resolved().goal("A1 reads R1").is_satisfied());
     }
 
     /// What `{{?x}}` in a want was: now literal text, which validation
@@ -1697,10 +1697,10 @@ provides:
         assert!(t
             .get_agent_wants("A1".into())
             .contains("{{?svc}} grants {{!self}} read on R1"));
-        assert!(!t.resolve("{{?svc}} grants {{!self}} read on R1").is_satisfied());
+        assert!(!t.resolved().goal("{{?svc}} grants {{!self}} read on R1").is_satisfied());
         // the declared variable finds S1 through its parameterized promise
         assert_eq!(
-            t.resolve("A1 can read R1"),
+            t.resolved().goal("A1 can read R1"),
             Resolution::new("A1 can read R1").add_satisfying_offer(Offer::new_conditional(
                 "A1",
                 vec![Resolution::new("{{svc}} grants A1 read on R1")
@@ -1746,7 +1746,7 @@ provides:
     fn test_shared_value_is_found_by_one_condition_and_used_by_another() {
         let t = shared_value(&["T2"]);
         assert_eq!(
-            t.resolve("configured"),
+            t.resolved().goal("configured"),
             Resolution::new("configured")
                 // T1 is supported, but does nothing
                 .add_unsatisfying_offer(Offer::new_conditional(
@@ -1766,7 +1766,7 @@ provides:
     #[test]
     fn test_shared_value_records_every_candidate_that_holds() {
         let t = shared_value(&["T1", "T2"]);
-        let r = t.resolve("configured");
+        let r = t.resolved().goal("configured");
         assert_eq!(r.get_satisfying_offers().len(), 2);
         assert!(r.get_unsatisfying_offers().is_empty());
     }
@@ -1777,7 +1777,7 @@ provides:
         // proposes, so T3 is a candidate too; each reading is one value
         // throughout, and none holds.
         let t = shared_value(&["T3"]);
-        let r = t.resolve("configured");
+        let r = t.resolved().goal("configured");
         assert!(!r.is_satisfied());
         let readings: Vec<Vec<String>> = r
             .get_unsatisfying_offers()
@@ -1804,7 +1804,7 @@ provides:
                 String::from("will support {{thing}}"),
             ])]));
         assert_eq!(
-            t.resolve("configured"),
+            t.resolved().goal("configured"),
             Resolution::new("configured").add_unsatisfying_offer(Offer::new_conditional(
                 "O1",
                 vec![
@@ -1813,7 +1813,7 @@ provides:
                 ]
             ))
         );
-        assert!(t.dependency_cycles().is_empty());
+        assert!(t.resolved().loops().is_empty());
     }
 
     #[test]
@@ -1836,13 +1836,13 @@ provides:
             Behavior::build("r1 is healthy"),
             Behavior::build("r2 is healthy"),
         ]));
-        let r = t.resolve("placed for blue");
+        let r = t.resolved().goal("placed for blue");
         assert_eq!(r.get_satisfying_offers().len(), 1);
         let conditions = r.get_satisfying_offers()[0].get_resolved_conditions();
         assert_eq!(conditions[0].get_behavior_name(), "r1 is healthy");
         assert_eq!(conditions[1].get_behavior_name(), "r1 runs in east");
         assert_eq!(conditions[2].get_behavior_name(), "east hosts blue");
-        assert!(!t.resolve("placed for green").is_satisfied());
+        assert!(!t.resolved().goal("placed for green").is_satisfied());
     }
 
     #[test]
@@ -1858,9 +1858,9 @@ provides:
             Behavior::build("will support T1"),
             Behavior::build("T1 does stuff").with_conditions(vec![String::from("configured")]),
         ]));
-        assert!(!t.resolve("configured").is_satisfied());
+        assert!(!t.resolved().goal("configured").is_satisfied());
         assert_eq!(
-            t.dependency_cycles(),
+            t.resolved().loops(),
             vec![vec![String::from("T1 does stuff"), String::from("configured")]]
         );
     }
@@ -1871,9 +1871,9 @@ provides:
         t.add_agent(Agent::build("a").with_provides(vec![Behavior::build("a is ready")
             .with_for_some(vec!["x".into()])
             .with_conditions(vec![String::from("{{x}} is ready")])]));
-        assert!(!t.resolve("a is ready").is_satisfied());
+        assert!(!t.resolved().goal("a is ready").is_satisfied());
         assert_eq!(
-            t.dependency_cycles(),
+            t.resolved().loops(),
             vec![vec!["a is ready".to_string(), "{{x}} is ready".to_string()]]
         );
     }
@@ -1893,7 +1893,7 @@ provides:
         assert_eq!(t.get_working_agent_names(), vec!["team"]);
         // the condition is not reduced away; the collective meets it itself
         assert_eq!(
-            t.resolve("configured"),
+            t.resolved().goal("configured"),
             Resolution::new("configured").add_satisfying_offer(Offer::new_conditional(
                 "team",
                 vec![Resolution::new("{{doc}} shows usage")
@@ -1954,7 +1954,7 @@ provides:
     fn test_declared_variable_is_found_through_a_parameterized_promise() {
         for (first, second) in [(DEPLOYS_TO, DEPLOYS_GATEWAY), (DEPLOYS_GATEWAY, DEPLOYS_TO)] {
             let t = gateway(first, second, "{{appname}}");
-            let r = t.resolve("sampleapp gateway is configured");
+            let r = t.resolved().goal("sampleapp gateway is configured");
             assert!(r.is_satisfied(), "{} / {}", first, second);
             // The only candidate is C: one offer, standing on concrete goals,
             // and nothing else.
@@ -1976,7 +1976,7 @@ provides:
                 .map(|c| c.marked_name())
                 .collect();
             assert!(marked.contains(&"<sampleapp> deploys to <C>".to_string()), "{:?}", marked);
-            assert!(t.dependency_cycles().is_empty());
+            assert!(t.resolved().loops().is_empty());
         }
     }
 
@@ -1985,18 +1985,18 @@ provides:
         // C deploys only otherapp's gateway: something names a value, not
         // for this asker.
         let t = gateway(DEPLOYS_TO, DEPLOYS_GATEWAY, "otherapp");
-        let r = t.resolve("sampleapp gateway is configured");
+        let r = t.resolved().goal("sampleapp gateway is configured");
         assert!(!r.is_satisfied());
         // C names a value, for otherapp only.
-        assert!(!t.propose("{{kc}} deploys sampleapp gateway").names("kc"));
-        assert!(t.propose("{{kc}} deploys otherapp gateway").names("kc"));
+        assert!(!t.resolved().propose("{{kc}} deploys sampleapp gateway").names("kc"));
+        assert!(t.resolved().propose("{{kc}} deploys otherapp gateway").names("kc"));
     }
 
     #[test]
     fn test_propose_reports_what_holds_for_any_value() {
         let t = gateway(DEPLOYS_TO, DEPLOYS_GATEWAY, "{{appname}}");
         // B's own `deploys to` names no value for `kc`.
-        let p = t.propose("sampleapp deploys to {{kc}}");
+        let p = t.resolved().propose("sampleapp deploys to {{kc}}");
         assert!(p.values.is_empty());
         assert_eq!(
             p.holding_for_any("kc"),
@@ -2007,13 +2007,13 @@ provides:
             }]
         );
         // C's text names one.
-        let p = t.propose("{{kc}} deploys sampleapp gateway");
+        let p = t.resolved().propose("{{kc}} deploys sampleapp gateway");
         assert_eq!(p.values, vec![Bindings::from([("kc".to_string(), "C".to_string())])]);
         assert!(p.any.is_empty());
         // A variable lined up with a promise's variable is looked for in its
         // conditions: B's `deploys to` needs `{{appname}} CD deployjob is
         // run`, which A names for sampleapp.
-        let p = t.propose("{{app}} deploys to C");
+        let p = t.resolved().propose("{{app}} deploys to C");
         assert_eq!(
             p.values,
             vec![Bindings::from([("app".to_string(), "sampleapp".to_string())])]
@@ -2055,7 +2055,7 @@ provides:
         // 1 pairs with 2 and 3 with 4. Every one is ok except 2, so 1/2
         // fails; 1 with 4 would hold, but nothing pairs them.
         let t = pairs(&[("1", "2"), ("3", "4")], &["1", "3", "4"]);
-        let r = t.resolve("paired");
+        let r = t.resolved().goal("paired");
         assert!(r.is_satisfied());
         assert_eq!(r.get_satisfying_offers().len(), 1);
         assert_eq!(
@@ -2096,7 +2096,7 @@ provides:
         sorted.sort_by_key(by_text);
         assert_eq!(unkept, sorted);
         // nothing pairs 1 with 4, so with 3 not ok nothing holds
-        assert!(!pairs(&[("1", "2"), ("3", "4")], &["1", "4"]).resolve("paired").is_satisfied());
+        assert!(!pairs(&[("1", "2"), ("3", "4")], &["1", "4"]).resolved().goal("paired").is_satisfied());
     }
 
     #[test]
@@ -2113,7 +2113,7 @@ provides:
             Behavior::build("r1 signed off"),
             Behavior::build("r2 signed off"),
         ]));
-        let r = t.resolve("reviewed");
+        let r = t.resolved().goal("reviewed");
         // one offer, not one per (doc, who)
         assert_eq!(
             r,
@@ -2147,13 +2147,13 @@ provides:
             .with_for_some(vec!["doc".into()])
             .with_conditions(vec!["{{doc}} shows usage".into()])]));
         assert_eq!(
-            t.resolve("reviewed"),
+            t.resolved().goal("reviewed"),
             Resolution::new("reviewed").add_unsatisfying_offer(Offer::new_conditional(
                 "O1",
                 vec![Resolution::new("{{doc}} shows usage")]
             ))
         );
-        assert!(t.dependency_cycles().is_empty());
+        assert!(t.resolved().loops().is_empty());
     }
 
     #[test]
@@ -2168,8 +2168,8 @@ provides:
             "{{!self}} deploys {{appname}} gateway",
             &["{{appname}} gateway is configured"],
         );
-        assert!(!t.resolve("sampleapp gateway is configured").is_satisfied());
-        assert!(t.dependency_cycles().contains(&vec![
+        assert!(!t.resolved().goal("sampleapp gateway is configured").is_satisfied());
+        assert!(t.resolved().loops().contains(&vec![
             "C deploys sampleapp gateway".to_string(),
             "sampleapp gateway is configured".to_string()
         ]));
@@ -2186,8 +2186,8 @@ provides:
         t.add_agent(Agent::build("p").with_provides(vec![Behavior::build("{{n}} is ready")
             .with_for_some(vec!["x".into()])
             .with_conditions(vec!["{{x}} is ready".into()])]));
-        assert!(!t.resolve("a is ready").is_satisfied());
-        assert!(t.dependency_cycles().is_empty());
+        assert!(!t.resolved().goal("a is ready").is_satisfied());
+        assert!(t.resolved().loops().is_empty());
         assert_eq!(t.unnamable_variables().len(), 1);
         assert_eq!(t.unnamable_variables()[0].variable, "x");
 
@@ -2203,9 +2203,9 @@ provides:
                 .with_for_some(vec!["x".into()])
                 .with_conditions(vec!["{{x}} up".into()]),
         ]));
-        assert_eq!(t.propose("{{x}} up"), Proposals::default());
-        assert!(!t.resolve("r").is_satisfied());
-        assert!(t.dependency_cycles().is_empty());
+        assert_eq!(t.resolved().propose("{{x}} up"), Proposals::default());
+        assert!(!t.resolved().goal("r").is_satisfied());
+        assert!(t.resolved().loops().is_empty());
     }
 
     /// `op` keeps `{{app}} is served` for a `node` the app runs on and that
@@ -2248,7 +2248,7 @@ provides:
 "#;
 
     fn reads_prod(t: &Tracker, goal: &str) -> Resolution {
-        let r = t.resolve(goal);
+        let r = t.resolved().goal(goal);
         assert!(r.is_satisfied(), "{:?}", r);
         r
     }
@@ -2340,7 +2340,7 @@ provides:
       - "web/{{{{env}}}} reads R1"
 ---{PROD_READS}"#
         ));
-        assert!(!t.resolve("served").is_satisfied());
+        assert!(!t.resolved().goal("served").is_satisfied());
     }
 
     #[test]
@@ -2368,9 +2368,9 @@ provides:
 ---{PROD_READS}"#,
                 order[0], order[1]
             ));
-            assert!(!t.resolve("by-hand").is_satisfied());
-            assert!(t.resolve("by-self").is_satisfied());
-            let both = t.resolve("both");
+            assert!(!t.resolved().goal("by-hand").is_satisfied());
+            assert!(t.resolved().goal("by-self").is_satisfied());
+            let both = t.resolved().goal("both");
             let held: Vec<bool> = both.get_unsatisfying_offers()[0]
                 .get_resolved_conditions()
                 .iter()
@@ -2486,11 +2486,11 @@ provides:
         // Folded, be's `db` is hoisted into fe's promise beside `kc`: 20 x
         // 20 combinations, more than the cap, but nothing ties the two.
         let mut t = wide_team();
-        let folded = t.resolve("web served");
+        let folded = t.resolved().goal("web served");
         assert!(folded.is_satisfied());
         assert_eq!(folded.get_satisfying_offers().len(), 1);
         t.set_fold_collectives(false);
-        assert!(t.resolve("web served").is_satisfied());
+        assert!(t.resolved().goal("web served").is_satisfied());
         // Every group's readings were resolved; only combinations that are
         // not kept were left out of the offers, so nothing was cut short.
         assert!(!folded.is_cut_short());
@@ -2518,7 +2518,7 @@ provides:
             ["{{b}} is B", "{{a}} is A", "{{a}} with {{b}}"],
         ];
         for order in orders {
-            let r = pairs_over_the_cap(order).resolve("go");
+            let r = pairs_over_the_cap(order).resolved().goal("go");
             // The one condition that names the pair names it complete, so
             // it is read before the 300 partial ones fill the cap.
             assert!(r.is_satisfied(), "{:?}", order);
@@ -2547,7 +2547,7 @@ provides:
         // either order.
         for (first, second) in [("{{a}} is A", "{{a}} is good"), ("{{a}} is good", "{{a}} is A")] {
             let t = good_over_the_cap(first, second);
-            let r = t.resolve("go");
+            let r = t.resolved().goal("go");
             assert!(!r.is_satisfied());
             assert!(r.is_cut_short());
             assert_eq!(r.get_unsatisfying_offers().len(), MAX_CONDITION_READINGS);
@@ -2575,7 +2575,7 @@ provides:
         }
         yaml.push_str("  - name: \"a256 is good\"\n");
         let t = crate::marks::tracker(&yaml);
-        let r = t.resolve("go");
+        let r = t.resolved().goal("go");
         assert!(!r.is_satisfied());
         let row = &r.get_unsatisfying_offers()[0].get_resolved_conditions()[0];
         assert_eq!(row.get_behavior_name(), "{{x}} is go");
@@ -2604,7 +2604,7 @@ provides:
                 "kind: Agent\nname: A\nwants:\n  - name: ready\nprovides:\n  - name: ready\n{}",
                 liking(b, o)
             ));
-            let r = t.resolve("ready");
+            let r = t.resolved().goal("ready");
             assert!(r.is_satisfied(), "{} {}", b, o);
             assert!(!r.is_cut_short(), "{} {}", b, o);
         }
@@ -2644,9 +2644,9 @@ provides:
         assert!(hoisted
             .iter()
             .any(|p| p.get_for_some().contains(&"b_2".to_string())));
-        assert!(t.resolve("web served").is_satisfied());
+        assert!(t.resolved().goal("web served").is_satisfied());
         t.set_fold_collectives(false);
-        assert!(t.resolve("web served").is_satisfied());
+        assert!(t.resolved().goal("web served").is_satisfied());
     }
 
     #[test]
@@ -2666,14 +2666,14 @@ provides:
             crate::marks::tracker(&yaml)
         };
         let t = build(true);
-        let r = t.resolve("go");
+        let r = t.resolved().goal("go");
         assert!(!r.is_satisfied());
         assert!(!r.is_cut_short());
         let causes = &crate::query::unsatisfied(&t, crate::query::QueryOptions::default())[0].causes;
         assert!(causes.iter().all(|c| c.kind != crate::query::CauseKind::CutShort));
         assert!(causes.iter().any(|c| c.behavior == "missing thing"));
         // Without it, the one reading that could keep `go` was never tried.
-        assert!(build(false).resolve("go").is_cut_short());
+        assert!(build(false).resolved().goal("go").is_cut_short());
     }
 
     /// `w` for an `x` and a `y`, each needing two things: 20 values each,
@@ -2698,7 +2698,7 @@ provides:
             rows[0].causes.iter().map(|c| c.behavior.clone()).collect()
         };
         let (xy, yx) = (combos(true), combos(false));
-        let r = xy.resolve("w");
+        let r = xy.resolved().goal("w");
         assert_eq!(r.get_unsatisfying_offers().len(), MAX_CONDITION_READINGS);
         assert!(!r.is_cut_short());
         // Every reading of both groups is in some offer shown, so every
@@ -2752,9 +2752,9 @@ provides:
             cut_group("go", "a", "a", 257, &["inner"]),
             cut_group("inner", "c", "c", 257, &[])
         ));
-        let r = t.resolve("go");
+        let r = t.resolved().goal("go");
         assert!(!r.is_satisfied());
-        assert!(t.resolve("inner").is_cut_short());
+        assert!(t.resolved().goal("inner").is_cut_short());
         assert!(r.is_cut_short());
         // The same through a gathered row.
         let t = agent_providing(&format!(
@@ -2762,15 +2762,15 @@ provides:
             cut_group("go", "a", "a", 257, &["{{g}} is deep"]).replace("forSome: [a]", "forSome: [a, g]"),
             cut_group("x is deep", "c", "c", 257, &[])
         ));
-        assert!(t.resolve("go").is_cut_short());
+        assert!(t.resolved().goal("go").is_cut_short());
         // `inner` resolved in full and failing is certain: not flagged.
         let t = agent_providing(&format!(
             "{}{}",
             cut_group("go", "a", "a", 257, &["inner"]),
             cut_group("inner", "c", "c", 3, &[]).replace("c002 is goodc", "nothing")
         ));
-        assert!(!t.resolve("inner").is_cut_short());
-        assert!(!t.resolve("go").is_cut_short());
+        assert!(!t.resolved().goal("inner").is_cut_short());
+        assert!(!t.resolved().goal("go").is_cut_short());
     }
 
     #[test]
@@ -2781,7 +2781,7 @@ provides:
             body.push_str(&format!("  - name: \"c{i:03} is c\"\n"));
         }
         body.push_str("  - name: \"c256 is goodc\"\n");
-        let r = agent_providing(&body).resolve("go");
+        let r = agent_providing(&body).resolved().goal("go");
         assert!(!r.is_satisfied());
         assert!(r.is_cut_short());
     }
@@ -2794,9 +2794,9 @@ provides:
             "  - name: go\n    forSome: [x]\n    conditions: [\"{{{{x}}}} is go\"]\n  - name: q is go\n{}",
             cut_group("p is go", "a", "a", 257, &[])
         ));
-        let r = t.resolve("go");
+        let r = t.resolved().goal("go");
         assert!(r.is_satisfied());
-        assert!(t.resolve("p is go").is_cut_short());
+        assert!(t.resolved().goal("p is go").is_cut_short());
         let row = &r.get_satisfying_offers()[0].get_resolved_conditions()[0];
         assert!(row.is_satisfied());
         assert!(!row.is_cut_short());
@@ -2838,7 +2838,7 @@ provides:
                     .collect()
             };
             let (forward, backward) = (sized_groups(&sizes, false), sized_groups(&sizes, true));
-            let r = forward.resolve("w");
+            let r = forward.resolved().goal("w");
             assert!(!r.is_satisfied());
             assert!(!r.is_cut_short());
             assert!(r.get_unsatisfying_offers().len() <= MAX_CONDITION_READINGS);
@@ -2880,7 +2880,7 @@ provides:
             }
             crate::marks::tracker(&yaml)
         };
-        let (ab, ba) = (build(true).resolve("go"), build(false).resolve("go"));
+        let (ab, ba) = (build(true).resolved().goal("go"), build(false).resolved().goal("go"));
         assert_eq!(ab.get_unsatisfying_offers().len(), MAX_CONDITION_READINGS);
         assert_eq!(offers_as_text(&ab), offers_as_text(&ba));
     }
@@ -2904,7 +2904,7 @@ provides:
             crate::marks::tracker(&yaml)
         };
         for n in [16, 17] {
-            let r = build(n).resolve("go");
+            let r = build(n).resolved().goal("go");
             assert!(!r.is_satisfied());
             assert!(!r.is_cut_short(), "n={}", n);
         }
@@ -2943,7 +2943,7 @@ provides:
         );
         // and it is unsatisfied, with nothing found: the conditions as written
         assert_eq!(
-            t.resolve("sampleapp gateway is configured"),
+            t.resolved().goal("sampleapp gateway is configured"),
             Resolution::new("sampleapp gateway is configured").add_unsatisfying_offer(
                 Offer::new_conditional(
                     "B",
@@ -2977,22 +2977,22 @@ provides:
             found[0].to_string(),
             "`node` can be anything: host's `{{app}} runs on {{node}}` holds for any value and nothing names one"
         );
-        assert!(!t.resolve("web is served").is_satisfied());
+        assert!(!t.resolved().goal("web is served").is_satisfied());
 
         // Something names a value, though not for this asker: unsatisfied,
         // not invalid.
         let t = serving(Some("api"), true);
         assert!(t.unnamable_variables().is_empty());
-        assert!(!t.resolve("web is served").is_satisfied());
+        assert!(!t.resolved().goal("web is served").is_satisfied());
         // and for this one, satisfied
         let t = serving(Some("web"), true);
         assert!(t.unnamable_variables().is_empty());
-        assert!(t.resolve("web is served").is_satisfied());
+        assert!(t.resolved().goal("web is served").is_satisfied());
 
         // Nothing matches the conditions at all: unsatisfied, not invalid.
         let t = serving(None, false);
         assert!(t.unnamable_variables().is_empty());
-        assert!(!t.resolve("web is served").is_satisfied());
+        assert!(!t.resolved().goal("web is served").is_satisfied());
     }
 
     #[test]
@@ -3030,20 +3030,20 @@ provides:
             .find(|p| p.get_name() == "served")
             .unwrap();
         assert_eq!(served.get_for_some(), &["node".to_string()]);
-        let r = t.resolve("served");
+        let r = t.resolved().goal("served");
         assert!(r.is_satisfied());
         assert_eq!(
             offer_conditions(&r.get_satisfying_offers()[0]),
             vec!["web placed on n1 node", "n1 node is up"]
         );
         // n2 is up, but web is placed on n1
-        assert!(!build("n2").resolve("served").is_satisfied());
+        assert!(!build("n2").resolved().goal("served").is_satisfied());
     }
 
     #[test]
     fn test_declared_variables_judged_together_in_the_provides_listing() {
         let t = gateway(DEPLOYS_TO, DEPLOYS_GATEWAY, "{{appname}}");
-        let readings = t.resolve_conditions(
+        let readings = t.resolved().conditions(
             &Behavior::build("sampleapp gateway is configured")
                 .with_for_some(vec!["kc".to_string()])
                 .with_conditions(vec![
@@ -3074,14 +3074,14 @@ provides:
         // prod's dependency is met and staging's is not — two separate
         // questions, which is what instancing is for.
         assert_eq!(
-            t.resolve("kube-api/prod"),
+            t.resolved().goal("kube-api/prod"),
             Resolution::new("kube-api/prod").add_satisfying_offer(Offer::new_conditional(
                 "prod",
                 vec![Resolution::new("etcd/prod").add_satisfying_offer(Offer::new("etcd-prod"))],
             ))
         );
         assert_eq!(
-            t.resolve("kube-api/staging"),
+            t.resolved().goal("kube-api/staging"),
             Resolution::new("kube-api/staging").add_unsatisfying_offer(Offer::new_conditional(
                 "staging",
                 vec![Resolution::new("etcd/staging")],
@@ -3099,11 +3099,11 @@ provides:
 
         // The instance fixes env; the wanter still names the tenant.
         assert_eq!(
-            t.resolve("api/prod/acme"),
+            t.resolved().goal("api/prod/acme"),
             Resolution::new("api/prod/acme").add_satisfying_offer(Offer::new("prod"))
         );
         assert_eq!(
-            t.resolve("api/staging/acme"),
+            t.resolved().goal("api/staging/acme"),
             Resolution::new("api/staging/acme")
         );
     }
@@ -3165,7 +3165,7 @@ bindings:
         }
         assert_eq!(t.get_working_agent_names(), vec!["host-prod"]);
         assert_eq!(
-            t.resolve("run/prod"),
+            t.resolved().goal("run/prod"),
             Resolution::new("run/prod").add_satisfying_offer(Offer::new("host-prod"))
         );
     }
@@ -3199,7 +3199,7 @@ bindings:
         assert_eq!(working(&t), vec!["c", "sa1"]);
         // The internal condition is reduced away inside the collective.
         assert_eq!(
-            t.resolve("b1"),
+            t.resolved().goal("b1"),
             Resolution::new("b1").add_satisfying_offer(Offer::new("sa1"))
         );
     }
@@ -3213,7 +3213,7 @@ bindings:
         assert!(!t.has_agent(String::from("sa1")));
         // The promise between members is an ordinary one now.
         assert_eq!(
-            t.resolve("b1"),
+            t.resolved().goal("b1"),
             Resolution::new("b1").add_satisfying_offer(Offer::new_conditional(
                 "a1",
                 vec![Resolution::new("b2").add_satisfying_offer(Offer::new("a2"))],
@@ -3223,7 +3223,7 @@ bindings:
         t.set_fold_collectives(true);
         assert_eq!(working(&t), vec!["c", "sa1"]);
         assert_eq!(
-            t.resolve("b1"),
+            t.resolved().goal("b1"),
             Resolution::new("b1").add_satisfying_offer(Offer::new("sa1"))
         );
     }
@@ -3246,7 +3246,7 @@ bindings:
         let mut after = internal_promise_tracker();
         after.set_fold_collectives(false);
         assert_eq!(working(&before), working(&after));
-        assert_eq!(before.resolve("b1"), after.resolve("b1"));
+        assert_eq!(before.resolved().goal("b1"), after.resolved().goal("b1"));
     }
 
     #[test]
@@ -3271,7 +3271,7 @@ bindings:
         t.set_fold_collectives(false);
         assert_eq!(working(&t), vec!["a1", "a2", "a3", "w1"]);
         assert_eq!(
-            t.resolve("w"),
+            t.resolved().goal("w"),
             Resolution::new("w").add_satisfying_offer(Offer::new_conditional(
                 "a1",
                 vec![Resolution::new("wa1").add_satisfying_offer(Offer::new("a2"))],
@@ -3292,11 +3292,11 @@ bindings:
         assert_eq!(working(&t), vec!["a3", "c", "i1"]);
         // The copy is the folded collective, internal condition and all.
         assert_eq!(
-            t.resolve("b1"),
+            t.resolved().goal("b1"),
             Resolution::new("b1").add_satisfying_offer(Offer::new("i1"))
         );
         assert_eq!(
-            t.resolve("b3"),
+            t.resolved().goal("b3"),
             Resolution::new("b3").add_satisfying_offer(Offer::new("a3"))
         );
     }
@@ -3336,7 +3336,7 @@ bindings:
         t.add_instance(Instance::new("i1", "SuperAgent/sa1"));
 
         let offers = |t: &Tracker, b: &str| -> Vec<String> {
-            let r = t.resolve(b);
+            let r = t.resolved().goal(b);
             let mut names: Vec<String> = r
                 .get_satisfying_offers()
                 .iter()
@@ -3428,7 +3428,7 @@ bindings:
         t.add_agent(Agent::build("az1").with_provides(vec![Behavior::build("z1")]));
         t.add_agent(Agent::build("ay1").with_provides(vec![conditional("z1", &["y1"])]));
 
-        let full = t.resolve("top");
+        let full = t.resolved().goal("top");
         assert_eq!(
             full.to_strings_compressed(false),
             vec![
@@ -3457,7 +3457,7 @@ bindings:
 
     /// `w is fine` when someone is up; the row for `{{who}} is up`.
     fn who_is_up(t: &Tracker) -> Resolution {
-        let r = t.resolve("w is fine");
+        let r = t.resolved().goal("w is fine");
         r.get_satisfying_offers()
             .iter()
             .chain(r.get_unsatisfying_offers())
@@ -3533,7 +3533,7 @@ bindings:
         t.add_agent(Agent::build("B").with_provides(vec![conditional("b1", &["c"])]));
         t.add_agent(Agent::build("C").with_provides(vec![conditional("c", &["b1"])]));
 
-        let full = t.resolve("b1");
+        let full = t.resolved().goal("b1");
         assert!(full.is_satisfied());
         assert_eq!(full.get_unsatisfying_offers().len(), 1);
         assert_eq!(
@@ -3551,7 +3551,7 @@ bindings:
             conditional("a1 reads r1", &["nothing"]),
         ]));
         let pruned = t
-            .resolve_want("a1", "a1 reads r1")
+            .resolved().want("a1", "a1 reads r1")
             .without_unneeded_alternatives();
         assert_eq!(pruned.marked_name(), "<a1> reads r1");
         assert!(pruned.get_unsatisfying_offers().is_empty());

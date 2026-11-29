@@ -218,7 +218,7 @@ pub fn ContractGraph(
         // Resolved as the component wants it, so that marking can show what
         // its own declaration filled in.
         let o = options.get();
-        let mut resolution = pt.resolve_want(&component, &behavior);
+        let mut resolution = pt.resolved().want(&component, &behavior);
         // Unneeded alternatives go first, on the tree; the diagram's own
         // options apply to what is left.
         if o.fold_alternatives {

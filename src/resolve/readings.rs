@@ -68,22 +68,6 @@ pub(super) fn as_reached_by(mut resolved: Resolution, reached: &Pattern) -> Reso
 }
 
 impl crate::Tracker {
-    /// A promise's conditions, resolved together: one list per reading, in
-    /// the order the conditions were given. There is more than one reading
-    /// only where a condition finds a value its siblings share, and then one
-    /// for each value found.
-    ///
-    /// `promise` is taken as it stands, conditions, declared variables and
-    /// what was filled in alike, so that its conditions are read exactly as
-    /// resolution reads them.
-    pub fn resolve_conditions(&self, promise: &Behavior) -> Vec<Vec<Resolution>> {
-        let patterns = promise.get_condition_patterns();
-        self.with_state(|state| {
-            let readings = self.readings(promise, patterns, &mut state.memo);
-            self.resolve_readings(readings, patterns.len(), state).0
-        })
-    }
-
     /// Resolve every group's readings and put them together into the
     /// promise's offers: one list of resolved conditions per offer, in the
     /// promise's condition order. Groups are independent, so an offer is one

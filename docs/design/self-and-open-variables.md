@@ -219,7 +219,7 @@ Where each view takes its label from, with the option on:
 | View | Label |
 |---|---|
 | Overview graph | `fold::mark`: each promise on a line by `Marks::edge(source, target, behavior)`; a missing behavior's node by `Marks::needed`; the unsatisfied strip by `Marks::want(agent, want)`, a want as its agent wrote it |
-| Detailed, Text | the resolution itself: heading `Resolution::marked_name` (from `Tracker::resolve_want`), each behavior row under it `marked_name_with_offers`, an offer's row under a gathered row `Resolution::marked_offer` |
+| Detailed, Text | the resolution itself: heading `Resolution::marked_name` (from `Resolved::want`), each behavior row under it `marked_name_with_offers`, an offer's row under a gathered row `Resolution::marked_offer` |
 | Detailed, Sequence | `DiagramOptions::mark_bound`: each arrow by the offer's and the needing side's spans together; the marks are written `#lt;` `#gt;` so Mermaid draws them rather than reading markup |
 | Detailed, behavior select and frame subtitle | `Tracker::marked_want(component, want)` (`ViewOptions::want_label`) |
 | Trace | wants list and frame title `Tracker::marked_want(agent, want)`; cards and their needs `Trail::labels_when`, from the spans the trail took from its own resolution, with no whole-tracker `Marks` built: the want card as its agent wrote it; a need row as the one condition it stands for filled it in, with what the answering promise names through a variable; a promise card by its own promise and every need reaching it on the trail; a missing card by the needs reaching it |
@@ -298,7 +298,7 @@ As built:
   goal text, and what it holds does not depend on how the goal was reached.
   The one thing that does — which parts of the goal's own name were
   substituted — is put on after the lookup (`as_reached_by`), never
-  stored. `Tracker::resolve_want(agent, want)` does the same for a
+  stored. `tracker.resolved().want(agent, want)` does the same for a
   top-level want.
 - `src/marks.rs`: `Marks::new(tracker)` reads every declaration and walks
   every resolution once, and keeps the spans at two grains. Coarse, by
@@ -310,7 +310,7 @@ As built:
   query rows are unchanged and keep plain names; a view asked to mark looks
   its label up by the same plain names.
 - `src/trace.rs`: a `Trail` carries the spans of its own resolution
-  (`Tracker::resolve_want`). What a need filled in is kept per need row, in
+  (`Resolved::want`). What a need filled in is kept per need row, in
   step with each card's `needs` (a private `TrailSpans`), not by what the
   need is: two rows on one card can be the same behavior from the same
   provider and still differ in what was substituted. `without_own_promises()`
@@ -507,7 +507,7 @@ command.
   open-want cases in `Agent::has_ground_behavior` and `src/query.rs`, and
   the CLI's "parameterized promises are not considered" note are gone.
 - `src/resolve/`: `resolve_goal` (`descent.rs`), which also records the
-  loops `dependency_cycles` reports as it meets them, reads a
+  loops `Resolved::loops` reports as it meets them, reads a
   promise's conditions through `Tracker::readings(promise, conditions)`
   (`readings.rs`, as are `resolve_readings`, `resolve_gathered` and
   `candidate_values`; the candidate search, `Tracker::search`, is in
@@ -545,10 +545,10 @@ command.
   (`with_matched`). It is kept in the memo's `settled` under the pattern
   text and spans, apart from concrete goals, and sits on the in-progress
   stack under that text, so a loop through it is recorded, and reported by
-  `dependency_cycles`, with the pattern in it. `as_reached_by` re-marks any
+  `Resolved::loops`, with the pattern in it. `as_reached_by` re-marks any
   non-ground row with what its variables matched in each behavior kept.
-- `Tracker::search` is the candidate search, `Tracker::propose(goal)` its
-  public face, returning `Proposals { values, any }`: the value sets found,
+- `Tracker::search` is the candidate search, `Resolved::propose_pattern(goal)` its
+  crate-only face, returning `Proposals { values, any }`: the value sets found,
   and the promises that held for any value (`HoldsForAny`). Its stack holds
   canonical goals; an answer not cut short is kept in the tracker's memo by
   canonical text and spans, with its height, for as long as the working
@@ -597,7 +597,7 @@ command.
   declared names, for `src/query.rs`, whose `conditions(tracker, promise)`
   now takes the promise.
 
-Loops through a variable, as `dependency_cycles` sees them:
+Loops through a variable, as `Resolved::loops` sees them:
 
 - A promise whose gathered row is answered by the promise itself (`a is
   ready` needing `{{x}} is ready`) is reported, the row under its pattern
@@ -795,7 +795,7 @@ completed is dropped.
   spans through the search (`Pattern::canonical` keeps them), the search's
   stack and memo and the gathered-row cache key on text and spans together
   (`Pattern::key`), and `src/query.rs` reads a row with the spans
-  resolution gave it (`Tracker::propose_pattern`,
-  `Tracker::resolve_conditions(promise)`), so the Inventory and CLI agree
+  resolution gave it (`Resolved::propose_pattern`,
+  `Resolved::conditions(promise)`), so the Inventory and CLI agree
   with resolution. `Pattern::canonical()` renames variables
   by order of appearance, for the search's in-progress stack.

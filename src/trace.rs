@@ -1,6 +1,6 @@
 //! One want, read as a trail.
 //!
-//! [`Tracker::resolve`] answers a want with a tree: the offers for it, each
+//! [`Resolved::goal`](crate::resolve::Resolved::goal) answers a want with a tree: the offers for it, each
 //! offer's conditions, their offers, and so on down. Drawn as a tree it repeats
 //! itself, because the same promise is reached from many branches; in the
 //! Kubernetes example `kubernetes-api` would be drawn dozens of times under a
@@ -760,7 +760,7 @@ impl TrailBuilder {
 /// The trail for one agent's want.
 ///
 /// The agent names the want card and says how the want was written
-/// ([`Tracker::resolve_want`]); resolution is by behavior, so two agents
+/// ([`Resolved::want`](crate::resolve::Resolved::want)); resolution is by behavior, so two agents
 /// wanting the same thing get the same cards under different headers.
 pub fn trail(tracker: &Tracker, agent: &str, want: &str) -> Trail {
     trail_with(tracker, agent, want, false)
@@ -771,7 +771,7 @@ pub fn trail(tracker: &Tracker, agent: &str, want: &str) -> Trail {
 /// offer already keeps are left out, with everything they rest on
 /// ([`Resolution::without_unneeded_alternatives`]).
 pub fn trail_with(tracker: &Tracker, agent: &str, want: &str, fold_alternatives: bool) -> Trail {
-    let mut resolution = tracker.resolve_want(agent, want);
+    let mut resolution = tracker.resolved().want(agent, want);
     if fold_alternatives {
         resolution = resolution.without_unneeded_alternatives();
     }

@@ -1,6 +1,6 @@
 # The resolved view
 
-**Status**: Decided; implemented part by part in issues #6 to #10 and #22
+**Status**: Implemented, in issues #6 to #10 and #22
 **Date**: 2026-11-28
 
 ## Goal
@@ -62,22 +62,27 @@ in the same order, read straight off the working agents with no lock. A
 reader that needs only who wants what (the inventory's consumers) reads that,
 so asking about one behavior does not resolve every want.
 
-Three more are for the crate only, because nothing outside `src/` asks them:
-a promise's conditions resolved together (`resolve_conditions` today) and the
-candidate search's proposals (`propose`, `propose_pattern`).
+Three more are for the crate only (`pub(crate)`), because nothing outside
+`src/` asks them: `conditions(promise)`, a promise's conditions resolved
+together, and the candidate search's proposals, `propose_pattern(goal)`
+(with `propose(goal)`, the same for a name given as text, which only the
+tests use and only test builds have).
 
-### The methods on `Tracker` go, last
+### The methods on `Tracker` went, last
 
 `Tracker::resolve`, `resolve_want`, `dependency_cycles`, `resolve_conditions`,
-`propose` and `propose_pattern` stay as delegating methods through #6 to #10,
-and are removed in #22, when every caller moves to the view.
+`propose` and `propose_pattern` stayed as delegating methods through #6 to
+#10, and were removed in #22, when every caller moved to the view. They are
+gone: the view's `goal`, `want`, `loops`, `conditions`, `propose` and
+`propose_pattern` are the only way to ask, and hold the bodies the
+`Tracker` methods had.
 
-They go because a deep module has one interface, and six methods on `Tracker`
-that only delegate would be a second one. They go last because the tests that
-call them (about 150 in `src/lib.rs`) are the evidence that merging the twin
-descents and sharing the memo changed no answer, and that evidence is only
-good while those tests are unedited. In #22 they change in how they ask and
-in nothing else.
+They went because a deep module has one interface, and six methods on
+`Tracker` that only delegate would be a second one. They went last because
+the tests that called them (about 150 in `src/lib.rs`) are the evidence that
+merging the twin descents and sharing the memo changed no answer, and that
+evidence is only good while those tests are unedited. In #22 they changed in
+how they ask and in nothing else.
 
 ## The memo
 
@@ -169,8 +174,7 @@ question came first.
 The descent records each loop as it meets it (#7); there is no second walk.
 Nothing on a loop is ever stored, so a loop is met again by every descent
 that reaches it, and reusing a stored answer can never hide one. `loops()`
-resolves every root that `dependency_cycles` walks today (each working
-behavior, in sort order) and reports what was recorded: each loop once,
+resolves every root (each working behavior, in sort order) and reports what was recorded: each loop once,
 rotated to its first name in sort order.
 
 The loops met are kept per question, not across questions. A goal that is

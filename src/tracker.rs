@@ -402,7 +402,7 @@ impl Tracker {
     /// neither is left standing — nor is anything they hold. The contract
     /// parses, every document loads, and the agents simply are not there.
     ///
-    /// Rotated and deduplicated the way [`Tracker::dependency_cycles`] is, so
+    /// Rotated and deduplicated the way [`Resolved::loops`](crate::resolve::Resolved::loops) is, so
     /// `["sa1", "sa2"]` is sa1 containing sa2 containing sa1. A collective that
     /// lists itself comes back as a loop of one.
     pub fn membership_cycles(&self) -> Vec<Vec<String>> {
@@ -513,7 +513,7 @@ impl Tracker {
                     if !condition.vars().contains(variable.as_str()) {
                         continue;
                     }
-                    let found = self.propose_pattern(condition);
+                    let found = self.resolved().propose_pattern(condition);
                     named |= found.names(variable);
                     for holder in found.holding_for_any(variable) {
                         if !holders.contains(holder) {
@@ -614,7 +614,7 @@ impl Tracker {
     /// [`Tracker::has_behavior`] asks the narrower question of whether that
     /// exact text was written down anywhere. Once names can be parameterized
     /// the two answers diverge, and anything guarding a call to
-    /// [`Tracker::resolve`] wants this one.
+    /// [`Resolved::goal`](crate::resolve::Resolved::goal) wants this one.
     pub fn has_ground_behavior(&self, behavior_name: &str) -> bool {
         self.working_agents.iter().any(|(_, variants)| {
             variants
@@ -1007,7 +1007,7 @@ mod tests {
         t.add_agent(Agent::build("a").with_provides(vec![
             Behavior::build("top").with_conditions(vec![String::from("base")]),
         ]));
-        let before = t.resolve("top");
+        let before = t.resolved().goal("top");
         assert!(!before.is_satisfied());
         assert!(t.memo.holds("top"));
 
@@ -1019,7 +1019,7 @@ mod tests {
         ));
         assert!(!earlier.memo.is_shared_with(&t.memo));
         assert!(!t.memo.holds("top"));
-        assert!(t.resolve("top").is_satisfied());
-        assert_eq!(earlier.resolve("top"), before);
+        assert!(t.resolved().goal("top").is_satisfied());
+        assert_eq!(earlier.resolved().goal("top"), before);
     }
 }

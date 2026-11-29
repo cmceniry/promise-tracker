@@ -450,7 +450,7 @@ mod tests {
         let mut tracker = Tracker::new();
         tracker.add_agent(Agent::build("a1").with_provides(vec![Behavior::build("b1")]));
 
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
         let result = diagram("c1", "b1", &resolution);
 
         assert!(result.contains("sequenceDiagram"));
@@ -470,7 +470,7 @@ mod tests {
             Behavior::build("b1").with_conditions(vec!["b2".to_string()]),
         ]));
 
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
         let result = diagram("c1", "b1", &resolution);
 
         assert!(result.contains("sequenceDiagram"));
@@ -492,7 +492,7 @@ mod tests {
             Behavior::build("b1").with_conditions(vec!["b2".to_string()]),
         ]));
 
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
         let result = diagram("c1", "b1", &resolution);
 
         // Should have both green and red sections
@@ -511,7 +511,7 @@ mod tests {
         ]));
         tracker.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b2")]));
 
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
         let result = diagram("c1", "b1", &resolution);
 
         // All satisfied, should only have green
@@ -529,7 +529,7 @@ mod tests {
         ]));
         tracker.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b2")]));
 
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
 
         // Exact output, so the restructuring cannot drift from what shipped.
         assert_eq!(
@@ -559,7 +559,7 @@ mod tests {
         ]));
         tracker.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b2")]));
 
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
         let result = diagram_with("a1", "b1", &resolution, hide_self());
 
         assert!(!result.contains("a1 ->> a1: b1"), "{}", result);
@@ -572,7 +572,7 @@ mod tests {
         let mut tracker = Tracker::new();
         tracker.add_agent(Agent::build("a1").with_provides(vec![Behavior::build("b1")]));
 
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
         let result = diagram_with("a1", "b1", &resolution, hide_self());
 
         assert_eq!(
@@ -601,7 +601,7 @@ mod tests {
         tracker.add_agent(Agent::build("a1").with_provides(vec![Behavior::build("b1")]));
         tracker.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b1")]));
 
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
         let result = diagram_with("a1", "b1", &resolution, hide_self());
 
         assert!(!result.contains("a1 ->> a1: b1"), "{}", result);
@@ -619,7 +619,7 @@ mod tests {
             Behavior::build("b1").with_conditions(vec!["b2".to_string()]),
         ]));
 
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
         let result = diagram_with("a1", "b1", &resolution, hide_self());
 
         assert!(!result.contains("a1 ->> a1: b1"), "{}", result);
@@ -638,7 +638,7 @@ mod tests {
         ]));
         tracker.add_agent(Agent::build("c").with_provides(vec![Behavior::build("pc")]));
 
-        let resolution = tracker.resolve("pa");
+        let resolution = tracker.resolved().goal("pa");
         let result = diagram_with("b", "pa", &resolution, hide_self());
 
         // No arrow for paa, and no box left standing where its group was.
@@ -659,7 +659,7 @@ mod tests {
             Behavior::build("b2"),
         ]));
 
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
         let result = diagram_with("c1", "b1", &resolution, hide_self());
 
         assert!(result.contains("c1 ->> a1: b1"), "{}", result);
@@ -678,11 +678,11 @@ mod tests {
     fn test_marking_wraps_substituted_values_in_entity_codes() {
         let tracker = crate::marks::tracker(crate::marks::IAM);
         let want = "Read Secret Contents appsecret by appname";
-        let resolution = tracker.resolve_want("appname", want);
+        let resolution = tracker.resolved().want("appname", want);
 
         // Off: exactly what it was, however the resolution was made.
         let off = diagram("appname", want, &resolution);
-        assert_eq!(off, diagram("appname", want, &tracker.resolve(want)));
+        assert_eq!(off, diagram("appname", want, &tracker.resolved().goal(want)));
         assert!(!off.contains("#lt;") && !off.contains('<'), "{}", off);
         assert!(off.contains("AWSSM ->> appname: appname has IAM role approle"));
 
@@ -716,7 +716,7 @@ mod tests {
             Behavior::build("a2 is fed"),
             Behavior::build("a2 is up"),
         ]));
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
 
         let on = diagram_with("a1", "b1", &resolution, marked_options());
         assert!(on.contains("a2 -X a2: #lt;a2#gt; is nowhere"), "{}", on);
@@ -762,7 +762,7 @@ mod tests {
 
     #[test]
     fn test_bundle_merges_arrows_between_one_pair() {
-        let resolution = two_promises_one_pair().resolve("b1");
+        let resolution = two_promises_one_pair().resolved().goal("b1");
         let plain = diagram("c1", "b1", &resolution);
         assert!(plain.contains("a1 ->> a2: b2"), "{}", plain);
         assert!(plain.contains("a1 ->> a2: b3"), "{}", plain);
@@ -795,7 +795,7 @@ mod tests {
             Behavior::build("b1").with_conditions(vec!["b2".to_string()]),
         ]));
         tracker.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b2")]));
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
         assert_eq!(
             diagram_with("c1", "b1", &resolution, bundled()),
             diagram("c1", "b1", &resolution)
@@ -814,7 +814,7 @@ mod tests {
             Behavior::build("b2"),
             Behavior::build("b3").with_conditions(vec!["b4".to_string()]),
         ]));
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
         let result = diagram_with("c1", "b1", &resolution, bundled());
 
         assert!(
@@ -843,7 +843,7 @@ mod tests {
             Behavior::build("b1").with_conditions(vec!["b2".to_string()]),
         ]));
         tracker.add_agent(Agent::build("c1").with_provides(vec![Behavior::build("b2")]));
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
         let result = diagram_with("c1", "b1", &resolution, bundled());
         assert!(result.contains("c1 ->> a1: b1"), "{}", result);
         assert!(result.contains("a1 ->> c1: b2"), "{}", result);
@@ -862,7 +862,7 @@ mod tests {
             Behavior::build("b4").with_conditions(vec!["b5".to_string()]),
         ]));
         tracker.add_agent(Agent::build("a3").with_provides(vec![Behavior::build("b5")]));
-        let resolution = tracker.resolve("b1");
+        let resolution = tracker.resolved().goal("b1");
         let result = diagram_with("c1", "b1", &resolution, bundled());
 
         assert!(result.contains("a1 ->> a2: b3, b4 \u{00d7}2"), "{}", result);

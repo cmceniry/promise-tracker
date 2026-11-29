@@ -212,7 +212,7 @@ fn contract_rows(component: &str, resolution: &Resolution, show_self: bool) -> V
 
 /// [`contract_rows`], optionally with substituted values marked. The heading
 /// shows the want as the component wrote it, so the resolution should come
-/// from `Tracker::resolve_want`.
+/// from `Resolved::want`.
 fn contract_rows_with(
     component: &str,
     resolution: &Resolution,
@@ -536,7 +536,7 @@ pub fn ContractText(
         }
         let rows = view_rows(
             &component,
-            &pt.resolve_want(&component, &behavior),
+            &pt.resolved().want(&component, &behavior),
             options.get_untracked(),
         );
         if rows.is_empty() {
@@ -631,7 +631,7 @@ pub fn ContractText(
         // Resolve the behavior and render the result
         // Resolved as the component wants it, so that marking can show
         // what its own declaration filled in.
-        let resolution = pt.resolve_want(&component, &behavior);
+        let resolution = pt.resolved().want(&component, &behavior);
         let rows = view_rows(&component, &resolution, options.get());
 
         if rows.is_empty() {
@@ -707,7 +707,7 @@ mod tests {
     #[test]
     fn shows_the_self_fulfilled_behavior_when_enabled() {
         let tracker = self_condition_tracker();
-        let rows = contract_rows("b", &tracker.resolve("pa"), true);
+        let rows = contract_rows("b", &tracker.resolved().goal("pa"), true);
 
         assert_eq!(
             outline(&rows),
@@ -723,7 +723,7 @@ mod tests {
     #[test]
     fn hides_the_self_fulfilled_behavior_and_keeps_what_is_downstream() {
         let tracker = self_condition_tracker();
-        let rows = contract_rows("b", &tracker.resolve("pa"), false);
+        let rows = contract_rows("b", &tracker.resolved().goal("pa"), false);
 
         // `paa` is what a promises itself, so neither it nor its OPTION row is
         // shown; pc, which a needs from c, still is.
@@ -744,7 +744,7 @@ mod tests {
         // a provides paa for itself too, unconditionally.
         tracker.add_agent(Agent::build("a").with_provides(vec![Behavior::build("paa")]));
 
-        let rows = contract_rows("b", &tracker.resolve("pa"), false);
+        let rows = contract_rows("b", &tracker.resolved().goal("pa"), false);
 
         // paa survives because a2 offers it; only a's own offer disappears.
         assert_eq!(
@@ -765,7 +765,7 @@ mod tests {
                 .with_provides(vec![Behavior::build("foo")]),
         );
 
-        let resolution = tracker.resolve("foo");
+        let resolution = tracker.resolved().goal("foo");
         assert_eq!(
             outline(&contract_rows("s", &resolution, true)),
             "s --> foo\n    OPTION: s\n"
@@ -783,7 +783,7 @@ mod tests {
         );
         tracker.add_agent(Agent::build("helper").with_provides(vec![Behavior::build("y")]));
 
-        let rows = contract_rows("s", &tracker.resolve("x"), false);
+        let rows = contract_rows("s", &tracker.resolved().goal("x"), false);
 
         assert_eq!(
             outline(&rows),
@@ -803,7 +803,7 @@ mod tests {
         );
         tracker.add_agent(Agent::build("other").with_provides(vec![Behavior::build("x")]));
 
-        let rows = contract_rows("s", &tracker.resolve("x"), false);
+        let rows = contract_rows("s", &tracker.resolved().goal("x"), false);
 
         assert_eq!(outline(&rows), "s --> x\n    OPTION: other\n");
     }
@@ -811,7 +811,7 @@ mod tests {
     #[test]
     fn export_markup_matches_the_row_tree() {
         let tracker = self_condition_tracker();
-        let rows = contract_rows("b", &tracker.resolve("pa"), false);
+        let rows = contract_rows("b", &tracker.resolved().goal("pa"), false);
 
         assert_eq!(
             rows_to_html(&rows),
@@ -835,7 +835,7 @@ mod tests {
         tracker.add_agent(Agent::build("b").with_wants(vec![Behavior::build("pa")]));
         tracker.add_agent(Agent::build("a<b> & \"c\"").with_provides(vec![Behavior::build("pa")]));
 
-        let rows = contract_rows("b", &tracker.resolve("pa"), true);
+        let rows = contract_rows("b", &tracker.resolved().goal("pa"), true);
         let html = rows_to_html(&rows);
 
         assert!(
@@ -849,7 +849,7 @@ mod tests {
     #[test]
     fn export_page_is_offline_and_points_nowhere() {
         let tracker = self_condition_tracker();
-        let rows = contract_rows("b", &tracker.resolve("pa"), true);
+        let rows = contract_rows("b", &tracker.resolved().goal("pa"), true);
         let page = text_export_html("Text View - Simulation A", "b -> pa", &rows);
 
         assert!(page.starts_with("<!DOCTYPE html>"));
@@ -878,7 +878,7 @@ mod tests {
         tracker.add_agent(Agent::build("a").with_provides(vec![behavior_with("pa", &["nope"])]));
 
         for show_self in [true, false] {
-            let rows = contract_rows("b", &tracker.resolve("pa"), show_self);
+            let rows = contract_rows("b", &tracker.resolved().goal("pa"), show_self);
             assert_eq!(
                 outline(&rows),
                 "b --> pa\n\
@@ -921,7 +921,7 @@ mod tests {
     #[test]
     fn bundling_groups_sibling_needs_per_provider() {
         let tracker = one_provider_tracker();
-        let rows = view_rows("b", &tracker.resolve("pa"), bundled_options());
+        let rows = view_rows("b", &tracker.resolved().goal("pa"), bundled_options());
         assert_eq!(
             outline(&rows),
             "b --> pa\n\
@@ -944,7 +944,7 @@ mod tests {
     #[test]
     fn bundling_off_leaves_the_tree_alone() {
         let tracker = one_provider_tracker();
-        let resolution = tracker.resolve("pa");
+        let resolution = tracker.resolved().goal("pa");
         let plain = contract_rows("b", &resolution, true);
         let off = view_rows(
             "b",
@@ -957,7 +957,7 @@ mod tests {
         assert_eq!(off, plain);
         // A tree with nothing to group comes out the same with it on.
         let tracker = self_condition_tracker();
-        let resolution = tracker.resolve("pa");
+        let resolution = tracker.resolved().goal("pa");
         assert_eq!(
             view_rows("b", &resolution, bundled_options()),
             contract_rows("b", &resolution, true)
@@ -978,7 +978,7 @@ mod tests {
         ]));
         tracker.add_agent(Agent::build("d").with_provides(vec![Behavior::build("p5")]));
 
-        let rows = view_rows("b", &tracker.resolve("pa"), bundled_options());
+        let rows = view_rows("b", &tracker.resolved().goal("pa"), bundled_options());
         assert_eq!(
             outline(&rows),
             "b --> pa\n\
@@ -1021,7 +1021,7 @@ mod tests {
     fn marking_wraps_substituted_values_and_changes_nothing_else() {
         let tracker = iam_tracker();
         let want = "Read Secret Contents appsecret by appname";
-        let resolution = tracker.resolve_want("appname", want);
+        let resolution = tracker.resolved().want("appname", want);
         let off = ViewOptions {
             bundle: false,
             ..ViewOptions::default()
@@ -1035,7 +1035,7 @@ mod tests {
         assert!(!plain.contains('<'), "{}", plain);
         assert_eq!(
             plain,
-            outline(&view_rows("appname", &tracker.resolve(want), off))
+            outline(&view_rows("appname", &tracker.resolved().goal(want), off))
         );
 
         let marked = outline(&view_rows("appname", &resolution, on));
@@ -1069,7 +1069,7 @@ mod tests {
     #[test]
     fn an_offer_for_an_open_need_names_the_behavior_it_keeps() {
         let tracker = iam_tracker();
-        let resolution = tracker.resolve_want("appname", IAM_WANT);
+        let resolution = tracker.resolved().want("appname", IAM_WANT);
         // Nothing in this tree groups, so bundling leaves it as it is.
         for bundle in [false, true] {
             assert_eq!(
@@ -1112,7 +1112,7 @@ mod tests {
         tracker.add_agent(
             Agent::build("d1").with_provides(vec![behavior_with("{{!self}} is up", &["nope"])]),
         );
-        let fine = tracker.resolve("w is fine");
+        let fine = tracker.resolved().goal("w is fine");
         let resolution = fine.get_unsatisfying_offers()[0].get_resolved_conditions()[0].clone();
         assert_eq!(
             outline(&view_rows("w", &resolution, iam_options(false, false))),
@@ -1157,7 +1157,7 @@ mod tests {
             Behavior::build("p1"),
             Behavior::build("{{!self}} shows usage"),
         ]));
-        let resolution = tracker.resolve_want("b", "pa");
+        let resolution = tracker.resolved().want("b", "pa");
 
         assert_eq!(
             outline(&view_rows("b", &resolution, iam_options(false, false))),
@@ -1187,7 +1187,7 @@ mod tests {
         // No offer keeps a behavior of its own, so no row gains anything,
         // marking on or off.
         let tracker = one_provider_tracker();
-        let resolution = tracker.resolve_want("b", "pa");
+        let resolution = tracker.resolved().want("b", "pa");
         for bundle in [false, true] {
             let off = view_rows("b", &resolution, iam_options(bundle, false));
             assert_eq!(off, view_rows("b", &resolution, iam_options(bundle, true)));
@@ -1238,7 +1238,7 @@ mod tests {
             ..off
         };
 
-        let b1 = tracker.resolve_want("x", "b1");
+        let b1 = tracker.resolved().want("x", "b1");
         let full = outline(&view_rows("x", &b1, off));
         assert!(full.contains("alt"), "{}", full);
         assert!(full.contains("cprov"), "{}", full);
@@ -1259,7 +1259,7 @@ mod tests {
 
         // An unsatisfied want keeps its offers; the kept condition inside
         // it loses the offer that fails.
-        let top = tracker.resolve_want("x", "top");
+        let top = tracker.resolved().want("x", "top");
         let full = outline(&view_rows("x", &top, off));
         assert!(full.contains("ay1"), "{}", full);
         let text = outline(&view_rows("x", &top, on));

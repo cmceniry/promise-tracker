@@ -57,14 +57,17 @@ just build-wasm       # Build legacy WASM package
   with the "wording must correspond" rule in one private type)
 - `resolve/` - Resolution logic (who provides what). `mod.rs` holds the result
   types (`Resolution`, `Offer`) and the text printers, `descent.rs` the descent
-  (`resolve`, `resolve_goal`, cycles), `readings.rs` a promise's conditions
-  read as groups of readings, `search.rs` the candidate search (`propose`).
+  (`resolve_goal`, cycles), `readings.rs` a promise's conditions read as
+  groups of readings, `search.rs` the candidate search. `tracker.resolved()`
+  (`view.rs`) is the one way to ask: `goal(name)`, `want(agent, want)`,
+  `wants()`, `loops()`, and for the crate only `conditions` and
+  `propose_pattern`; `Tracker` has no resolving methods of its own.
   The memo (settled goals, search answers, loops) belongs to the tracker,
   is shared by clones and dropped by `rebuild`; each stored answer keeps its
   height so the depth cap gives the same answer whatever was asked first.
-  `tracker.resolved().wants()` (`view.rs`) is the one way to read every want
+  `wants()` is the one way to read every want
   resolved: one entry per agent and want, by agent then want, built once and
-  kept in the memo; readers iterate it rather than walk agents and `resolve`.
+  kept in the memo; readers iterate it rather than walk agents and `goal`.
   `Resolution::without_unneeded_alternatives` is the one rule behind the
   "Fold: Unneeded alternatives" display option (`--fold-alternatives`): at
   every depth, a behavior that is kept loses its offers that are not kept,
@@ -202,7 +205,7 @@ Tests are inline in source files using `#[cfg(test)]` modules.
 
 ```
 YAML Contract → Tracker.add_contract() → Agent/SuperAgent creation
-             → Tracker.resolve() → Resolution (who provides what)
+             → tracker.resolved().goal() → Resolution (who provides what)
              → Diagrams/Queries
 ```
 

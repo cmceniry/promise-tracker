@@ -1,4 +1,3 @@
-use super::readings::as_reached_by;
 use super::search::Proposals;
 use super::view::ResolvedWant;
 use super::{Offer, Resolution};
@@ -13,28 +12,9 @@ use std::sync::{Arc, Mutex};
 pub(super) const MAX_RESOLVE_DEPTH: usize = 64;
 
 impl crate::Tracker {
-    // As a rule of thumb:
-    // - satisfied conditions will result in an Offer
-    // - unsatisfied conditions will result in an Resolution
-    pub fn resolve(&self, behavior_name: &str) -> Resolution {
-        self.with_state(|state| self.resolve_goal(behavior_name, state).0)
-    }
-
-    /// [`Tracker::resolve`] for a want as `agent` declares it, so that the
-    /// answer also knows which parts of the want the agent's own
-    /// `{{!self}}` or Instance binding filled in
-    /// ([`Resolution::marked_name`]). The offers are the same either way.
-    pub fn resolve_want(&self, agent: &str, want: &str) -> Resolution {
-        let resolved = self.resolve(want);
-        match self.declared_want(agent, want) {
-            Some(pattern) => as_reached_by(resolved, pattern),
-            None => resolved,
-        }
-    }
-
     /// `want` as `agent` wrote it, when the agent wants it and a
     /// substitution filled part of it in.
-    fn declared_want(&self, agent: &str, want: &str) -> Option<&Pattern> {
+    pub(super) fn declared_want(&self, agent: &str, want: &str) -> Option<&Pattern> {
         self.working_agent(agent)?.iter().find_map(|variant| {
             variant
                 .wants()
@@ -46,7 +26,7 @@ impl crate::Tracker {
 
     /// `want` as `agent` wants it, with what the agent's own `{{!self}}` or
     /// Instance binding filled in wrapped in `<>`: `<A1> reads R1`. The same
-    /// text as [`Tracker::resolve_want`]'s [`Resolution::marked_name`],
+    /// text as [`super::Resolved::want`]'s [`Resolution::marked_name`],
     /// without resolving anything.
     ///
     /// Only the want counts: a promise or condition of the same agent that
@@ -60,50 +40,14 @@ impl crate::Tracker {
         }
     }
 
-    /// Every circular dependency the contract holds, as the loop of goals that
-    /// comes back around to itself.
-    ///
-    /// [`Tracker::resolve`] keeps nothing from a promise that depends on
-    /// itself: the guard returns an empty resolution, which reads exactly like
-    /// nobody having promised the goal at all. That is the right answer — a
-    /// circular promise keeps nothing — but it is not the whole story, and this
-    /// is what tells the two apart for anything that wants to say so.
-    ///
-    /// Each loop is listed once, rotated to start at its first name in sort
-    /// order so that the same loop reached from two different goals is
-    /// recognized as one. The loop closes back on its first entry: `["b1",
-    /// "b2"]` is b1 depending on b2 depending on b1.
-    ///
-    /// The loops are the ones the descent records as it meets them: every
-    /// working behavior is resolved, in sort order, with one shared
-    /// [`DescentState`], and what it recorded is read back. Only the loops
-    /// met from those roots: what an earlier question met is not kept. The
-    /// finished answer is kept in the memo.
-    pub fn dependency_cycles(&self) -> Vec<Vec<String>> {
-        let mut roots: Vec<String> = self.get_working_behaviors().into_iter().collect();
-        roots.sort();
-
-        self.with_state(|state| {
-            if let Some(known) = &state.memo.loops {
-                return known.clone();
-            }
-            for root in &roots {
-                self.resolve_goal(root, state);
-            }
-            let loops: Vec<Vec<String>> = std::mem::take(&mut state.loops).into_iter().collect();
-            state.memo.loops = Some(loops.clone());
-            loops
-        })
-    }
-
     /// Answer one question on the tracker's memo: take the lock, move the
     /// memo into a fresh [`DescentState`] (an empty stack, no loops met),
     /// run `question` on it, and put the memo back.
     ///
     /// The one place the lock is taken. Nothing called from `question` may
-    /// call an entry point (`resolve`, `resolve_conditions`,
-    /// `dependency_cycles`, `propose_pattern`, `resolved().wants()`), or it
-    /// would wait on itself.
+    /// call an entry point (the view's `goal`, `want`, `loops`,
+    /// `conditions`, `propose`, `propose_pattern` or `wants`), or it would
+    /// wait on itself.
     /// Should `question` panic, the memo stays behind empty, never half
     /// written: what it holds while out is only ever whole answers, and it
     /// is put back only when the question is done. A lock poisoned by such
@@ -284,7 +228,7 @@ pub(super) struct Memo {
     /// The candidate search's answers, by canonical text and spans
     /// (`Pattern::key`).
     pub(super) searched: HashMap<String, Stored<Proposals>>,
-    /// [`Tracker::dependency_cycles`], once asked.
+    /// [`super::Resolved::loops`], once asked.
     pub(super) loops: Option<Vec<Vec<String>>>,
     /// Every want resolved ([`super::Resolved::wants`]), once asked: kept
     /// apart from the settled answers and never reused by a descent, since
@@ -407,7 +351,7 @@ mod tests {
         // the answer is the one `resolve` gives, cut short.
         let mut state = resolve::DescentState::default();
         let (resolved, stands_alone) = t.resolve_goal("b2", &mut state);
-        assert_eq!(resolved, t.resolve("b2"));
+        assert_eq!(resolved, t.resolved().goal("b2"));
         assert!(!stands_alone);
         assert_eq!(
             state.loops(),
@@ -444,7 +388,7 @@ mod tests {
             ]));
             t
         };
-        let cold = contract().dependency_cycles();
+        let cold = contract().resolved().loops();
         assert!(cold.contains(&vec!["b1".to_string(), "b2".to_string()]));
 
         // A loop met while resolving `a up` is not one met from the roots.
@@ -455,10 +399,10 @@ mod tests {
         assert_eq!(state.loops(), vec![elsewhere.clone()]);
         assert!(!cold.contains(&elsewhere));
 
-        assert!(!t.resolve("a up").is_satisfied());
-        assert!(!t.resolve("b1").is_satisfied());
-        assert_eq!(t.dependency_cycles(), cold);
-        assert_eq!(t.dependency_cycles(), cold);
+        assert!(!t.resolved().goal("a up").is_satisfied());
+        assert!(!t.resolved().goal("b1").is_satisfied());
+        assert_eq!(t.resolved().loops(), cold);
+        assert_eq!(t.resolved().loops(), cold);
     }
 
     #[test]
@@ -473,7 +417,7 @@ mod tests {
         // The row sits on the loop under the condition as written.
         let mut state = resolve::DescentState::default();
         let (resolved, stands_alone) = t.resolve_goal("a is ready", &mut state);
-        assert_eq!(resolved, t.resolve("a is ready"));
+        assert_eq!(resolved, t.resolved().goal("a is ready"));
         assert!(!stands_alone);
         assert_eq!(
             state.loops(),
@@ -489,7 +433,7 @@ mod tests {
         );
         let mut state = resolve::DescentState::default();
         let (resolved, stands_alone) = t.resolve_goal("a is ready", &mut state);
-        assert_eq!(resolved, t.resolve("a is ready"));
+        assert_eq!(resolved, t.resolved().goal("a is ready"));
         assert!(!stands_alone);
         assert_eq!(
             state.loops(),

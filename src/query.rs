@@ -247,7 +247,7 @@ pub fn agent_provides(
         let held = conditions.iter().all(|c| c.held);
         // An unneeded alternative: this promise is not held, so if the
         // behavior is kept at all, some other offer keeps it.
-        if options.fold_alternatives && !held && tracker.resolve(promise.get_name()).is_satisfied()
+        if options.fold_alternatives && !held && tracker.resolved().goal(promise.get_name()).is_satisfied()
         {
             continue;
         }
@@ -338,7 +338,7 @@ pub fn behavior_use(
     }
     Some(BehaviorUse {
         behavior: behavior.to_string(),
-        satisfied: tracker.resolve(behavior).is_satisfied(),
+        satisfied: tracker.resolved().goal(behavior).is_satisfied(),
         providers,
         consumers,
     })
@@ -522,7 +522,7 @@ fn variable_causes(
             .find(|c| c.get_behavior_name() == *behavior)
             .map(|c| c.get_bound().to_vec())
             .unwrap_or_default();
-        let found = tracker.propose_pattern(&pattern.clone().with_bound(&filled));
+        let found = tracker.resolved().propose_pattern(&pattern.clone().with_bound(&filled));
         let unnamed: Vec<String> = vars.iter().filter(|v| !found.names(v)).cloned().collect();
         if !unnamed.is_empty() {
             let holds_for_any = unnamed
@@ -606,7 +606,7 @@ fn conditions(tracker: &Tracker, promise: &Behavior) -> Vec<ConditionStatus> {
     let conditions = promise.get_conditions();
     let declared = promise.get_for_some();
     let held: Vec<bool> = if !declared.is_empty() {
-        let readings = tracker.resolve_conditions(promise);
+        let readings = tracker.resolved().conditions(promise);
         let count = |r: &Vec<Resolution>| r.iter().filter(|c| c.is_satisfied()).count();
         let mut best: Option<&Vec<Resolution>> = None;
         for reading in &readings {
@@ -621,7 +621,7 @@ fn conditions(tracker: &Tracker, promise: &Behavior) -> Vec<ConditionStatus> {
     } else {
         conditions
             .iter()
-            .map(|c| tracker.resolve(c).is_satisfied())
+            .map(|c| tracker.resolved().goal(c).is_satisfied())
             .collect()
     };
     conditions
@@ -982,7 +982,7 @@ provides:
     conditions: ["web is served"]
 "#,
         );
-        assert!(!t.resolve("web/prod reads R1").is_satisfied());
+        assert!(!t.resolved().goal("web/prod reads R1").is_satisfied());
         assert_eq!(
             unsatisfied(&t, PLAIN)[0].causes,
             vec![Cause {
