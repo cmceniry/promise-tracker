@@ -1975,9 +1975,9 @@ provides:
             assert!(behavior_use(&t, "b2", options).is_some());
             assert!(agent_provides(&t, "a", options).is_some());
         }
-        assert!(!t.memo.holds_wants());
+        assert!(!t.memo().holds_wants());
         // A question about every want builds it.
         unsatisfied(&t, PLAIN);
-        assert!(t.memo.holds_wants());
+        assert!(t.memo().holds_wants());
     }
 }

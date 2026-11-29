@@ -7,11 +7,12 @@ mod readings;
 mod search;
 mod view;
 
+// The tracker holds the memo, and its membership check rotates loops the
+// way the descent does; the rest of the engine stays inside `resolve`.
 pub(crate) use descent::{rotate_to_first, SharedMemo};
-// Named outside `resolve` only by tests that drive the descent by hand,
-// until the engine's parts become private (issue #10).
+// For the tests that drive the descent by hand (`descent.rs`).
 #[cfg(test)]
-pub(crate) use descent::DescentState;
+use descent::DescentState;
 pub use readings::MAX_CONDITION_READINGS;
 pub use search::{HoldsForAny, Proposals, UnnamableVariable};
 pub use view::{Resolved, ResolvedWant};
@@ -148,7 +149,7 @@ impl Resolution {
         }
     }
 
-    pub(crate) fn offers_mut(&mut self) -> impl Iterator<Item = &mut Offer> {
+    fn offers_mut(&mut self) -> impl Iterator<Item = &mut Offer> {
         self.satisfying_offers
             .iter_mut()
             .chain(self.unsatisfying_offers.iter_mut())

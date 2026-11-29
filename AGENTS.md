@@ -50,7 +50,8 @@ just build-wasm       # Build legacy WASM package
   the tests that go through `Tracker`
 - `tracker.rs` - The `Tracker` struct: loading contracts, assembling the
   working agents, the accessors over them and the whole-contract validation
-  checks
+  checks. Its fields are private; the crate reads the working agents through
+  `each_working_agent()` (in name order) and `working_agent(name)`
 - `components/pattern.rs` - Parameterized names: `match_ground` (a pattern
   against a concrete name) and `unify` (two-sided, for declared variables,
   with the "wording must correspond" rule in one private type)

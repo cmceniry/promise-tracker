@@ -50,13 +50,11 @@ impl<'a> Resolved<'a> {
     /// [`Resolved::wants`]. Read straight off the working agents, so it
     /// takes no lock and may be asked from under one.
     pub(crate) fn written_wants(&self) -> Vec<WrittenWant<'a>> {
-        let working = &self.tracker.working_agents;
-        let mut agent_names: Vec<&'a String> = working.keys().collect();
-        agent_names.sort();
+        let tracker: &'a crate::Tracker = self.tracker;
         let mut ret: Vec<WrittenWant<'a>> = vec![];
-        for agent in agent_names {
+        for (agent, variants) in tracker.each_working_agent() {
             let mut by_text: BTreeMap<&'a str, Vec<&'a Pattern>> = BTreeMap::new();
-            for variant in &working[agent] {
+            for variant in variants {
                 for want in variant.wants() {
                     let pattern = want.get_name_pattern();
                     by_text

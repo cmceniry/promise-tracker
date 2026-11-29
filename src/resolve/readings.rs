@@ -55,7 +55,7 @@ pub(super) enum ConditionGoal {
 /// parts of the name a substitution filled in, and under a gathered row
 /// where those and its variables fall in each behavior matched. Display
 /// only; the offers are untouched.
-pub(crate) fn as_reached_by(mut resolved: Resolution, reached: &Pattern) -> Resolution {
+pub(super) fn as_reached_by(mut resolved: Resolution, reached: &Pattern) -> Resolution {
     if !reached.is_ground() {
         for offer in resolved.offers_mut() {
             let matched = offer.get_behavior().and_then(|kept| reached.spans_on(kept));

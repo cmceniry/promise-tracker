@@ -97,14 +97,12 @@ impl Marks {
     /// Read every declaration and every resolution in the tracker.
     pub fn new(tracker: &Tracker) -> Marks {
         let mut marks = Marks::default();
-        let mut agent_names: Vec<&String> = tracker.working_agents.keys().collect();
-        agent_names.sort();
 
         // What each agent wrote: `{{!self}}` and Instance bindings, fixed
         // when the working agents were built.
-        for agent in &agent_names {
+        for (agent, variants) in tracker.each_working_agent() {
             marks.agents.insert(agent.to_string());
-            for variant in &tracker.working_agents[*agent] {
+            for variant in variants {
                 for promise in variant.provides() {
                     let name = promise.get_name_pattern();
                     marks.add_offer(agent, name.source(), name.bound());
@@ -247,7 +245,7 @@ impl Marks {
         // the declared variables are found next — but the inventory lists
         // a promise's conditions at this stage, so it is recorded too.
         if walked.goals.insert(name.to_string()) {
-            for (agent, variants) in &tracker.working_agents {
+            for (agent, variants) in tracker.each_working_agent() {
                 for variant in variants {
                     for (promise, bindings) in variant.get_matching_provides(name) {
                         // What this one promise names through a variable in

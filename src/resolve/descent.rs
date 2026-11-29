@@ -35,7 +35,7 @@ impl crate::Tracker {
     /// `want` as `agent` wrote it, when the agent wants it and a
     /// substitution filled part of it in.
     fn declared_want(&self, agent: &str, want: &str) -> Option<&Pattern> {
-        self.working_agents.get(agent)?.iter().find_map(|variant| {
+        self.working_agent(agent)?.iter().find_map(|variant| {
             variant
                 .wants()
                 .iter()
@@ -110,7 +110,7 @@ impl crate::Tracker {
     /// a panic is taken as it is.
     pub(super) fn with_state<R>(&self, question: impl FnOnce(&mut DescentState) -> R) -> R {
         let mut held = self
-            .memo
+            .memo()
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -137,7 +137,7 @@ impl crate::Tracker {
     ///
     /// A goal found on the in-progress stack closes a loop, which is recorded
     /// in `state` ([`DescentState`]) as it is met.
-    pub(crate) fn resolve_goal(&self, goal: &str, state: &mut DescentState) -> (Resolution, bool) {
+    pub(super) fn resolve_goal(&self, goal: &str, state: &mut DescentState) -> (Resolution, bool) {
         let (r, height) = self.descend(goal, state);
         (r, height.is_some())
     }
@@ -171,12 +171,7 @@ impl crate::Tracker {
         // Some promise's answer is uncertain because of the cap.
         let mut promise_cut_short = false;
 
-        let mut agent_names: Vec<&String> = self.working_agents.keys().collect();
-        agent_names.sort();
-        for agent_name in agent_names {
-            let Some(variants) = self.working_agents.get(agent_name) else {
-                continue;
-            };
+        for (agent_name, variants) in self.each_working_agent() {
             for variant_agent in variants {
                 for (behavior, bindings) in variant_agent.get_matching_provides(goal) {
                     // The parts of the goal this promise names through a
@@ -260,7 +255,7 @@ pub(super) fn deepest(a: Option<usize>, b: Option<usize>) -> Option<usize> {
 /// tracker's memo, lent to it for the question ([`Tracker::with_state`]).
 /// A `DescentState::default()` has a memo of its own, empty.
 #[derive(Default)]
-pub(crate) struct DescentState {
+pub(super) struct DescentState {
     /// The goals (and gathered rows, by pattern text) on the way down to the
     /// one being resolved, outermost first.
     pub(super) in_progress: Vec<String>,
@@ -282,7 +277,7 @@ pub(crate) struct DescentState {
 /// gives; how each want was written is kept beside its answer and put on
 /// only when asked.
 #[derive(Default)]
-pub(crate) struct Memo {
+pub(super) struct Memo {
     /// Settled goals by goal text; gathered rows under their own key
     /// (`gathered_key`).
     pub(super) settled: HashMap<String, Stored<Resolution>>,
@@ -327,7 +322,9 @@ impl<T> Stored<T> {
 }
 
 /// The tracker's memo: shared by its clones, replaced by an empty one in
-/// `Tracker::rebuild`. Taken only through [`Tracker::with_state`].
+/// `Tracker::rebuild`. The tracker hands it over through `Tracker::memo`;
+/// what it holds is private to `resolve`, and taken only through
+/// [`Tracker::with_state`].
 #[derive(Clone, Default)]
 pub(crate) struct SharedMemo(Arc<Mutex<Memo>>);
 
@@ -369,7 +366,7 @@ impl std::fmt::Debug for SharedMemo {
 impl DescentState {
     /// The loops recorded so far, in sort order.
     #[cfg(test)]
-    pub(crate) fn loops(&self) -> Vec<Vec<String>> {
+    pub(super) fn loops(&self) -> Vec<Vec<String>> {
         self.loops.iter().cloned().collect()
     }
 }
@@ -388,4 +385,118 @@ pub(crate) fn rotate_to_first(loop_goals: &[String]) -> Vec<String> {
         .chain(loop_goals[..start].iter())
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::components::{Agent, Behavior};
+    use crate::resolve;
+    use crate::Tracker;
+
+    #[test]
+    fn test_resolving_a_goal_on_a_loop_records_the_loop() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("b2").with_conditions(vec![String::from("b1")]),
+        ]));
+        t.add_agent(Agent::build("b").with_provides(vec![
+            Behavior::build("b1").with_conditions(vec![String::from("b2")]),
+        ]));
+
+        // Entered at b2, the loop is still recorded from its first name, and
+        // the answer is the one `resolve` gives, cut short.
+        let mut state = resolve::DescentState::default();
+        let (resolved, stands_alone) = t.resolve_goal("b2", &mut state);
+        assert_eq!(resolved, t.resolve("b2"));
+        assert!(!stands_alone);
+        assert_eq!(
+            state.loops(),
+            vec![vec!["b1".to_string(), "b2".to_string()]]
+        );
+
+        // The depth cap cuts a goal short too, but it is not a loop.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("grower").with_provides(vec![
+            Behavior::build("{{x}}").with_conditions(vec![String::from("{{x}}x")]),
+        ]));
+        let mut state = resolve::DescentState::default();
+        let (_, stands_alone) = t.resolve_goal("a", &mut state);
+        assert!(!stands_alone);
+        assert!(state.loops().is_empty());
+    }
+
+    #[test]
+    fn test_dependency_cycles_reports_only_loops_from_its_own_roots() {
+        // `{{x}} up` and `{{x}} power` depend on each other for every x, and
+        // b1 and b2 on each other outright. The roots are the behaviors as
+        // written, so `a up` is not one of them.
+        let contract = || {
+            let mut t = Tracker::new();
+            t.add_agent(Agent::build("p").with_provides(vec![
+                Behavior::build("{{x}} up").with_conditions(vec![String::from("{{x}} power")]),
+                Behavior::build("{{x}} power").with_conditions(vec![String::from("{{x}} up")]),
+            ]));
+            t.add_agent(Agent::build("a").with_provides(vec![
+                Behavior::build("b2").with_conditions(vec![String::from("b1")]),
+            ]));
+            t.add_agent(Agent::build("b").with_provides(vec![
+                Behavior::build("b1").with_conditions(vec![String::from("b2")]),
+            ]));
+            t
+        };
+        let cold = contract().dependency_cycles();
+        assert!(cold.contains(&vec!["b1".to_string(), "b2".to_string()]));
+
+        // A loop met while resolving `a up` is not one met from the roots.
+        let t = contract();
+        let mut state = resolve::DescentState::default();
+        t.resolve_goal("a up", &mut state);
+        let elsewhere = vec!["a power".to_string(), "a up".to_string()];
+        assert_eq!(state.loops(), vec![elsewhere.clone()]);
+        assert!(!cold.contains(&elsewhere));
+
+        assert!(!t.resolve("a up").is_satisfied());
+        assert!(!t.resolve("b1").is_satisfied());
+        assert_eq!(t.dependency_cycles(), cold);
+        assert_eq!(t.dependency_cycles(), cold);
+    }
+
+    #[test]
+    fn test_resolving_a_loop_through_a_gathered_row_records_the_pattern() {
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("a").with_provides(vec![Behavior::build("a is ready")
+                .with_for_some(vec!["x".into()])
+                .with_conditions(vec![String::from("{{x}} is ready")])]),
+        );
+
+        // The row sits on the loop under the condition as written.
+        let mut state = resolve::DescentState::default();
+        let (resolved, stands_alone) = t.resolve_goal("a is ready", &mut state);
+        assert_eq!(resolved, t.resolve("a is ready"));
+        assert!(!stands_alone);
+        assert_eq!(
+            state.loops(),
+            vec![vec!["a is ready".to_string(), "{{x}} is ready".to_string()]]
+        );
+
+        // The same row met again below itself closes a loop at the row's own
+        // guard: through b, the row comes back around to its own text.
+        t.add_agent(
+            Agent::build("b").with_provides(vec![Behavior::build("b is ready")
+                .with_for_some(vec!["x".into()])
+                .with_conditions(vec![String::from("{{x}} is ready")])]),
+        );
+        let mut state = resolve::DescentState::default();
+        let (resolved, stands_alone) = t.resolve_goal("a is ready", &mut state);
+        assert_eq!(resolved, t.resolve("a is ready"));
+        assert!(!stands_alone);
+        assert_eq!(
+            state.loops(),
+            vec![
+                vec!["a is ready".to_string(), "{{x}} is ready".to_string()],
+                vec!["b is ready".to_string(), "{{x}} is ready".to_string()],
+            ]
+        );
+    }
 }

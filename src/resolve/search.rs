@@ -162,10 +162,8 @@ impl crate::Tracker {
         let mut found = Proposals::default();
         let mut height = Some(0);
 
-        let mut agent_names: Vec<&String> = self.working_agents.keys().collect();
-        agent_names.sort();
-        for agent_name in agent_names {
-            for variant in &self.working_agents[agent_name] {
+        for (agent_name, variants) in self.each_working_agent() {
+            for variant in variants {
                 for promise in variant.provides() {
                     let Some(unifier) = canonical.unify(promise.get_name_pattern()) else {
                         continue;
@@ -187,7 +185,7 @@ impl crate::Tracker {
                         if !conditions.iter().any(|c| mentions(c, theirs)) {
                             found.push_any(HoldsForAny {
                                 variable: ours.clone(),
-                                agent: agent_name.clone(),
+                                agent: agent_name.to_string(),
                                 promise: promise.get_name().clone(),
                             });
                         }

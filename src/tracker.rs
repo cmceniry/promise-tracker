@@ -6,23 +6,30 @@ use crate::components::Item;
 use crate::components::SuperAgent;
 use crate::resolve::{rotate_to_first, SharedMemo};
 use crate::resolve::{HoldsForAny, UnnamableVariable};
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+/// The fields are private to this module: the rest of the crate reads the
+/// working agents through [`Tracker::each_working_agent`] and
+/// [`Tracker::working_agent`], and `resolve` reaches its memo through
+/// [`Tracker::memo`].
 #[derive(Debug, Clone)]
 pub struct Tracker {
-    pub(crate) available_agents: Vec<Agent>,
-    pub(crate) available_superagents: Vec<SuperAgent>,
-    pub(crate) available_instances: Vec<Instance>,
-    pub(crate) working_agents: HashMap<String, Vec<Agent>>,
+    available_agents: Vec<Agent>,
+    available_superagents: Vec<SuperAgent>,
+    available_instances: Vec<Instance>,
+    /// Each working agent's declarations (one per variant), by name. Kept in
+    /// name order, the order resolution walks them in.
+    working_agents: BTreeMap<String, Vec<Agent>>,
     /// Whether a collective stands as one merged agent. See
     /// [`Tracker::set_fold_collectives`].
-    pub(crate) fold_collectives: bool,
+    fold_collectives: bool,
     /// What resolution has settled about the working agents. Filled as
     /// questions are asked, shared by clones, and replaced by an empty one
     /// whenever the working agents are rebuilt.
-    pub(crate) memo: SharedMemo,
+    memo: SharedMemo,
 }
 
 // Need:
@@ -35,7 +42,7 @@ impl Tracker {
             available_agents: vec![],
             available_superagents: vec![],
             available_instances: vec![],
-            working_agents: HashMap::new(),
+            working_agents: BTreeMap::new(),
             fold_collectives: true,
             memo: SharedMemo::default(),
         }
@@ -235,7 +242,7 @@ impl Tracker {
             }
         }
 
-        let mut new_working_agents: HashMap<String, Vec<Agent>> = HashMap::new();
+        let mut new_working_agents: BTreeMap<String, Vec<Agent>> = BTreeMap::new();
 
         for (name, collective) in &collectives {
             if templates.contains(name) {
@@ -559,6 +566,27 @@ impl Tracker {
             .collect();
         ret.sort();
         ret
+    }
+
+    /// Each working agent's name with its declarations (one per variant), in
+    /// name order (byte-wise). For the rest of the crate: resolution and
+    /// marks read the working agents through this.
+    pub(crate) fn each_working_agent(&self) -> impl Iterator<Item = (&str, &[Agent])> {
+        self.working_agents
+            .iter()
+            .map(|(name, variants)| (name.as_str(), variants.as_slice()))
+    }
+
+    /// One working agent's declarations (one per variant), by name. None
+    /// when no such working agent.
+    pub(crate) fn working_agent(&self, name: &str) -> Option<&[Agent]> {
+        self.working_agents.get(name).map(Vec::as_slice)
+    }
+
+    /// The memo, for `resolve` only: what it holds is private to that
+    /// module, which takes it through `Tracker::with_state`.
+    pub(crate) fn memo(&self) -> &SharedMemo {
+        &self.memo
     }
 
     pub fn get_agent_names(&self) -> Vec<&String> {

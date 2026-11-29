@@ -26,6 +26,17 @@ Being private submodules is the point: once the engine's parts
 reads them) are private to `resolve`, no other module can name them, and the
 compiler holds the interface.
 
+The other half is `Tracker` itself. It lives in `src/tracker.rs` (#10), and
+its fields are private to that module. The rest of the crate reads the
+working agents through two crate-only methods: `each_working_agent()`, every
+working agent's name with its declarations, in name order, and
+`working_agent(name)`, one agent's declarations. `resolve` reaches its memo
+through a third, `memo()`, and what the memo holds stays private to
+`resolve`. The working agents are kept in name order, so the descent walks
+them without sorting. Private fields and `resolve`'s private submodules
+together are what stop a module like `marks` from reaching in: it reads the
+working agents as written and the view, and nothing else.
+
 ## The interface
 
 `tracker.resolved()` hands out the view. Four questions are public:
