@@ -63,20 +63,25 @@ in the same order, read straight off the working agents with no lock. A
 reader that needs only who wants what (the inventory's consumers) reads that,
 so asking about one behavior does not resolve every want.
 
-Three more are for the crate only (`pub(crate)`), because nothing outside
+Two more are for the crate only (`pub(crate)`), because nothing outside
 `src/` asks them: `conditions(promise)`, a promise's conditions resolved
-together, and the candidate search's proposals, `propose_pattern(goal)`
-(with `propose(goal)`, the same for a name given as text, which only the
-tests use and only test builds have).
+together, and `unnamable(declarations)`, which of the declared variables of
+the promises given (each under the agent that declared it) can be anything,
+the candidate search run on each condition using one, all under one lock.
+`Tracker::unnamable_variables` gathers the declarations, which needs its
+private fields, and asks this. A third, `propose(goal)`, the candidate
+search's proposals for a name given as text, only the tests use and only
+test builds have. Nothing outside `src/resolve/` calls the search.
 
 ### The methods on `Tracker` went, last
 
 `Tracker::resolve`, `resolve_want`, `dependency_cycles`, `resolve_conditions`,
 `propose` and `propose_pattern` stayed as delegating methods through #6 to
 #10, and were removed in #22, when every caller moved to the view. They are
-gone: the view's `goal`, `want`, `loops`, `conditions`, `propose` and
-`propose_pattern` are the only way to ask, and hold the bodies the
-`Tracker` methods had.
+gone: the view's questions are the only way to ask, and hold the bodies the
+`Tracker` methods had. The view's own `propose_pattern` went later, when its
+last caller outside `resolve`, `Tracker::unnamable_variables`, moved its
+search behind `unnamable`; its body is in the test-only `propose`.
 
 They went because a deep module has one interface, and six methods on
 `Tracker` that only delegate would be a second one. They went last because

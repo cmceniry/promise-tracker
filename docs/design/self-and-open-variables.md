@@ -550,19 +550,22 @@ command.
   stack under that text, so a loop through it is recorded, and reported by
   `Resolved::loops`, with the pattern in it. `as_reached_by` re-marks any
   non-ground row with what its variables matched in each behavior kept.
-- `Tracker::search` is the candidate search, `Resolved::propose_pattern(goal)` its
-  crate-only face, returning `Proposals { values, any }`: the value sets found,
-  and the promises that held for any value (`HoldsForAny`). Its stack holds
-  canonical goals; an answer not cut short is kept in the tracker's memo by
-  canonical text and spans, with its height, for as long as the working
-  agents stay the same, and reused only where a cold search from there would
-  not have reached the cap (`resolved-view.md`). Empty proposals are
-  dropped.
+- `Tracker::search` is the candidate search (private to `resolve`, which
+  calls it where the readings are built; outside `resolve` the crate
+  reaches it only through `Resolved::unnamable`, and the tests through
+  `Resolved::propose(goal)`), returning `Proposals { values, any }`: the
+  value sets found, and the promises that held for any value
+  (`HoldsForAny`). Its stack holds canonical goals; an answer not cut short
+  is kept in the tracker's memo by canonical text and spans, with its
+  height, for as long as the working agents stay the same, and reused only
+  where a cold search from there would not have reached the cap
+  (`resolved-view.md`). Empty proposals are dropped.
 - The invalid check is `Tracker::unnamable_variables()`, beside
-  `non_ground_wants` and `dangling_instance_bases`: for each declared
-  variable, the search runs on every condition using it as written (the
-  promise name's variables open too, so a value named for any asker counts),
-  and the variable is listed when nothing names a value and some promise
+  `non_ground_wants` and `dangling_instance_bases`. It gathers the
+  declarations and asks `Resolved::unnamable` (crate-only), which searches
+  under one lock: for each declared variable, the search runs on every
+  condition using it as written (the promise name's variables open too, so
+  a value named for any asker counts), and the variable is listed when nothing names a value and some promise
   holds for any. It walks declarations as written, not working agents: each
   agent's promises (a collective's member and an instance's base included)
   and each instance's own, so a folded member is reported once, under its

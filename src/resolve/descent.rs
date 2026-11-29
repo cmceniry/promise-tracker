@@ -59,8 +59,8 @@ impl crate::Tracker {
     ///
     /// The one place the lock is taken. Nothing called from `question` may
     /// call an entry point (the view's `goal`, `want`, `loops`,
-    /// `conditions`, `propose`, `propose_pattern` or `wants`), or it would
-    /// wait on itself.
+    /// `over_work_limit`, `conditions`, `unnamable`, `propose` or `wants`),
+    /// or it would wait on itself.
     /// Should `question` panic, the memo stays behind empty, never half
     /// written: what it holds while out is only ever whole answers, and it
     /// is put back only when the question is done. A lock poisoned by such

@@ -3,7 +3,8 @@ use crate::components::{Bindings, Pattern};
 use std::collections::BTreeMap;
 
 /// What the candidate search proposes for the variables of one goal
-/// (the view's `propose_pattern`).
+/// (resolution's own readings ask it, and so do the view's `unnamable`
+/// and, in tests, its `propose`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Proposals {
     /// Values for the goal's variables, each the set one answering promise

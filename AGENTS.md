@@ -61,7 +61,7 @@ just build-wasm       # Build legacy WASM package
   groups of readings, `search.rs` the candidate search. `tracker.resolved()`
   (`view.rs`) is the one way to ask: `goal(name)`, `want(agent, want)`,
   `wants()`, `loops()`, `over_work_limit()`, and for the crate only
-  `conditions` and `propose_pattern`; `Tracker` has no resolving methods of
+  `conditions` and `unnamable`; `Tracker` has no resolving methods of
   its own.
   The memo (settled goals, search answers, loops) belongs to the tracker,
   is shared by clones and dropped by `rebuild`; each stored answer keeps its

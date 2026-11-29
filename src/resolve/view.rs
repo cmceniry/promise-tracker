@@ -1,6 +1,8 @@
 use super::descent::DescentState;
 use super::readings::as_reached_by;
+#[cfg(test)]
 use super::search::Proposals;
+use super::search::{HoldsForAny, UnnamableVariable};
 use super::Resolution;
 use crate::components::{Behavior, Pattern};
 use std::collections::{BTreeMap, BTreeSet};
@@ -177,20 +179,66 @@ impl<'a> Resolved<'a> {
     /// holding some: the candidate search, two-sided
     /// ([`Pattern::unify`]). See [`Proposals`].
     ///
-    /// Display and checks use this; resolution uses it to choose candidates
-    /// and leaves deciding what holds to the concrete resolver.
-    ///
-    /// Only the tests ask for it by text; the crate asks by pattern.
+    /// Only the tests ask it, and only test builds have it. Resolution
+    /// calls the search itself, to choose candidates, and leaves deciding
+    /// what holds to the concrete resolver; the crate's own checks ask
+    /// [`Resolved::unnamable`].
     #[cfg(test)]
     pub(crate) fn propose(&self, goal: &str) -> Proposals {
-        self.propose_pattern(&Pattern::parse_lossy(goal))
+        let goal = Pattern::parse_lossy(goal);
+        self.tracker
+            .with_state(|state| self.tracker.search(&goal, &mut vec![], &mut state.memo).0)
     }
 
-    /// `propose` for a name with the parts already filled in
-    /// marked ([`Pattern::bound`]), which the wording rule treats as values.
-    pub(crate) fn propose_pattern(&self, goal: &Pattern) -> Proposals {
-        self.tracker
-            .with_state(|state| self.tracker.search(goal, &mut vec![], &mut state.memo).0)
+    /// Of `declarations`, each a promise under the name of the agent that
+    /// declared it, the declared (`forSome`) variables that can be anything:
+    /// the answer to [`crate::Tracker::unnamable_variables`], which gathers
+    /// the declarations. Sorted, each once.
+    ///
+    /// For each declared variable the candidate search runs on every
+    /// condition using it, as written (the promise name's variables left
+    /// open too), against the working agents. The variable is listed when
+    /// no search names a value for it and some promise holds for any value
+    /// of it; the holders in the order found, each once.
+    pub(crate) fn unnamable(&self, declarations: &[(String, Behavior)]) -> Vec<UnnamableVariable> {
+        let tracker = self.tracker;
+        tracker.with_state(|state| {
+            let mut ret: Vec<UnnamableVariable> = vec![];
+            for (agent_name, promise) in declarations {
+                for variable in promise.get_for_some() {
+                    let mut named = false;
+                    let mut holders: Vec<HoldsForAny> = vec![];
+                    for condition in promise.get_condition_patterns() {
+                        if !condition.vars().contains(variable.as_str()) {
+                            continue;
+                        }
+                        // Each search is a question of its own: an empty
+                        // stack, the memo shared, as a separate asking has.
+                        let found = tracker.search(condition, &mut vec![], &mut state.memo).0;
+                        named |= found.names(variable);
+                        for holder in found.holding_for_any(variable) {
+                            if !holders.contains(holder) {
+                                holders.push(holder.clone());
+                            }
+                        }
+                    }
+                    if named || holders.is_empty() {
+                        continue;
+                    }
+                    let found = UnnamableVariable {
+                        agent: agent_name.clone(),
+                        promise: promise.get_name().clone(),
+                        variable: variable.clone(),
+                        holders,
+                    };
+                    if !ret.contains(&found) {
+                        ret.push(found);
+                    }
+                }
+            }
+            ret.sort();
+            ret
+        })
     }
 
     /// Every want of every working agent as written, nothing resolved: one
@@ -291,5 +339,82 @@ impl ResolvedWant {
         self.written
             .iter()
             .map(|pattern| (pattern, as_reached_by(self.resolution.clone(), pattern)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::search::{HoldsForAny, UnnamableVariable};
+    use crate::components::Behavior;
+
+    const GATEWAY: &str = r#"kind: Agent
+name: A
+wants:
+  - name: "sampleapp gateway is configured"
+provides:
+  - name: "sampleapp CD deployjob is run"
+---
+kind: Agent
+name: B
+provides:
+  - name: "{{appname}} gateway is configured"
+    forSome: [kc]
+    conditions:
+      - "{{appname}} deploys to {{kc}}"
+      - "{{kc}} deploys {{appname}} gateway"
+  - name: "{{appname}} deploys to {{kc}}"
+    conditions:
+      - "{{appname}} CD deployjob is run"
+"#;
+
+    /// B's promises as written: what `Tracker::unnamable_variables`
+    /// gathers for B.
+    fn declarations() -> Vec<(String, Behavior)> {
+        vec![
+            (
+                "B".into(),
+                Behavior::build("{{appname}} gateway is configured")
+                    .with_for_some(vec!["kc".into()])
+                    .with_conditions(vec![
+                        "{{appname}} deploys to {{kc}}".into(),
+                        "{{kc}} deploys {{appname}} gateway".into(),
+                    ]),
+            ),
+            (
+                "B".into(),
+                Behavior::build("{{appname}} deploys to {{kc}}")
+                    .with_conditions(vec!["{{appname}} CD deployjob is run".into()]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn test_unnamable_answers_as_the_tracker_check_does() {
+        // Only B's own `{{appname}} deploys to {{kc}}` answers `kc`, and it
+        // holds for any value: reported, with it as the holder.
+        let t = crate::marks::tracker(GATEWAY);
+        let found = t.resolved().unnamable(&declarations());
+        assert_eq!(
+            found,
+            vec![UnnamableVariable {
+                agent: "B".into(),
+                promise: "{{appname}} gateway is configured".into(),
+                variable: "kc".into(),
+                holders: vec![HoldsForAny {
+                    variable: "kc".into(),
+                    agent: "B".into(),
+                    promise: "{{appname}} deploys to {{kc}}".into(),
+                }],
+            }]
+        );
+        assert_eq!(found, t.unnamable_variables());
+
+        // C names a value for `kc`: not reported.
+        let t = crate::marks::tracker(&format!(
+            "{GATEWAY}---\nkind: Agent\nname: C\nprovides:\n  - name: \"C deploys sampleapp gateway\"\n"
+        ));
+        let found = t.resolved().unnamable(&declarations());
+        assert!(found.is_empty());
+        assert_eq!(found, t.unnamable_variables());
     }
 }

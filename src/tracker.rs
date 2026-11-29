@@ -5,7 +5,7 @@ use crate::components::Instance;
 use crate::components::Item;
 use crate::components::SuperAgent;
 use crate::resolve::{rotate_to_first, SharedMemo};
-use crate::resolve::{HoldsForAny, UnnamableVariable};
+use crate::resolve::UnnamableVariable;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -504,39 +504,7 @@ impl Tracker {
                 ));
             }
         }
-        let mut ret: Vec<UnnamableVariable> = vec![];
-        for (agent_name, promise) in &declarations {
-            for variable in promise.get_for_some() {
-                let mut named = false;
-                let mut holders: Vec<HoldsForAny> = vec![];
-                for condition in promise.get_condition_patterns() {
-                    if !condition.vars().contains(variable.as_str()) {
-                        continue;
-                    }
-                    let found = self.resolved().propose_pattern(condition);
-                    named |= found.names(variable);
-                    for holder in found.holding_for_any(variable) {
-                        if !holders.contains(holder) {
-                            holders.push(holder.clone());
-                        }
-                    }
-                }
-                if named || holders.is_empty() {
-                    continue;
-                }
-                let found = UnnamableVariable {
-                    agent: agent_name.clone(),
-                    promise: promise.get_name().clone(),
-                    variable: variable.clone(),
-                    holders,
-                };
-                if !ret.contains(&found) {
-                    ret.push(found);
-                }
-            }
-        }
-        ret.sort();
-        ret
+        self.resolved().unnamable(&declarations)
     }
 
     /// Instances whose `base` names nothing loaded here, as
