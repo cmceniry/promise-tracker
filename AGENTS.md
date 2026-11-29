@@ -46,8 +46,11 @@ just build-wasm       # Build legacy WASM package
 ## Key Components
 
 ### Core Library (`src/`)
-- `lib.rs` - The `Tracker` struct: loading contracts, assembling the working
-  agents, the accessors over them and the whole-contract validation checks
+- `lib.rs` - Module declarations, the re-exports (`Tracker` among them) and
+  the tests that go through `Tracker`
+- `tracker.rs` - The `Tracker` struct: loading contracts, assembling the
+  working agents, the accessors over them and the whole-contract validation
+  checks
 - `components/pattern.rs` - Parameterized names: `match_ground` (a pattern
   against a concrete name) and `unify` (two-sided, for declared variables,
   with the "wording must correspond" rule in one private type)
@@ -177,7 +180,7 @@ Key concepts:
 
 ## Known Issues
 
-- `todo!()` panic in `Tracker::is_agent_wants_empty` (`src/lib.rs`), for an
+- `todo!()` panic in `Tracker::is_agent_wants_empty` (`src/tracker.rs`), for an
   agent that does not exist
 - `.unwrap()` calls in WASM bindings need error handling
 - Limited test coverage (basic unit tests only)

@@ -276,7 +276,7 @@ As built:
 - `Pattern` records which byte ranges of its source a substitution filled in,
   carried through later substitutions and left out of equality, ordering,
   hashing and serialization. `Pattern::marked()` renders them in `<>`.
-- `src/lib.rs`: `flatten_collective` binds each member with its own name
+- `src/tracker.rs`: `flatten_collective` binds each member with its own name
   before merging; `Agent::make_instance` binds the instance name;
   `Instance::materialize` binds it in the instance's own promises and wants;
   `rebuild()` binds every agent that stands on its own. No working agent holds
