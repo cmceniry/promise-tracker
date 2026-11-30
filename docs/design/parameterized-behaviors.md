@@ -401,7 +401,8 @@ types `process-execution/p1` when only the pattern exists would be turned away b
 `has_behavior`. **All three switch to `has_ground_behavior`.** This is the single
 most important consequence of the split, and it is why the split is not
 cosmetic. `wpt/src/lib.rs:87` re-exports `has_behavior` to the legacy WASM
-bindings and should gain the new method alongside it.
+bindings and should gain the new method alongside it. (`wpt` was removed in
+#21.)
 
 ### 5.6 Validation
 
@@ -547,7 +548,7 @@ Provides may stay parameterized.
 
 **A dangling `base` does not make `rebuild()` fallible.** `rebuild()` is called
 from `add_agent` / `add_superagent` / `add_item`, all infallible and all called
-from the CLI, `wpt`, and the frontend; making it return `Result` is a bad ripple
+from the CLI and the frontend; making it return `Result` is a bad ripple
 for what is a load-time authoring error. The instance materializes with only its
 own provides and wants, and `Tracker::dangling_instance_bases()` reports it —
 not the per-document pass, for the reason given in §5.6.
@@ -565,7 +566,7 @@ Pattern-named instances arrive with `matrix:` in v2.
 | `src/lib.rs` | `available_instances`, `add_instance`, `add_item` arm, `rebuild()` ~50 → ~70 lines |
 | `api/src/validation.rs` | one match arm, base-reference check, message text |
 | `frontend/…/contract_card.rs` | one arm, so Instances do not fall into the agent bucket via `_` |
-| `frontend/utils/validation.rs`, `wpt/src/lib.rs` | message text; one `PTComponent` variant |
+| `frontend/utils/validation.rs`, `wpt/src/lib.rs` (removed in #21) | message text; one `PTComponent` variant |
 | `samples/kube.yaml` | migrate the `sa1` instance block |
 
 Roughly a day. It is this small because `Item`'s hand-written deserializer was

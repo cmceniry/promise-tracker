@@ -103,8 +103,8 @@ The promise and the reason are treated like `bound`:
   each reason has a test of its own that reads it through `gap()`.
 - **Not in `Debug`.** CLI `simulate` prints a resolution that way, and its
   output does not change.
-- **Not serialized** (`#[serde(skip)]`). What `wpt` hands to JavaScript is
-  byte for byte what it was. Nothing outside the process reads either fact.
+- **Not serialized** (`#[serde(skip)]`). The serialized form is byte for
+  byte what it was. Nothing outside the process reads either fact.
 
 Both depend only on what the memo keys an answer by (a goal's text; a
 gathered row's text and the parts filled in) and on the working agents, so

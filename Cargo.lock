@@ -3112,8 +3112,6 @@ dependencies = [
  "cfg-if",
  "once_cell",
  "rustversion",
- "serde",
- "serde_json",
  "wasm-bindgen-macro",
  "wasm-bindgen-shared",
 ]
@@ -3468,20 +3466,6 @@ name = "wit-bindgen"
 version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f17a85883d4e6d00e8a97c586de764dabcc06133f7f1d55dce5cdc070ad7fe59"
-
-[[package]]
-name = "wpt"
-version = "0.1.0"
-dependencies = [
- "console_error_panic_hook",
- "promise_tracker",
- "schemars",
- "serde",
- "serde-wasm-bindgen",
- "serde_json",
- "serde_yaml",
- "wasm-bindgen",
-]
 
 [[package]]
 name = "writeable"

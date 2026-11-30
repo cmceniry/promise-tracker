@@ -21,7 +21,6 @@ COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
 COPY api/ api/
 COPY cli/ cli/
-COPY wpt/ wpt/
 COPY frontend/ frontend/
 
 # Build frontend WASM bundle

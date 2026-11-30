@@ -255,7 +255,7 @@ Known limits of the marking:
   the trail is a reference to that card and adds nothing to the card's own
   need rows.
 - The spans are not serialized. A `Resolution` or `Trail` read back from
-  JSON (the legacy `wpt` bindings) is unmarked.
+  JSON is unmarked.
 
 ### Validation
 

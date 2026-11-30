@@ -180,9 +180,9 @@ good one.
 ### 7. The legacy wasm binding goes
 
 Nothing in the repository uses `wpt`, and nothing outside it is known to.
-#21 deletes the crate, its workspace entry, the `just build-wasm` recipe,
-the Dockerfile line and the mentions in `AGENTS.md` and the design docs.
-The readers to keep in step are then five.
+#21 deleted the crate, its workspace entry, the `just build-wasm` recipe,
+the Dockerfile line, the devcontainer's `wasm-pack` install and the mentions
+in `AGENTS.md` and the design docs. The readers to keep in step are five.
 
 ## Left to the parts
 

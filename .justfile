@@ -16,9 +16,3 @@ build-leptos:
 [working-directory: './frontend']
 dev-leptos:
     trunk serve
-
-# Legacy WASM targets (for old React frontend)
-[working-directory: './wpt']
-build-wasm:
-    cargo build --release --target wasm32-unknown-unknown
-    wasm-pack build --target web --weak-refs

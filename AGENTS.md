@@ -25,7 +25,6 @@ promise-tracker/
 ├── api/           # REST API server (Axum + Tokio, port 8080)
 ├── cli/           # Command-line interface
 ├── frontend/      # Leptos web UI (WASM, compiles with Trunk)
-├── wpt/           # WASM bindings package (legacy, for old React frontend)
 ├── samples/       # Sample contract YAML files (local only; not tracked in git)
 ├── examples/      # Larger example contracts (e.g. kubernetes/)
 ├── docs/design/   # Design docs: the decisions already made
@@ -40,7 +39,6 @@ just build-backend    # Build API server (release)
 just run-dev          # Run API in dev mode
 just build-leptos     # Build frontend (release)
 just dev-leptos       # Run frontend dev server
-just build-wasm       # Build legacy WASM package
 ```
 
 ## Key Components
@@ -212,7 +210,6 @@ Key concepts:
 
 - `todo!()` panic in `Tracker::is_agent_wants_empty` (`src/tracker.rs`), for an
   agent that does not exist
-- `.unwrap()` calls in WASM bindings need error handling
 - Limited test coverage (basic unit tests only)
 - No integration tests
 
