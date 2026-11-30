@@ -105,6 +105,12 @@ just build-wasm       # Build legacy WASM package
   made each goal's offers. A trace carries its own
   spans (`Trail::labels`); the text and sequence views read them off the
   resolution
+- `contract.rs` - The one reader of contract text: `contract::read(text)`
+  gives a `Reading` of the items that read and located `Problem`s (document,
+  line, column, snippet; `Syntax`, `NotAnItem`, `Semantic`). Empty documents
+  are skipped; a syntax error ends the reading; `check_items` runs once.
+  `reported()` is what a caller shows. No filesystem access (see
+  `docs/design/contract-reading.md`)
 - `components/` - Domain models: `Agent`, `Behavior`, `SuperAgent`, `Item`
 
 ### API Server (`api/`)

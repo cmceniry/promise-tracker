@@ -74,6 +74,39 @@ document that read, and the problems.
   document in the text (empty ones included), and its line and column where
   serde_yaml gives one.
 
+The reader is `contract::read` (`src/contract.rs`, #16):
+
+```rust
+pub fn read(text: &str) -> Reading;
+
+pub struct Reading {
+    pub items: Vec<Item>,        // every document that read, in order
+    pub problems: Vec<Problem>,  // reading problems in document order, then check_items problems
+}
+impl Reading {
+    pub fn is_valid(&self) -> bool;          // no problems
+    pub fn reported(&self) -> Vec<&Problem>; // the first reading problem alone, or, with none,
+                                             // every Semantic problem
+}
+
+pub enum ProblemKind { Syntax, NotAnItem, Semantic }
+
+pub struct Problem {
+    pub kind: ProblemKind,
+    pub document: usize,          // from 1, counting empty documents
+    pub line: Option<usize>,      // where serde_yaml gives one; never for Semantic
+    pub column: Option<usize>,
+    pub message: String,          // serde_yaml's " at line N column M" removed
+    pub detail: String,           // exactly as serde_yaml or check_items wrote it
+    pub snippet: Option<String>,  // the three-line caret pointer
+}
+```
+
+A document that is only `null` or `~` counts as empty, like a blank one.
+Text that is all spaces, tabs and line ends is blank even where it holds a
+tab, which libyaml alone would call a syntax error. Other white space (a
+no-break space, a form feed) is content.
+
 A strict reader asks whether there are problems. A lenient reader takes the
 items and ignores the problems. The graph and the card summary are lenient
 readers of the same result, not a second way of calling the reader.

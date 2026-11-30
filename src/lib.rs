@@ -1,4 +1,5 @@
 pub mod components;
+pub mod contract;
 pub mod diagram;
 pub mod fold;
 pub mod marks;
