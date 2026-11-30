@@ -340,14 +340,9 @@ fn check_pattern(item: &str, at: &str, pattern: &Pattern, errors: &mut Vec<Seman
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde::Deserialize;
 
     fn check(yaml: &str) -> Vec<SemanticError> {
-        let items: Vec<Item> = serde_yaml::Deserializer::from_str(yaml)
-            .map(Item::deserialize)
-            .collect::<Result<_, _>>()
-            .expect("test contract should parse");
-        check_items(&items)
+        check_items(&crate::contract::items(yaml))
     }
 
     fn messages(yaml: &str) -> Vec<String> {

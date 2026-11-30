@@ -485,8 +485,7 @@ impl Marks {
 #[cfg(test)]
 pub(crate) fn tracker(yaml: &str) -> Tracker {
     let mut t = Tracker::new();
-    for doc in serde_yaml::Deserializer::from_str(yaml) {
-        let item: crate::components::Item = serde::Deserialize::deserialize(doc).unwrap();
+    for item in crate::contract::items(yaml) {
         t.add_item(item);
     }
     t

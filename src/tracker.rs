@@ -927,9 +927,7 @@ mod tests {
         let items = || {
             let mut items = Vec::new();
             for text in texts.iter().chain(texts.iter()) {
-                for document in serde_yaml::Deserializer::from_str(text) {
-                    items.push(<Item as serde::Deserialize>::deserialize(document).unwrap());
-                }
+                items.extend(crate::contract::items(text));
             }
             items
         };

@@ -30,14 +30,13 @@ pub use tracker::Tracker;
 /// Contracts the tests of more than one module load.
 #[cfg(test)]
 pub(crate) mod test_contracts {
-    use crate::components::Item;
     use crate::Tracker;
 
     /// A tracker holding every document of `yaml`.
     pub(crate) fn load(yaml: &str) -> Tracker {
         let mut t = Tracker::new();
-        for document in serde_yaml::Deserializer::from_str(yaml) {
-            t.add_item(<Item as serde::Deserialize>::deserialize(document).unwrap());
+        for item in crate::contract::items(yaml) {
+            t.add_item(item);
         }
         t
     }
@@ -904,7 +903,7 @@ mod tests {
     #[test]
     fn test_membership_cycles_from_a_written_contract() {
         let mut t = Tracker::new();
-        for document in serde_yaml::Deserializer::from_str(
+        for item in crate::contract::items(
             "kind: SuperAgent
 name: sa1
 agents:
@@ -916,7 +915,7 @@ agents:
   - sa1
 ",
         ) {
-            t.add_item(<Item as serde::Deserialize>::deserialize(document).unwrap());
+            t.add_item(item);
         }
 
         assert_eq!(
@@ -946,7 +945,7 @@ agents:
     fn test_dependency_cycles_from_a_written_contract() {
         // The path the editor takes: YAML documents in, cycles out.
         let mut t = Tracker::new();
-        for document in serde_yaml::Deserializer::from_str(
+        for item in crate::contract::items(
             "kind: Agent
 name: w1
 wants:
@@ -965,7 +964,7 @@ provides:
     conditions: [web]
 ",
         ) {
-            t.add_item(<Item as serde::Deserialize>::deserialize(document).unwrap());
+            t.add_item(item);
         }
 
         assert_eq!(
@@ -3352,7 +3351,7 @@ provides:
     #[test]
     fn test_instance_of_a_plain_agent_from_yaml() {
         let mut t = Tracker::new();
-        for document in serde_yaml::Deserializer::from_str(
+        for item in crate::contract::items(
             "kind: Agent
 name: host
 provides:
@@ -3365,7 +3364,7 @@ bindings:
   env: prod
 ",
         ) {
-            t.add_item(<Item as serde::Deserialize>::deserialize(document).unwrap());
+            t.add_item(item);
         }
         assert_eq!(t.get_working_agent_names(), vec!["host-prod"]);
         assert_eq!(

@@ -283,6 +283,21 @@ fn render_snippet(contents: &str, line: usize, column: usize) -> Option<String> 
     ))
 }
 
+/// The items of a contract the crate's tests load. Panics when a document
+/// does not read; what `check_items` says is left to the test.
+#[cfg(test)]
+pub(crate) fn items(text: &str) -> Vec<Item> {
+    let reading = read(text);
+    if let Some(p) = reading
+        .problems
+        .iter()
+        .find(|p| p.kind != ProblemKind::Semantic)
+    {
+        panic!("test contract should read: {}", p.detail);
+    }
+    reading.items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
