@@ -323,15 +323,103 @@ mod tests {
         );
     }
 
-    /// The repository's `samples/`: the agents the option leaves with no
-    /// promise drawn are off the Overview graph, and on it with the option
-    /// off.
+    /// A copy of the local `samples/kube.yaml`, which is not tracked.
+    const SAMPLE: &str = "\
+kind: Agent
+name: a1
+wants:
+  - name: b1
+---
+kind: Agent
+name: a2
+provides:
+  - name: b1
+    conditions:
+      - b2
+---
+kind: Agent
+name: a3
+provides:
+  - name: b2
+    conditions:
+      - b3
+---
+kind: Agent
+name: a4
+provides:
+  - name: b3
+
+---
+kind: SuperAgent
+name: sa1
+agents:
+  - a1
+  - a2
+  - a3
+
+---
+kind: Instance
+name: i1
+base: SuperAgent/sa1
+
+---
+kind: Agent
+name: other
+wants:
+  - name: other behavior
+
+---
+kind: Agent
+name: aforb1
+provides:
+  - name: b1
+
+---
+kind: Agent
+name: aforb1-2
+provides:
+  - name: b1
+    conditions:
+      - z1
+      - z2
+
+---
+kind: Agent
+name: az1
+provides:
+  - name: z1
+
+---
+kind: Agent
+name: ay1
+provides:
+  - name: z1
+    conditions:
+      - y1
+
+---
+kind: Agent
+name: self
+provides:
+  - name: foo
+wants:
+  - name: bleh
+  - name: foo
+  - name: meh
+  - name: bar
+";
+
+    /// The sample contract: the agents the option leaves with no promise
+    /// drawn are off the Overview graph, and on it with the option off.
     #[test]
     fn samples_lose_the_agents_only_an_unneeded_alternative_reached() {
         use promise_tracker::promise_graph::{promise_graph, promise_graph_with};
 
-        let samples = format!("{}/../samples", env!("CARGO_MANIFEST_DIR"));
-        let tracker = cli::load_tracker(&vec![samples], false);
+        let dir = std::env::temp_dir().join(format!("pt-sample-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kube.yaml"), SAMPLE).unwrap();
+        let tracker = cli::load_tracker(&vec![dir.to_str().unwrap().to_string()], false);
+        std::fs::remove_dir_all(&dir).unwrap();
         let plain = promise_graph(&tracker);
         let folded = promise_graph_with(&tracker, true);
         let ids = |g: &promise_tracker::promise_graph::PromiseGraphData| -> Vec<String> {
