@@ -1,0 +1,176 @@
+# Reading a contract
+
+**Status**: Decided (issue #15); implemented in #16 to #21
+**Date**: 2026-11-29
+
+## Goal
+
+The core library owns reading a contract: text in, items and located
+problems out, plus one list of the problems a set of contracts has together.
+The CLI, the server and the editor format what it returns (issue #4).
+
+Before this, the text was read six times in four crates, and the copies
+disagreed. This document records the rule chosen for each disagreement.
+`check_items` (`src/validate.rs`) stays the one per-document semantic pass,
+and the checks that need every file stay on `Tracker`
+(`parameterized-behaviors.md` §5.6).
+
+## What the copies did
+
+Issue #4's table was written from the code's comments. Probing the code at
+56ca305 gave a different picture in three places:
+
+- No reader accepted an empty file. serde_yaml yields one empty document for
+  `""`, and `Item` rejects it: `cli validate` printed
+  ``empty.yaml:1:1: missing field `kind` `` and exited 1, and the server
+  answered 400. Only the editor accepted blank text, by a special case
+  ahead of the loop.
+- "Contract must contain at least one Agent, SuperAgent or Instance" could
+  not be reached, in the server or the editor: the loop before it always
+  failed first.
+- The graph did not draw a half-typed contract. It reads only cards whose
+  stored error is empty. Its lenient reading was reached from the card
+  summary of a card in error and from the name check when a SuperAgent card
+  is made from a selection.
+
+A trailing `---`, and an empty document between two others, were errors in
+the CLI, the server and the editor.
+
+## Decisions
+
+### 1. Empty documents and the empty contract
+
+A document with nothing in it (empty, blank, comments only) is skipped. It
+is not a problem and gives no item.
+
+Text with no items is an empty contract. It is valid everywhere: `cli
+validate` prints nothing for it and exits 0, the editor accepts it, and
+`PUT /contracts/{path}` saves it. No reader has a rule of its own for it,
+and the "at least one" sentence goes.
+
+| Text | Before | After |
+|---|---|---|
+| empty or blank | CLI and server: ``missing field `kind` ``; editor: valid | valid, no items |
+| comments only, or a bare `---` | ``missing field `kind` `` in all three | valid, no items |
+| an item, then a trailing `---` | ``missing field `kind` `` in all three | valid, one item |
+| an empty document between two items | ``missing field `kind` `` in all three | valid, two items |
+
+A document that has content but is not an item (a string, a list, a mapping
+with no `kind`) is still a problem.
+
+### 2. One reading, read strictly or leniently
+
+The reader is called one way and returns one result: the items of every
+document that read, and the problems.
+
+- A document that is not an item gives a problem, and reading goes on to the
+  next document.
+- A YAML syntax error gives a problem and ends the reading. After one,
+  serde_yaml's document iterator yields the same error forever; the reader
+  is the one place that knows this.
+- `check_items` runs once, on the items that read. Its problems follow the
+  reading problems.
+- A problem carries the number of its document, counted from 1 over every
+  document in the text (empty ones included), and its line and column where
+  serde_yaml gives one.
+
+A strict reader asks whether there are problems. A lenient reader takes the
+items and ignores the problems. The graph and the card summary are lenient
+readers of the same result, not a second way of calling the reader.
+
+**What each caller shows.** The result can hold a problem for every bad
+document. The CLI, the server and the editor show the first reading problem
+only, as they did before, so no output changes on this account. When there
+is no reading problem they show every `check_items` problem, as before.
+Showing more is a later choice.
+
+### 3. The problems a set of contracts has together
+
+One list in the core holds six kinds, in this order:
+
+| Kind | Asked of | `cli validate` before |
+|---|---|---|
+| collectives that contain each other | `Tracker::membership_cycles` | reported |
+| an Instance base that names nothing | `Tracker::dangling_instance_bases` | reported |
+| a want that names no one behavior | `Tracker::non_ground_wants` | reported |
+| a `forSome` variable that can be anything | `Tracker::unnamable_variables` | reported |
+| a circular dependency | `resolved().loops()` | not reported |
+| a goal not resolved in full | `resolved().over_work_limit()` | reported |
+
+Issue #4 lists four; the last was added by #23, and the fifth is decided
+here.
+
+**A dependency loop is a validation problem.** `cli validate` prints a line
+for each loop and exits 1, where it used to pass. The editor already showed
+a loop as an error; now the two agree. The line, for `b1` needing `b2` and
+`b2` needing `b1`:
+
+```
+circular dependency: b1 -> b2 -> b1; these promises depend on themselves, so nothing can keep them
+```
+
+`loops()` gives every loop resolution met, including one on a behavior that
+another promise keeps anyway. Such a contract fails `validate` too. That is
+accepted.
+
+Each entry of the list carries its kind, what it is about (the names in a
+cycle, the instance and its base, and so on) and its sentence. The sentences
+for the five kinds `cli validate` already printed are the ones it printed.
+The checks themselves do not move.
+
+### 4. Where the editor shows them
+
+In the strip above the views that holds the two loop blocks today. Those two
+blocks keep their headings and explanations. Each of the other four kinds
+gets a red block of the same weight: a heading, then the core's sentences,
+five shown and "and N more" after that. The strip reads the core's list and
+asks no check itself.
+
+### 5. What the server does with them
+
+Nothing. `PUT /contracts/{path}` judges one file, and a base may live in
+another, so these checks cannot refuse a save. The server never builds a
+tracker over its base directory; the clients do, and they report these
+problems. There is no endpoint and no log line for them.
+
+### 6. Kinds the card summary accepts
+
+`Item` accepts `Agent`, `SuperAgent` and `Instance`. `Component`,
+`Collective` and a missing `kind` are rejected, yet the card summary listed
+names for all three.
+
+The summary lists the names of the items the reader returned, the same items
+the graph draws. A card holding only `kind: Component` lists no names and
+shows its error. A card with one good document and one bad one lists the
+good one.
+
+### 7. The legacy wasm binding goes
+
+Nothing in the repository uses `wpt`, and nothing outside it is known to.
+#21 deletes the crate, its workspace entry, the `just build-wasm` recipe,
+the Dockerfile line and the mentions in `AGENTS.md` and the design docs.
+The readers to keep in step are then five.
+
+## Left to the parts
+
+- #19 decides whether a rejected `PUT` carries the line and column apart
+  from the message, whether the editor shows the server's message, and what
+  the startup pass says about a contract `GET` serves anyway.
+- #20 decides how the editor writes a located problem.
+
+## The order of the parts
+
+| Step | What |
+|---|---|
+| #15 | these decisions |
+| (own commit) | the CLI test that read the untracked `samples/` carries its own contract |
+| #16 | the reader: text in, items and located problems out |
+| #21 | `wpt` removed |
+| #17 | the list of set-level problems |
+| (own commit) | `cli validate` reads its files in sorted order, so its output is the same every run |
+| #18 | the CLI formats what the core returns |
+| #19 | the server formats what the core returns |
+| #20 | the editor, graph and card summary use the reader; the strip reads the list |
+
+#21 moved up from last: with `wpt` gone, #17 to #20 have nothing of it to
+keep building.
