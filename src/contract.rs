@@ -298,8 +298,7 @@ impl fmt::Display for SetProblem {
 
 /// serde_yaml writes " at line N column M" into its messages, at the end for
 /// deserialization errors and mid sentence for scanner errors. The location is
-/// carried separately, so drop the duplicate. (A copy of the CLI's, until the
-/// CLI formats what this module returns.)
+/// carried separately, so drop the duplicate.
 fn strip_location(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     let mut rest = message;

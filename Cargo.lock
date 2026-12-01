@@ -374,9 +374,7 @@ dependencies = [
  "clap",
  "promise_tracker",
  "schemars",
- "serde",
  "serde_json",
- "serde_yaml",
 ]
 
 [[package]]

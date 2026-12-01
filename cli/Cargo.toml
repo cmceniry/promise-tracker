@@ -9,7 +9,5 @@ edition = "2021"
 clap = { version = "4.4.3", features = ["derive"] }
 promise_tracker = { path = "../" }
 schemars = "0.8.12"
-serde = "1.0.188"
 serde_json = "1.0.104"
-serde_yaml = "0.9.25"
 

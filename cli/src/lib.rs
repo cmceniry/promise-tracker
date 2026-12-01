@@ -1,6 +1,6 @@
 use promise_tracker::components::Item;
+use promise_tracker::contract::{self, ProblemKind, Reading};
 use promise_tracker::Tracker;
-use serde::Deserialize;
 use std::collections::HashSet;
 
 #[derive(Debug)]
@@ -9,11 +9,10 @@ pub enum AddError {
         path: String,
         source: std::io::Error,
     },
-    Yaml {
+    /// The first problem reading the file found, as the core reader made it.
+    Contract {
         path: String,
-        source: serde_yaml::Error,
-        /// The offending source line, when the error carries a location.
-        snippet: Option<String>,
+        problem: contract::Problem,
     },
 }
 
@@ -25,22 +24,11 @@ impl AddError {
         }
     }
 
-    fn yaml(path: &str, source: serde_yaml::Error, contents: &str) -> AddError {
-        let snippet = source
-            .location()
-            .and_then(|l| render_snippet(contents, l.line(), l.column()));
-        AddError::Yaml {
-            path: path.to_string(),
-            source: source,
-            snippet: snippet,
-        }
-    }
-
     /// Where the problem is, as `line:column`, when known.
     pub fn location(&self) -> Option<(usize, usize)> {
         match self {
             AddError::Io { .. } => None,
-            AddError::Yaml { source, .. } => source.location().map(|l| (l.line(), l.column())),
+            AddError::Contract { problem, .. } => problem.line.zip(problem.column),
         }
     }
 }
@@ -49,26 +37,14 @@ impl std::fmt::Display for AddError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             AddError::Io { path, source } => write!(f, "{}: {}", path, source),
-            AddError::Yaml {
-                path,
-                source,
-                snippet,
-            } => {
-                let message = source.to_string();
-                match source.location() {
-                    Some(l) => {
-                        write!(
-                            f,
-                            "{}:{}:{}: {}",
-                            path,
-                            l.line(),
-                            l.column(),
-                            strip_location(&message)
-                        )?;
+            AddError::Contract { path, problem } => {
+                match self.location() {
+                    Some((line, column)) => {
+                        write!(f, "{}:{}:{}: {}", path, line, column, problem.message)?
                     }
-                    None => write!(f, "{}: {}", path, message)?,
+                    None => write!(f, "{}: {}", path, problem.detail)?,
                 }
-                match snippet {
+                match &problem.snippet {
                     Some(s) => write!(f, "\n{}", s),
                     None => Ok(()),
                 }
@@ -81,75 +57,9 @@ impl std::error::Error for AddError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             AddError::Io { source, .. } => Some(source),
-            AddError::Yaml { source, .. } => Some(source),
+            AddError::Contract { .. } => None,
         }
     }
-}
-
-/// serde_yaml writes " at line N column M" into its messages, at the end for
-/// deserialization errors and mid sentence for scanner errors. The location is
-/// reported separately, next to the file name, so drop the duplicate.
-fn strip_location(message: &str) -> String {
-    let mut out = String::with_capacity(message.len());
-    let mut rest = message;
-    while let Some(start) = rest.find(" at line ") {
-        match position_len(&rest[start..]) {
-            Some(len) => {
-                out.push_str(&rest[..start]);
-                rest = &rest[start + len..];
-            }
-            None => {
-                let keep = start + " at line ".len();
-                out.push_str(&rest[..keep]);
-                rest = &rest[keep..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// The length of a leading " at line N column M", if that is what starts here.
-fn position_len(s: &str) -> Option<usize> {
-    let mut len = " at line ".len();
-    let line = s[len..].chars().take_while(|c| c.is_ascii_digit()).count();
-    if line == 0 {
-        return None;
-    }
-    len += line;
-    if !s[len..].starts_with(" column ") {
-        return None;
-    }
-    len += " column ".len();
-    let column = s[len..].chars().take_while(|c| c.is_ascii_digit()).count();
-    if column == 0 {
-        return None;
-    }
-    Some(len + column)
-}
-
-/// A rustc style pointer at the offending line:
-///
-/// ```text
-///   |
-/// 5 |     bogus: 1
-///   |     ^
-/// ```
-fn render_snippet(contents: &str, line: usize, column: usize) -> Option<String> {
-    let text = contents.lines().nth(line.checked_sub(1)?)?;
-    let number = line.to_string();
-    let gutter = " ".repeat(number.len());
-    // Columns are 1 based and counted in characters, and tabs are widened to
-    // a single space so the caret keeps lining up with what is printed.
-    let printable: String = text
-        .chars()
-        .map(|c| if c == '\t' { ' ' } else { c })
-        .collect();
-    let pad = " ".repeat(column.saturating_sub(1).min(printable.chars().count()));
-    Some(format!(
-        "{} |\n{} | {}\n{} | {}^",
-        gutter, number, printable, gutter, pad
-    ))
 }
 
 pub struct ManifestList {
@@ -241,24 +151,34 @@ fn is_contract_file(path: &std::path::Path) -> bool {
     yaml && !hidden
 }
 
-pub fn check_file(path: &str) -> Result<Vec<Item>, AddError> {
+/// Read one contract file. The first reading problem (a syntax error, or a
+/// document that is not an item) is the error; otherwise the reading holds
+/// the items and what `check_items` found in them.
+pub fn check_file(path: &str) -> Result<Reading, AddError> {
     let contents = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(e) => return Err(AddError::io(path, e)),
     };
-    let mut ret: Vec<Item> = vec![];
-    for document in serde_yaml::Deserializer::from_str(&contents) {
-        match Item::deserialize(document) {
-            Ok(item) => ret.push(item),
-            Err(e) => return Err(AddError::yaml(path, e, &contents)),
-        }
+    let reading = contract::read(&contents);
+    match first_reading_problem(&reading) {
+        Some(problem) => Err(AddError::Contract {
+            path: path.to_string(),
+            problem: problem.clone(),
+        }),
+        None => Ok(reading),
     }
-    Ok(ret)
+}
+
+fn first_reading_problem(reading: &Reading) -> Option<&contract::Problem> {
+    reading
+        .problems
+        .iter()
+        .find(|p| p.kind != ProblemKind::Semantic)
 }
 
 pub fn process_file(path: &str, tracker: &mut Tracker) -> Result<(), AddError> {
-    let items = check_file(path)?;
-    for item in items {
+    let reading = check_file(path)?;
+    for item in reading.items {
         tracker.add_item(item);
     }
     Ok(())
@@ -268,21 +188,25 @@ pub fn process_file(path: &str, tracker: &mut Tracker) -> Result<(), AddError> {
 /// failure. `unfold` stands collectives' members on their own (see
 /// [`Tracker::set_fold_collectives`]); the default folds them.
 pub fn load_tracker(files: &Vec<String>, unfold: bool) -> Tracker {
+    match load(files, unfold) {
+        Ok(tracker) => tracker,
+        Err(e) => abort(e),
+    }
+}
+
+/// [`load_tracker`] with the failure handed back: the files in sorted order,
+/// up to the first that does not read. What `check_items` finds is left
+/// alone; only `validate` reports that.
+fn load(files: &Vec<String>, unfold: bool) -> Result<Tracker, AddError> {
     let mut tracker = Tracker::new();
     tracker.set_fold_collectives(!unfold);
-    let todo = match ManifestList::new(files) {
-        Ok(todo) => todo,
-        Err(e) => abort(e),
-    };
+    let todo = ManifestList::new(files)?;
     let mut items: Vec<Item> = vec![];
     for path in todo.sorted() {
-        match check_file(&path) {
-            Ok(found) => items.extend(found),
-            Err(e) => abort(e),
-        }
+        items.extend(check_file(&path)?.items);
     }
     tracker.add_items(items);
-    tracker
+    Ok(tracker)
 }
 
 /// Several agents on one line, with a count when there is more than one.
@@ -306,11 +230,13 @@ mod tests {
     use super::*;
 
     fn report(contents: &str) -> String {
-        let e = serde_yaml::Deserializer::from_str(contents)
-            .map(Item::deserialize)
-            .collect::<Result<Vec<Item>, serde_yaml::Error>>()
-            .expect_err("expected a parse failure");
-        AddError::yaml("contracts.yaml", e, contents).to_string()
+        let reading = contract::read(contents);
+        let problem = first_reading_problem(&reading).expect("expected a parse failure");
+        AddError::Contract {
+            path: "contracts.yaml".to_string(),
+            problem: problem.clone(),
+        }
+        .to_string()
     }
 
     #[test]
@@ -385,42 +311,133 @@ mod tests {
     }
 
     #[test]
-    fn drops_the_location_from_scanner_messages() {
-        assert_eq!(
-            strip_location("did not find expected ',' at line 4 column 1, while parsing"),
-            "did not find expected ',', while parsing"
-        );
-        assert_eq!(
-            strip_location("invalid type: sequence at line 6 column 3"),
-            "invalid type: sequence"
-        );
-    }
-
-    #[test]
-    fn keeps_prose_that_only_looks_like_a_location() {
-        let message = "unknown field `at line width`, expected one of `name`";
-        assert_eq!(strip_location(message), message);
-    }
-
-    #[test]
-    fn snippet_is_skipped_when_the_line_is_past_the_end() {
-        assert_eq!(render_snippet("kind: Agent\n", 4, 1), None);
-    }
-
-    #[test]
-    fn snippet_caret_stops_at_the_end_of_the_line() {
-        let snippet = render_snippet("kind: Agent\n", 1, 40).unwrap();
-        assert_eq!(
-            snippet.lines().last().unwrap(),
-            format!("  | {}^", " ".repeat("kind: Agent".len()))
-        );
-    }
-
-    #[test]
     fn missing_files_name_the_path() {
         let e = check_file("no/such/contract.yaml").expect_err("expected a read failure");
         assert!(e.to_string().starts_with("no/such/contract.yaml: "), "{}", e);
         assert_eq!(e.location(), None);
+    }
+
+    #[test]
+    fn a_problem_with_no_place_prints_its_detail_alone() {
+        let e = AddError::Contract {
+            path: "contracts.yaml".to_string(),
+            problem: contract::Problem {
+                kind: ProblemKind::NotAnItem,
+                document: 1,
+                line: None,
+                column: None,
+                message: "short".to_string(),
+                detail: "the whole detail".to_string(),
+                snippet: None,
+            },
+        };
+        assert_eq!(e.to_string(), "contracts.yaml: the whole detail");
+        assert_eq!(e.location(), None);
+    }
+
+    /// A file under the temp dir holding `contents`, named for this process
+    /// and `name`.
+    fn temp_file(name: &str, contents: &str) -> String {
+        let path =
+            std::env::temp_dir().join(format!("pt-check-{}-{}.yaml", std::process::id(), name));
+        std::fs::write(&path, contents).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn an_empty_file_has_no_items_and_no_error() {
+        let path = temp_file("empty", "");
+        let reading = check_file(&path).expect("an empty file reads");
+        assert!(reading.items.is_empty());
+        assert!(reading.problems.is_empty());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_bad_document_is_the_first_reading_problem() {
+        let path = temp_file(
+            "bad",
+            "kind: Agent\nname: a\n---\nkind: Component\nname: b\n---\nname: [x\n",
+        );
+        let e = check_file(&path).expect_err("expected a reading problem");
+        match &e {
+            AddError::Contract { problem, .. } => {
+                assert_eq!(problem.kind, ProblemKind::NotAnItem);
+                assert_eq!(problem.document, 2);
+            }
+            AddError::Io { .. } => panic!("expected a contract problem: {}", e),
+        }
+        assert!(e.to_string().starts_with(&format!("{}:4:", path)), "{}", e);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_check_items_problem_comes_with_the_items() {
+        let path = temp_file(
+            "semantic",
+            "kind: Agent\nname: a\nprovides:\n  - name: \"{{?svc}} is up\"\n",
+        );
+        let reading = check_file(&path).expect("a semantic problem is not an error");
+        assert_eq!(reading.items.len(), 1);
+        assert_eq!(reading.problems.len(), 1);
+        assert_eq!(reading.problems[0].kind, ProblemKind::Semantic);
+        assert!(
+            reading.problems[0]
+                .detail
+                .starts_with("Agent/a provides[0]: `{{?svc}} is up`: "),
+            "{}",
+            reading.problems[0].detail
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    const SEMANTIC: &str = "kind: Agent\nname: a\nprovides:\n  - name: \"{{?svc}} is up\"\n";
+    const UNREADABLE: &str = "kind: Agent\nname: [x\n";
+
+    #[test]
+    fn loading_leaves_check_items_problems_alone() {
+        let path = temp_file("load-semantic", SEMANTIC);
+        let mut tracker = Tracker::new();
+        process_file(&path, &mut tracker).expect("process_file loads it");
+        assert_eq!(tracker.get_agent_names(), vec!["a"]);
+        let tracker = load(&vec![path.clone()], false).expect("load loads it");
+        assert_eq!(tracker.get_agent_names(), vec!["a"]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn loading_stops_at_a_file_that_does_not_read() {
+        let path = temp_file("load-unreadable", UNREADABLE);
+        let mut tracker = Tracker::new();
+        let e = process_file(&path, &mut tracker).expect_err("process_file stops");
+        assert!(e.to_string().starts_with(&format!("{}:", path)), "{}", e);
+        let e = load(&vec![path.clone()], false).err().expect("load stops");
+        assert!(e.to_string().starts_with(&format!("{}:", path)), "{}", e);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn loading_reads_the_files_in_sorted_order() {
+        // Every file fails, so the error names the one read first.
+        let dir = std::env::temp_dir().join(format!("pt-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["d", "b", "g", "a", "f", "c", "h", "e"] {
+            std::fs::write(dir.join(format!("{}.yaml", name)), UNREADABLE).unwrap();
+        }
+        let first = dir.join("a.yaml");
+        // Several times over: an unsorted walk starts at `a` one time in eight.
+        for _ in 0..16 {
+            let e = load(&vec![dir.to_str().unwrap().to_string()], false)
+                .err()
+                .expect("load stops");
+            assert!(
+                e.to_string()
+                    .starts_with(&format!("{}:", first.to_str().unwrap())),
+                "{}",
+                e
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

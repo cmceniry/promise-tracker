@@ -144,13 +144,20 @@ pub fn conditions(conditions: &[ConditionStatus]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use promise_tracker::components::Item;
+    use promise_tracker::contract::{self, ProblemKind};
     use promise_tracker::Tracker;
 
     fn tracker(yaml: &str) -> Tracker {
+        let reading = contract::read(yaml);
+        if let Some(p) = reading
+            .problems
+            .iter()
+            .find(|p| p.kind != ProblemKind::Semantic)
+        {
+            panic!("test contract should read: {}", p.detail);
+        }
         let mut t = Tracker::new();
-        for doc in serde_yaml::Deserializer::from_str(yaml) {
-            let item: Item = serde::Deserialize::deserialize(doc).unwrap();
+        for item in reading.items {
             t.add_item(item);
         }
         t

@@ -145,10 +145,11 @@ Commands: `agents`, `behavior`, `check-unsatisfied`, `provides` (alias
 `schema`. Display flags matching the UI toggles, where meaningful:
 `--unfold` (SuperAgent members as agents), `--fold-self`, `--bundle`;
 `check-unsatisfied --summary` lists unsatisfied wants with leaf causes.
-`validate` also runs the checks that need every file: membership cycles,
-dangling instance bases, non-ground wants, declared variables that can
-be anything (`Tracker::unnamable_variables`), and goals not resolved in full
-(`over_work_limit()`).
+`validate` also prints `Tracker::problems()`, the checks that need every
+file: membership cycles, dangling instance bases, non-ground wants, declared
+variables that can be anything, dependency loops, and goals not resolved in
+full. The CLI reads files through `contract::read` and only formats what it
+returns.
 `--mark-bound` on `provides` / `providers` / `unused` wraps substituted
 values in `<>` (see `docs/design/self-and-open-variables.md`).
 `--fold-alternatives` on `check-unsatisfied` / `simulate` / `providers` /
