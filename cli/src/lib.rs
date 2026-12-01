@@ -172,6 +172,14 @@ impl ManifestList {
         Ok(m)
     }
 
+    /// The paths in sorted order, so that a command reads its files, and
+    /// prints what it finds in them, the same way on every run.
+    pub fn sorted(self) -> Vec<String> {
+        let mut paths: Vec<String> = self.files.into_iter().collect();
+        paths.sort();
+        paths
+    }
+
     pub fn add(&mut self, path: &str) -> Result<(), std::io::Error> {
         if self.files.contains(path) {
             return Ok(());
@@ -266,10 +274,8 @@ pub fn load_tracker(files: &Vec<String>, unfold: bool) -> Tracker {
         Ok(todo) => todo,
         Err(e) => abort(e),
     };
-    let mut paths: Vec<String> = todo.files.into_iter().collect();
-    paths.sort();
     let mut items: Vec<Item> = vec![];
-    for path in paths {
+    for path in todo.sorted() {
         match check_file(&path) {
             Ok(found) => items.extend(found),
             Err(e) => abort(e),
@@ -332,6 +338,24 @@ mod tests {
         let list = ManifestList::new(&vec![path.to_str().unwrap().to_string()]).unwrap();
         assert_eq!(list.files.len(), 1);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_paths_come_sorted_however_they_were_given() {
+        let dir = std::env::temp_dir().join(format!("pt-sorted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["d", "b", "g", "a", "f", "c", "h", "e"];
+        let given: Vec<String> = names
+            .iter()
+            .map(|n| dir.join(format!("{}.yaml", n)).to_str().unwrap().to_string())
+            .collect();
+        for path in &given {
+            std::fs::write(path, "").unwrap();
+        }
+        let mut expected = given.clone();
+        expected.sort();
+        assert_eq!(ManifestList::new(&given).unwrap().sorted(), expected);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

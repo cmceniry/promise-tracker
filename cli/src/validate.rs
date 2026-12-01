@@ -17,7 +17,7 @@ pub fn command(parameters: &Parameters) {
     };
     let mut problems = 0;
     let mut tracker = Tracker::new();
-    for file in todo.files {
+    for file in todo.sorted() {
         match cli::check_file(&file) {
             Ok(items) => {
                 for item in items.iter() {
