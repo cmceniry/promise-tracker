@@ -48,8 +48,9 @@ just dev-leptos       # Run frontend dev server
   the tests that go through `Tracker`
 - `tracker.rs` - The `Tracker` struct: loading contracts, assembling the
   working agents, the accessors over them and the whole-contract validation
-  checks. Its fields are private; the crate reads the working agents through
-  `each_working_agent()` (in name order) and `working_agent(name)`
+  checks; `problems()` is the one list of those checks (`SetProblem`s, in a
+  fixed order). Its fields are private; the crate reads the working agents
+  through `each_working_agent()` (in name order) and `working_agent(name)`
 - `components/pattern.rs` - Parameterized names: `match_ground` (a pattern
   against a concrete name) and `unify` (two-sided, for declared variables,
   with the "wording must correspond" rule in one private type)
@@ -108,7 +109,10 @@ just dev-leptos       # Run frontend dev server
   line, column, snippet; `Syntax`, `NotAnItem`, `Semantic`). Empty documents
   are skipped; a syntax error ends the reading; `check_items` runs once.
   `reported()` is what a caller shows. No filesystem access (see
-  `docs/design/contract-reading.md`)
+  `docs/design/contract-reading.md`). `SetProblem` is a problem the loaded
+  contracts have together, of six kinds (membership cycle, dangling base,
+  non-ground want, unnamable variable, dependency loop, work limit); its
+  `Display` is the sentence
 - `components/` - Domain models: `Agent`, `Behavior`, `SuperAgent`, `Item`
 
 ### API Server (`api/`)

@@ -40,11 +40,21 @@
 //! untouched. `Item` is deserialized straight from the document, never through
 //! an intermediate value, so its errors keep their line and column (see
 //! `src/components/item.rs`).
+//!
+//! # Problems a set of contracts has together
+//!
+//! Some problems need every loaded file to answer, so reading one contract
+//! cannot find them. [`SetProblem`] is one of those, and
+//! [`Tracker::problems`](crate::Tracker::problems) is the one list of them
+//! (decision 3). Its `Display` is the sentence.
 
 use crate::components::Item;
+use crate::resolve::UnnamableVariable;
 use crate::validate::check_items;
+use crate::MAX_QUESTION_WORK;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
+use std::fmt;
 
 /// What reading a contract found.
 #[derive(Debug)]
@@ -214,6 +224,76 @@ pub fn read(text: &str) -> Reading {
     }
 
     Reading { items, problems }
+}
+
+/// A problem the loaded contracts have together, found only with every file
+/// in play ([`Tracker::problems`](crate::Tracker::problems)). `Display` is
+/// the sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetProblem {
+    /// Collectives that contain each other
+    /// ([`Tracker::membership_cycles`](crate::Tracker::membership_cycles)).
+    MembershipCycle(Vec<String>),
+    /// An Instance whose base names nothing loaded
+    /// ([`Tracker::dangling_instance_bases`](crate::Tracker::dangling_instance_bases)).
+    DanglingBase { instance: String, base: String },
+    /// A want that names no one behavior
+    /// ([`Tracker::non_ground_wants`](crate::Tracker::non_ground_wants)).
+    NonGroundWant { agent: String, want: String },
+    /// A `forSome` variable that can be anything
+    /// ([`Tracker::unnamable_variables`](crate::Tracker::unnamable_variables)).
+    UnnamableVariable(UnnamableVariable),
+    /// Promises that depend on themselves
+    /// ([`Resolved::loops`](crate::resolve::Resolved::loops)).
+    DependencyLoop(Vec<String>),
+    /// A goal not resolved in full
+    /// ([`Resolved::over_work_limit`](crate::resolve::Resolved::over_work_limit)).
+    OverWorkLimit(String),
+}
+
+/// The names of a loop joined by " -> ", coming back to the first.
+fn closed_chain(names: &[String]) -> String {
+    let mut ring: Vec<&str> = names.iter().map(String::as_str).collect();
+    if let Some(first) = names.first() {
+        ring.push(first);
+    }
+    ring.join(" -> ")
+}
+
+impl fmt::Display for SetProblem {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            SetProblem::MembershipCycle(cycle) => write!(
+                f,
+                "SuperAgent/{}: collectives contain each other ({}); each makes a template of the next, so none of them stands as an agent",
+                cycle.first().map(String::as_str).unwrap_or(""),
+                closed_chain(cycle)
+            ),
+            SetProblem::DanglingBase { instance, base } => write!(
+                f,
+                "Instance/{}: base `{}` names nothing loaded here",
+                instance, base
+            ),
+            SetProblem::NonGroundWant { agent, want } => write!(
+                f,
+                "{} wants `{}`, which names no one behavior; bind it from an Instance or write it out",
+                agent, want
+            ),
+            SetProblem::UnnamableVariable(u) => {
+                write!(f, "{} provides `{}`: {}", u.agent, u.promise, u)
+            }
+            SetProblem::DependencyLoop(chain) => write!(
+                f,
+                "circular dependency: {}; these promises depend on themselves, so nothing can keep them",
+                closed_chain(chain)
+            ),
+            SetProblem::OverWorkLimit(goal) => write!(
+                f,
+                "`{}` is not resolved in full: its promises lead back to themselves, or on to ever longer names, along too many paths; resolution stopped after {} descents it could not reuse",
+                goal, MAX_QUESTION_WORK
+            ),
+        }
+    }
 }
 
 /// serde_yaml writes " at line N column M" into its messages, at the end for
@@ -907,6 +987,385 @@ mod tests {
         assert_eq!(
             snippet.lines().last().unwrap(),
             format!("  | {}^", " ".repeat("kind: Agent".len()))
+        );
+    }
+
+    use crate::test_contracts::load;
+    use crate::Tracker;
+
+    fn sentences(tracker: &Tracker) -> Vec<String> {
+        tracker.problems().iter().map(|p| p.to_string()).collect()
+    }
+
+    /// What `cli validate` prints today for the four checks the issue names
+    /// (`cli/src/validate.rs`), built the way it builds them.
+    fn what_cli_validate_prints(t: &Tracker) -> Vec<String> {
+        let mut out = vec![];
+        for cycle in t.membership_cycles() {
+            let mut ring: Vec<&str> = cycle.iter().map(|n| n.as_str()).collect();
+            if let Some(first) = cycle.first() {
+                ring.push(first);
+            }
+            out.push(format!(
+                "SuperAgent/{}: collectives contain each other ({}); each makes a template of the next, so none of them stands as an agent",
+                cycle[0],
+                ring.join(" -> ")
+            ));
+        }
+        for (instance, base) in t.dangling_instance_bases() {
+            out.push(format!(
+                "Instance/{}: base `{}` names nothing loaded here",
+                instance, base
+            ));
+        }
+        for (agent, want) in t.non_ground_wants() {
+            out.push(format!(
+                "{} wants `{}`, which names no one behavior; bind it from an Instance or write it out",
+                agent, want
+            ));
+        }
+        for unnamable in t.unnamable_variables() {
+            out.push(format!(
+                "{} provides `{}`: {}",
+                unnamable.agent, unnamable.promise, unnamable
+            ));
+        }
+        out
+    }
+
+    /// One of each kind but the work limit, kept apart so that none changes
+    /// another's answer: the collectives hold nothing, the unnamable promise
+    /// is worded unlike anything else, and the loop is between plain names.
+    const ONE_OF_EACH: &str = r#"kind: SuperAgent
+name: sa1
+agents: [sa2]
+---
+kind: SuperAgent
+name: sa2
+agents: [sa1]
+---
+kind: Instance
+name: i
+base: Agent/missing
+---
+kind: Agent
+name: w
+wants:
+  - name: "{{v}} is wanted"
+---
+kind: Agent
+name: p
+provides:
+  - name: "{{n}} is ready"
+    forSome: [x]
+    conditions:
+      - "{{x}} is ready"
+---
+kind: Agent
+name: q
+provides:
+  - name: b1
+    conditions: [b2]
+  - name: b2
+    conditions: [b1]
+"#;
+
+    #[test]
+    fn one_call_gives_every_problem_the_contracts_have_together() {
+        let t = load(ONE_OF_EACH);
+        let found = sentences(&t);
+        assert_eq!(
+            found,
+            vec![
+                "SuperAgent/sa1: collectives contain each other (sa1 -> sa2 -> sa1); each makes a template of the next, so none of them stands as an agent",
+                "Instance/i: base `Agent/missing` names nothing loaded here",
+                "w wants `{{v}} is wanted`, which names no one behavior; bind it from an Instance or write it out",
+                "p provides `{{n}} is ready`: `x` can be anything: p's `{{n}} is ready` holds for any value and nothing names one",
+                "circular dependency: b1 -> b2 -> b1; these promises depend on themselves, so nothing can keep them",
+            ]
+        );
+        // The first four are what `cli validate` prints for them today.
+        assert_eq!(found[..4].to_vec(), what_cli_validate_prints(&t));
+    }
+
+    #[test]
+    fn a_goal_not_resolved_in_full_is_a_problem() {
+        // `cli/src/validate.rs`'s own fixture: every name needs two longer
+        // ones. Each step down is a new name, never one already on the path,
+        // so resolution meets no loop and `loops()` is empty: the work limit
+        // is the only problem.
+        let t = load(
+            r#"kind: Agent
+name: grower
+provides:
+  - name: "{{x}}"
+    conditions: ["{{x}}x", "{{x}}y"]
+wants:
+  - name: a
+"#,
+        );
+        assert_eq!(
+            sentences(&t),
+            vec![
+                "`a` is not resolved in full: its promises lead back to themselves, or on to ever longer names, along too many paths; resolution stopped after 256 descents it could not reuse",
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_wrong_is_no_problem() {
+        let t = load(
+            "kind: Agent\nname: a\nprovides:\n  - name: x\n    conditions: [y]\n---\n\
+             kind: Agent\nname: b\nprovides:\n  - name: y\nwants:\n  - name: x\n",
+        );
+        assert_eq!(t.problems(), vec![]);
+    }
+
+    #[test]
+    fn a_loop_of_one_closes_on_itself() {
+        let t = load("kind: Agent\nname: a\nprovides:\n  - name: b1\n    conditions: [b1]\n");
+        assert_eq!(
+            sentences(&t),
+            vec![
+                "circular dependency: b1 -> b1; these promises depend on themselves, so nothing can keep them"
+            ]
+        );
+
+        let t = load("kind: SuperAgent\nname: sa\nagents: [sa]\n");
+        assert_eq!(
+            sentences(&t),
+            vec![
+                "SuperAgent/sa: collectives contain each other (sa -> sa); each makes a template of the next, so none of them stands as an agent"
+            ]
+        );
+    }
+
+    #[test]
+    fn each_kind_alone_is_one_problem_of_that_kind() {
+        let s = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<Vec<String>>();
+        let cases: Vec<(&str, SetProblem)> = vec![
+            (
+                "kind: SuperAgent\nname: sa1\nagents: [sa2]\n---\nkind: SuperAgent\nname: sa2\nagents: [sa1]\n",
+                SetProblem::MembershipCycle(s(&["sa1", "sa2"])),
+            ),
+            (
+                "kind: Instance\nname: i\nbase: missing\n",
+                SetProblem::DanglingBase {
+                    instance: "i".into(),
+                    base: "missing".into(),
+                },
+            ),
+            (
+                "kind: Agent\nname: w\nwants:\n  - name: \"{{v}} is wanted\"\n",
+                SetProblem::NonGroundWant {
+                    agent: "w".into(),
+                    want: "{{v}} is wanted".into(),
+                },
+            ),
+            (
+                "kind: Agent\nname: p\nprovides:\n  - name: \"{{n}} is ready\"\n    forSome: [x]\n    conditions: [\"{{x}} is ready\"]\n",
+                SetProblem::UnnamableVariable(UnnamableVariable {
+                    agent: "p".into(),
+                    promise: "{{n}} is ready".into(),
+                    variable: "x".into(),
+                    holders: vec![crate::HoldsForAny {
+                        variable: "x".into(),
+                        agent: "p".into(),
+                        promise: "{{n}} is ready".into(),
+                    }],
+                }),
+            ),
+            (
+                "kind: Agent\nname: q\nprovides:\n  - name: b1\n    conditions: [b2]\n  - name: b2\n    conditions: [b1]\n",
+                SetProblem::DependencyLoop(s(&["b1", "b2"])),
+            ),
+            (
+                "kind: Agent\nname: g\nprovides:\n  - name: \"{{x}}\"\n    conditions: [\"{{x}}x\", \"{{x}}y\"]\nwants:\n  - name: a\n",
+                SetProblem::OverWorkLimit("a".into()),
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(load(text).problems(), vec![expected], "{}", text);
+        }
+    }
+
+    /// The list built straight from the six checks, in the order of
+    /// decision 3.
+    fn check_by_check(t: &crate::Tracker) -> Vec<SetProblem> {
+        let mut all = vec![];
+        all.extend(
+            t.membership_cycles()
+                .into_iter()
+                .map(SetProblem::MembershipCycle),
+        );
+        all.extend(
+            t.dangling_instance_bases()
+                .into_iter()
+                .map(|(instance, base)| SetProblem::DanglingBase { instance, base }),
+        );
+        all.extend(
+            t.non_ground_wants()
+                .into_iter()
+                .map(|(agent, want)| SetProblem::NonGroundWant { agent, want }),
+        );
+        all.extend(
+            t.unnamable_variables()
+                .into_iter()
+                .map(SetProblem::UnnamableVariable),
+        );
+        all.extend(
+            t.resolved()
+                .loops()
+                .into_iter()
+                .map(SetProblem::DependencyLoop),
+        );
+        all.extend(
+            t.resolved()
+                .over_work_limit()
+                .into_iter()
+                .map(SetProblem::OverWorkLimit),
+        );
+        all
+    }
+
+    fn count(problems: &[SetProblem], is: fn(&SetProblem) -> bool) -> usize {
+        problems.iter().filter(|p| is(p)).count()
+    }
+
+    /// Two of every kind but the work limit, declared last first: each
+    /// check's answers come in the order the check gives them.
+    #[test]
+    fn two_of_a_kind_come_in_the_order_of_their_check() {
+        let t = load(
+            r#"kind: SuperAgent
+name: sa3
+agents: [sa3]
+---
+kind: SuperAgent
+name: sa1
+agents: [sa2]
+---
+kind: SuperAgent
+name: sa2
+agents: [sa1]
+---
+kind: Instance
+name: i2
+base: gone
+---
+kind: Instance
+name: i1
+base: missing
+---
+kind: Agent
+name: w2
+wants:
+  - name: "{{v}} is wanted"
+---
+kind: Agent
+name: w1
+wants:
+  - name: "{{v}} is wanted"
+---
+kind: Agent
+name: p2
+provides:
+  - name: "{{n}} is set"
+    forSome: [x]
+    conditions:
+      - "{{x}} is set"
+---
+kind: Agent
+name: p1
+provides:
+  - name: "{{n}} is ready"
+    forSome: [x]
+    conditions:
+      - "{{x}} is ready"
+---
+kind: Agent
+name: q
+provides:
+  - name: c1
+    conditions: [c2]
+  - name: c2
+    conditions: [c1]
+  - name: b1
+    conditions: [b2]
+  - name: b2
+    conditions: [b1]
+"#,
+        );
+        let found = t.problems();
+        assert_eq!(found, check_by_check(&t));
+        assert_eq!(found.len(), 10, "{:?}", found);
+        for is in [
+            (|p| matches!(p, SetProblem::MembershipCycle(_))) as fn(&SetProblem) -> bool,
+            |p| matches!(p, SetProblem::DanglingBase { .. }),
+            |p| matches!(p, SetProblem::NonGroundWant { .. }),
+            |p| matches!(p, SetProblem::UnnamableVariable(_)),
+            |p| matches!(p, SetProblem::DependencyLoop(_)),
+        ] {
+            assert_eq!(count(&found, is), 2, "{:?}", found);
+        }
+    }
+
+    /// Loops come before goals over the work limit, and two such goals
+    /// come in the order their check gives them.
+    #[test]
+    fn loops_come_before_goals_not_resolved_in_full() {
+        let t = load(
+            r#"kind: Agent
+name: grower
+provides:
+  - name: "g-{{x}}"
+    conditions: ["g-{{x}}x", "g-{{x}}y"]
+  - name: b1
+    conditions: [b2]
+  - name: b2
+    conditions: [b1]
+wants:
+  - name: g-b
+  - name: g-a
+"#,
+        );
+        let found = t.problems();
+        assert_eq!(found, check_by_check(&t));
+        assert_eq!(
+            found,
+            vec![
+                SetProblem::DependencyLoop(vec!["b1".into(), "b2".into()]),
+                SetProblem::OverWorkLimit("g-a".into()),
+                SetProblem::OverWorkLimit("g-b".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_check_keeps_its_own_order() {
+        // Declared out of order; the check sorts by instance.
+        let t = load(
+            "kind: Instance\nname: i2\nbase: gone\n---\nkind: Instance\nname: i1\nbase: missing\n",
+        );
+        assert_eq!(
+            t.problems(),
+            vec![
+                SetProblem::DanglingBase {
+                    instance: "i1".into(),
+                    base: "missing".into(),
+                },
+                SetProblem::DanglingBase {
+                    instance: "i2".into(),
+                    base: "gone".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            t.problems(),
+            t.dangling_instance_bases()
+                .into_iter()
+                .map(|(instance, base)| SetProblem::DanglingBase { instance, base })
+                .collect::<Vec<_>>()
         );
     }
 }

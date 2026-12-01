@@ -130,6 +130,30 @@ One list in the core holds six kinds, in this order:
 | a circular dependency | `resolved().loops()` | not reported |
 | a goal not resolved in full | `resolved().over_work_limit()` | reported |
 
+The list is `Tracker::problems()`. It asks the six checks in the order of
+the table, and keeps each check's own order. Each entry is a `SetProblem`,
+whose `Display` is the sentence:
+
+```rust
+// src/contract.rs
+pub enum SetProblem {
+    MembershipCycle(Vec<String>),
+    DanglingBase { instance: String, base: String },
+    NonGroundWant { agent: String, want: String },
+    UnnamableVariable(UnnamableVariable),
+    DependencyLoop(Vec<String>),
+    OverWorkLimit(String),
+}
+
+// src/tracker.rs
+impl Tracker {
+    pub fn problems(&self) -> Vec<SetProblem>;
+}
+```
+
+Adding a check means a variant, its sentence and its line in `problems()`.
+Once #18 and #20 are in, no caller names a check.
+
 Issue #4 lists four; the last was added by #23, and the fifth is decided
 here.
 

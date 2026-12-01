@@ -4,6 +4,7 @@ use crate::components::Behavior;
 use crate::components::Instance;
 use crate::components::Item;
 use crate::components::SuperAgent;
+use crate::contract::SetProblem;
 use crate::resolve::{rotate_to_first, SharedMemo};
 use crate::resolve::UnnamableVariable;
 use std::collections::BTreeMap;
@@ -533,6 +534,43 @@ impl Tracker {
             .map(|i| (i.get_name().clone(), i.get_base().to_string()))
             .collect();
         ret.sort();
+        ret
+    }
+
+    /// One list of the problems these contracts have together: every check
+    /// that needs every document in play, in this order, each in its own
+    /// order. This is the one place that knows the full set
+    /// (`docs/design/contract-reading.md` decision 3).
+    pub fn problems(&self) -> Vec<SetProblem> {
+        let mut ret: Vec<SetProblem> = vec![];
+        ret.extend(
+            self.membership_cycles()
+                .into_iter()
+                .map(SetProblem::MembershipCycle),
+        );
+        ret.extend(
+            self.dangling_instance_bases()
+                .into_iter()
+                .map(|(instance, base)| SetProblem::DanglingBase { instance, base }),
+        );
+        ret.extend(
+            self.non_ground_wants()
+                .into_iter()
+                .map(|(agent, want)| SetProblem::NonGroundWant { agent, want }),
+        );
+        ret.extend(
+            self.unnamable_variables()
+                .into_iter()
+                .map(SetProblem::UnnamableVariable),
+        );
+        let resolved = self.resolved();
+        ret.extend(resolved.loops().into_iter().map(SetProblem::DependencyLoop));
+        ret.extend(
+            resolved
+                .over_work_limit()
+                .into_iter()
+                .map(SetProblem::OverWorkLimit),
+        );
         ret
     }
 
