@@ -1,5 +1,6 @@
 use leptos::prelude::*;
-use serde::Deserialize;
+use promise_tracker::components::Item;
+use promise_tracker::contract;
 use std::collections::HashSet;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -37,58 +38,23 @@ pub(crate) fn broadcast_icon() -> impl IntoView {
     }
 }
 
-/// Extract agents, superagents and instances from contract YAML content
-///
-/// Parses the YAML content (potentially multiple documents) and extracts
-/// entities based on their `kind` field:
-/// - "Agent" or "Component" (or no kind) -> agents
-/// - "SuperAgent" or "Collective" -> superagents
-/// - "Instance" -> instances
+/// The names of a contract's agents, superagents and instances: the items
+/// the reader returns, the same the graph draws
+/// (`docs/design/contract-reading.md` decision 6). A document that is not an
+/// item lists nothing; the others still do.
 pub fn extract_agents_and_superagents(
     contract_text: &str,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut agents = Vec::new();
     let mut superagents = Vec::new();
     let mut instances = Vec::new();
-
-    if contract_text.trim().is_empty() {
-        return (agents, superagents, instances);
-    }
-
-    // Parse multi-document YAML. Stop at the first error: after a syntax
-    // error serde_yaml's document iterator yields that same error forever.
-    for document in serde_yaml::Deserializer::from_str(contract_text) {
-        let value: Result<serde_yaml::Value, _> = Deserialize::deserialize(document);
-        let Ok(doc) = value else { break };
-        let serde_yaml::Value::Mapping(map) = doc else {
-            continue;
-        };
-        let kind = map
-            .get(&serde_yaml::Value::String("kind".to_string()))
-            .and_then(|v| v.as_str());
-        let name = map
-            .get(&serde_yaml::Value::String("name".to_string()))
-            .and_then(|v| v.as_str());
-
-        if let Some(name) = name {
-            match kind {
-                Some("SuperAgent") | Some("Collective") => {
-                    superagents.push(name.to_string());
-                }
-                Some("Instance") => {
-                    instances.push(name.to_string());
-                }
-                Some("Agent") | Some("Component") | None => {
-                    agents.push(name.to_string());
-                }
-                _ => {
-                    // Unknown kind, treat as agent
-                    agents.push(name.to_string());
-                }
-            }
+    for item in contract::read(contract_text).items {
+        match item {
+            Item::Agent(a) => agents.push(a.get_name().clone()),
+            Item::SuperAgent(sa) => superagents.push(sa.get_name().clone()),
+            Item::Instance(i) => instances.push(i.get_name().clone()),
         }
     }
-
     (agents, superagents, instances)
 }
 
@@ -502,14 +468,14 @@ pub fn ContractCard(
                     let pending = follow_view.with(|f| f.as_ref().and_then(|f| f.pending_err.clone()));
                     if let Some(pending) = pending {
                         view! {
-                            <div class="alert alert-danger py-1 px-2 mb-0" style="margin-left: 32px; font-size: 0.85em;">
+                            <div class="alert alert-danger py-1 px-2 mb-0" style="margin-left: 32px; font-size: 0.85em; white-space: pre-wrap;">
                                 <div><strong>"Server copy is invalid; showing the last good version."</strong></div>
                                 {pending}
                             </div>
                         }.into_any()
                     } else if !error.is_empty() {
                         view! {
-                            <div class="alert alert-danger py-1 px-2 mb-0" style="margin-left: 32px; font-size: 0.85em;">
+                            <div class="alert alert-danger py-1 px-2 mb-0" style="margin-left: 32px; font-size: 0.85em; white-space: pre-wrap;">
                                 {error}
                             </div>
                         }.into_any()
@@ -526,15 +492,41 @@ pub fn ContractCard(
 mod tests {
     use super::*;
 
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
-    fn extract_stops_at_a_syntax_error() {
+    fn names_are_listed_by_kind() {
+        let text = "kind: Agent\nname: a\n---\nkind: SuperAgent\nname: s\nagents: [a]\n---\n\
+                    kind: Instance\nname: i\nbase: a\n---\nkind: Agent\nname: b\n";
         assert_eq!(
-            extract_agents_and_superagents("kind: Agent\nname: [x\n"),
-            (vec![], vec![], vec![])
+            extract_agents_and_superagents(text),
+            (strings(&["a", "b"]), strings(&["s"]), strings(&["i"]))
         );
+    }
+
+    #[test]
+    fn a_component_lists_nothing() {
+        for text in [
+            "kind: Component\nname: c\n",
+            "kind: Collective\nname: c\n",
+            "name: c\n",
+        ] {
+            assert_eq!(
+                extract_agents_and_superagents(text),
+                (vec![], vec![], vec![]),
+                "{:?}",
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn a_good_document_beside_a_bad_one_is_listed() {
         assert_eq!(
-            extract_agents_and_superagents("kind: Agent\nname: a\n---\nkind: Agent\nname: [x\n"),
-            (vec!["a".to_string()], vec![], vec![])
+            extract_agents_and_superagents("kind: Component\nname: c\n---\nkind: Agent\nname: a\n"),
+            (strings(&["a"]), vec![], vec![])
         );
     }
 }

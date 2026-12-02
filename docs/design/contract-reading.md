@@ -152,7 +152,7 @@ impl Tracker {
 ```
 
 Adding a check means a variant, its sentence and its line in `problems()`.
-Once #18 and #20 are in, no caller names a check.
+Since #18 and #20, no caller names a check.
 
 Issue #4 lists four; the last was added by #23, and the fifth is decided
 here.
@@ -252,9 +252,67 @@ must fetch a broken file to show it and fix it. A file that cannot be read at
 all is logged as `Failed to load contract ID: …` and is in neither count:
 `GET` cannot serve it.
 
-## Left to the parts
+### 9. How the editor writes a problem (#20)
 
-- #20 decides how the editor writes a located problem.
+The editor writes what `reported()` gives, one problem per line, on the
+card, in its badge's tooltip and in the edit modal. It has no rule of its
+own: blank text, an empty document and the "at least one" sentence are all
+left to the reader. A failed push shows the server's sentence (decision 8),
+also one problem per line.
+
+- A problem with a place is `Line N, column M: MESSAGE`, where `MESSAGE` has
+  the place removed.
+- A reading problem with no place is `Document N: DETAIL`. `Document N` is
+  written only then.
+- A `check_items` problem is written as `check_items` wrote it. It names its
+  item itself.
+
+The edit modal's expanded error and its "server copy is invalid" block put
+the CLI's three-line pointer under a located problem:
+
+```
+Line 8, column 5: provides[0]: unknown field `bogus`, expected one of `name`, `comment`, `forSome`, `conditions`
+  |
+8 |     bogus: 1
+  |     ^
+```
+
+The card, the tooltip and the modal's one-line summary show the sentence
+without the pointer. The summary cuts a long first line by characters.
+
+For a problem with a whole document, such as a missing `kind`, serde_yaml
+gives the place the document's content starts: line 1, column 1 for text
+that begins with it. The editor writes that place, as the CLI does. The
+pointer is left out when the line is past the end of the text.
+
+A card's error is stored with it in the browser. On load every stored card
+is read again, so a card saved by an older build shows this build's verdict
+in this build's words. A parked server copy is judged as following judges
+it: one that now reads becomes the content, and so does a bad one when the
+stored content no longer reads. A card that was valid only by the editor's
+old blank rule (a no-break space alone) is now in error and, if it is not
+followed, holds back the graph until it is fixed or deleted.
+
+The graph and the card's names take the reader's items. Before, both read
+each document as a YAML value first, so they dropped an item the editor
+called valid when its name was not a string (`name: 5`, `name: null`), and
+dropped every document after one with a duplicate key. An item with such a
+name is now drawn and listed, under the name the reader gives it (`5`,
+`null`). The documents after a duplicate key are listed, and drawn when the
+card is valid.
+
+The strip's four new blocks (decision 4) have counted headings, as the loop
+blocks do, in the order of `problems()`:
+
+| Kind | One | More |
+|---|---|---|
+| `DanglingBase` | Instance base not found | N Instance bases not found |
+| `NonGroundWant` | Want names no one behavior | N wants name no one behavior |
+| `UnnamableVariable` | Variable can be anything | N variables can be anything |
+| `OverWorkLimit` | Behavior not resolved in full | N behaviors not resolved in full |
+
+The two loop blocks keep their headings, explanations and chains, and the
+"Mark: Bound values" option on the dependency chains.
 
 ## The order of the parts
 

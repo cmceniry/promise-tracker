@@ -12,10 +12,22 @@ use web_sys::{
 use super::contract_card::DiffStatus;
 use crate::models::{Contract, FollowState};
 use crate::utils::{
-    check_filename_diff, compare_contracts, compute_side_by_side_diff, fetch_server_contract,
-    generate_unique_random_filename, push_contract_to_server, validate_contract_content,
-    validate_filename, DiffLineType, SideBySideDiff,
+    check_filename_diff, compare_contracts, compute_side_by_side_diff, contract_error_detail,
+    fetch_server_contract, generate_unique_random_filename, push_contract_to_server,
+    validate_contract_content, validate_filename, DiffLineType, SideBySideDiff,
 };
+
+/// The first line of an error, cut to fit the collapsed error button: past
+/// 60 characters, the first 57 and "...". Cut by characters, so a name with
+/// accents or symbols in it is never split.
+fn summary_line(error: &str) -> String {
+    let first_line = error.lines().next().unwrap_or(error);
+    if first_line.chars().count() > 60 {
+        format!("{}...", first_line.chars().take(57).collect::<String>())
+    } else {
+        first_line.to_string()
+    }
+}
 
 /// Modal for editing contracts with diff view and push capability.
 #[component]
@@ -580,7 +592,7 @@ pub fn ContractEditModal(
                                         " The card and the graph keep the last good version, shown below."
                                     </div>
                                     <div style="white-space: pre-wrap; font-family: monospace; font-size: 0.9em; margin-bottom: 0.5rem;">
-                                        {p.err}
+                                        {contract_error_detail(&p.text)}
                                     </div>
                                     <label class="form-label">"Server copy (invalid)"</label>
                                     <textarea
@@ -674,7 +686,7 @@ pub fn ContractEditModal(
                         {move || {
                             if let Some(error) = push_error.get() {
                                 view! {
-                                    <div class="alert alert-danger" style="margin-bottom: 1rem;">
+                                    <div class="alert alert-danger" style="margin-bottom: 1rem; white-space: pre-wrap;">
                                         {error}
                                     </div>
                                 }.into_any()
@@ -723,13 +735,7 @@ pub fn ContractEditModal(
                                         <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
                                             {move || {
                                                 if let Some(error) = validation_error.get() {
-                                                    // Show first line or truncated error
-                                                    let first_line = error.lines().next().unwrap_or(&error);
-                                                    if first_line.len() > 60 {
-                                                        format!("{}...", &first_line[..57])
-                                                    } else {
-                                                        first_line.to_string()
-                                                    }
+                                                    summary_line(&error)
                                                 } else {
                                                     "Valid YAML".to_string()
                                                 }
@@ -741,7 +747,17 @@ pub fn ContractEditModal(
                                 // Collapsible full error view
                                 <Show when=move || show_error.get() && validation_error.get().is_some()>
                                     <div class="alert alert-danger" style="margin-top: 0.5rem; margin-bottom: 0; white-space: pre-wrap; font-family: monospace; font-size: 0.9em;">
-                                        {move || validation_error.get().unwrap_or_default()}
+                                        // The sentences again, with the pointer under a
+                                        // located one. The error stands when the text
+                                        // gives no detail of its own.
+                                        {move || {
+                                            let detail = contract_error_detail(&edited_content.get());
+                                            if detail.is_empty() {
+                                                validation_error.get().unwrap_or_default()
+                                            } else {
+                                                detail
+                                            }
+                                        }}
                                     </div>
                                 </Show>
                             </div>
@@ -906,5 +922,21 @@ fn DiffView(diff: SideBySideDiff) -> impl IntoView {
                 }).collect_view()}
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_summary_line_cuts_a_long_first_line_without_splitting_a_character() {
+        // 56 ASCII characters, then two-byte ones: byte 57 falls inside one.
+        let line = format!("{}{}", "a".repeat(56), "\u{e9}".repeat(10));
+        let error = format!("{}\nsecond line", line);
+        assert_eq!(summary_line(&error), format!("{}\u{e9}...", "a".repeat(56)));
+        assert_eq!(summary_line("short\nsecond"), "short");
+        let sixty = "\u{e9}".repeat(60);
+        assert_eq!(summary_line(&sixty), sixty);
     }
 }

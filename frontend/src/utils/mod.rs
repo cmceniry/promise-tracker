@@ -16,5 +16,6 @@ pub use download::download_html;
 pub use export::{escape_html, generated_at, html_document, slugify};
 pub use search::search_key;
 pub use validation::{
-    generate_unique_random_filename, validate_contract_content, validate_filename,
+    contract_error_detail, generate_unique_random_filename, validate_contract_content,
+    validate_filename,
 };

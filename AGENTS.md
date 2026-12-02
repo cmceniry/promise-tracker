@@ -143,6 +143,15 @@ just dev-leptos       # Run frontend dev server
 - Leptos 0.7 reactive framework
 - Browser localStorage for contract persistence
 - Key components: `contract_browser.rs`, `contract_edit_modal.rs`, `contract_grapher.rs`
+- Reads contract text only through `contract::read`. `utils/validation.rs`
+  writes what `reported()` gives, one problem per line:
+  `validate_contract_content` (`Line N, column M: MESSAGE`, or `Document N:
+  …` with no line; empty when valid) for the card and the modal, and
+  `contract_error_detail` (the same, with the pointer) for the modal's
+  expanded error. The graph and the card's names take the `items`. Stored
+  cards are read again on load
+- `cycle_banner.rs`: the strip above each view reads `Tracker::problems()`:
+  the two loop blocks, then a block for each other kind
 
 ### CLI (`cli/`)
 Commands: `agents`, `behavior`, `check-unsatisfied`, `provides` (alias

@@ -22,9 +22,12 @@ fn save_paths_to_storage(key: &str, paths: &[String]) {
     }
 }
 
-/// Load contracts from localStorage
+/// Load contracts from localStorage. Each is read again: its stored error is
+/// what the build that saved it said.
 fn load_contracts_from_storage() -> Vec<Contract> {
-    LocalStorage::get(CONTRACTS_STORAGE_KEY).unwrap_or_default()
+    let mut contracts: Vec<Contract> = LocalStorage::get(CONTRACTS_STORAGE_KEY).unwrap_or_default();
+    crate::follow::recheck_stored(&mut contracts);
+    contracts
 }
 
 /// Save contracts to localStorage

@@ -2,9 +2,9 @@ use gloo_storage::{LocalStorage, Storage};
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 use promise_tracker::components::Item;
+use promise_tracker::contract;
 use promise_tracker::fold::{FoldOptions, GroupSpec};
 use promise_tracker::Tracker;
-use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -25,22 +25,6 @@ use super::simulation_controls::SimulationControls;
 use super::trace_view::TraceView;
 
 const GROUPS_STORAGE_KEY: &str = "scratch_groups";
-
-/// The items of a contract that can be drawn: documents that are not an
-/// Item are skipped, and reading stops at the first YAML syntax error —
-/// after one, serde_yaml's document iterator yields that same error forever.
-fn graphable_items(content: &str) -> Vec<Item> {
-    let mut items = Vec::new();
-    for document in serde_yaml::Deserializer::from_str(content) {
-        let Ok(value) = serde_yaml::Value::deserialize(document) else {
-            break;
-        };
-        if let Ok(item) = Item::deserialize(value) {
-            items.push(item);
-        }
-    }
-    items
-}
 
 /// Build a Tracker from contract contents. `fold_collectives` chooses whether
 /// a SuperAgent stands as one agent or as its members.
@@ -67,7 +51,7 @@ fn build_tracker_from_contracts(
             }
         }
 
-        items.extend(graphable_items(&contract.content));
+        items.extend(contract::read(&contract.content).items);
     }
     tracker.add_items(items);
 
@@ -138,11 +122,11 @@ pub fn ContractGrapher(
             let sim_items: Vec<Item> = current
                 .iter()
                 .filter(|c| in_graph(c) && c.sims.contains(&sim))
-                .flat_map(|c| graphable_items(&c.content))
+                .flat_map(|c| contract::read(&c.content).items)
                 .collect();
             let all_items: Vec<Item> = current
                 .iter()
-                .flat_map(|c| graphable_items(&c.content))
+                .flat_map(|c| contract::read(&c.content).items)
                 .collect();
             let (_, content) = superagent_from(
                 &members,
@@ -721,28 +705,5 @@ pub fn ContractGrapher(
                 </Show>
             </div>
         </div>
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn graphable_items_stops_at_a_syntax_error() {
-        assert!(graphable_items("kind: Agent\nname: [x\n").is_empty());
-        let items = graphable_items("kind: Agent\nname: a\n---\nkind: Agent\nname: [x\n");
-        assert_eq!(items.len(), 1);
-    }
-
-    #[test]
-    fn graphable_items_skips_documents_that_are_not_items() {
-        let items = graphable_items(
-            "kind: Agent\nname: a\n---\nkind: Bogus\nname: b\n---\nkind: SuperAgent\nname: sa\n",
-        );
-        assert_eq!(
-            items.iter().map(Item::get_name).collect::<Vec<String>>(),
-            vec!["Agent/a", "SuperAgent/sa"]
-        );
     }
 }

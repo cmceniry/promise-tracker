@@ -564,6 +564,12 @@ mod tests {
                 problems: vec![(NotAnItem, 1, Some(1), Some(1), "missing field `kind`")],
             },
             Row {
+                name: "an item with no name",
+                text: "kind: Agent\n",
+                items: &[],
+                problems: vec![(NotAnItem, 1, Some(1), Some(1), "missing field `name`")],
+            },
+            Row {
                 name: "an unknown kind",
                 text: "kind: Component\nname: a\n",
                 items: &[],

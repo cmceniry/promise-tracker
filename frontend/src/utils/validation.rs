@@ -1,7 +1,5 @@
 use crate::models::Contract;
-use promise_tracker::components::Item;
-use promise_tracker::validate::check_items;
-use serde::Deserialize;
+use promise_tracker::contract::{self, Problem, ProblemKind};
 
 /// Validates a contract filename according to the rules:
 /// - Must only contain lowercase a-z, digits 0-9, forward slash (/)
@@ -104,43 +102,44 @@ pub fn generate_unique_random_filename(
     )
 }
 
-/// Validates a contract's YAML content against the contract schema
-/// Returns an error message if invalid, empty string if valid
-pub fn validate_contract_content(content: &str) -> String {
-    if content.trim().is_empty() {
-        return String::new(); // Empty content is valid (new contract)
-    }
-
-    let mut items = Vec::new();
-
-    for (idx, document) in serde_yaml::Deserializer::from_str(content).enumerate() {
-        match Item::deserialize(document) {
-            Ok(item) => {
-                items.push(item);
-            }
-            Err(e) => {
-                return format!("Document {}: {}", idx + 1, e);
-            }
+/// One problem as the editor writes it (`docs/design/contract-reading.md`
+/// decision 9): `Line N, column M: MESSAGE` where there is a place, else
+/// `Document N: DETAIL`. A semantic problem has no place and names its item
+/// itself, so it is written as `check_items` wrote it.
+fn sentence(problem: &Problem) -> String {
+    match (problem.line, problem.column) {
+        (Some(line), Some(column)) => {
+            format!("Line {}, column {}: {}", line, column, problem.message)
         }
+        _ if problem.kind == ProblemKind::Semantic => problem.detail.clone(),
+        _ => format!("Document {}: {}", problem.document, problem.detail),
     }
+}
 
-    if items.is_empty() {
-        return "Contract must contain at least one Agent, SuperAgent or Instance".to_string();
-    }
+/// The problems of a contract the editor shows (`Reading::reported`), one
+/// sentence per line; empty when the contract is valid. The card, its badge
+/// and the modal's summary show this.
+pub fn validate_contract_content(content: &str) -> String {
+    contract::read(content)
+        .reported()
+        .into_iter()
+        .map(sentence)
+        .collect::<Vec<String>>()
+        .join("\n")
+}
 
-    // Shape is right; now check what only makes sense once it is read as a
-    // contract — malformed patterns, unbindable conditions, `forSome`
-    // rules.
-    let problems = check_items(&items);
-    if !problems.is_empty() {
-        return problems
-            .iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<String>>()
-            .join("\n");
-    }
-
-    String::new()
+/// The same problems with the pointer under each located one, for the
+/// modal's expanded error and the invalid server copy.
+pub fn contract_error_detail(content: &str) -> String {
+    contract::read(content)
+        .reported()
+        .into_iter()
+        .map(|p| match (&p.snippet, p.line, p.column) {
+            (Some(snippet), Some(_), Some(_)) => format!("{}\n{}", sentence(p), snippet),
+            _ => sentence(p),
+        })
+        .collect::<Vec<String>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -174,27 +173,105 @@ mod tests {
         assert!(validate_filename("a/.b/c.yaml").is_some());
     }
 
+    const BOGUS: &str = "kind: Agent\nname: a\nprovides:\n  - name: http\n    bogus: 1\n";
+
     #[test]
-    fn test_validate_contract_content_valid_agent() {
-        let content = "kind: Agent\nname: test";
-        assert!(validate_contract_content(content).is_empty());
+    fn a_located_problem_names_its_line_and_column() {
+        assert_eq!(
+            validate_contract_content(BOGUS),
+            "Line 5, column 5: provides[0]: unknown field `bogus`, \
+             expected one of `name`, `comment`, `forSome`, `conditions`"
+        );
     }
 
     #[test]
-    fn test_validate_contract_content_invalid_kind() {
-        let content = "kind: InvalidType\nname: test";
-        assert!(!validate_contract_content(content).is_empty());
+    fn the_line_comes_before_the_column() {
+        let text = "kind: Agent\nname: db\n---\nkind: Agent\nname: web\nprovides:\n  - name: http\n    bogus: 1\n";
+        assert!(
+            validate_contract_content(text).starts_with("Line 8, column 5: provides[0]: "),
+            "{}",
+            validate_contract_content(text)
+        );
     }
 
     #[test]
-    fn test_validate_contract_content_unknown_field() {
-        let content = "kind: Agent\nname: test\nunknownField: value";
-        assert!(!validate_contract_content(content).is_empty());
+    fn a_reading_problem_is_written_without_the_check_items_problems() {
+        // The first document has a check_items problem, the second is not an
+        // item: only the second is written.
+        let text =
+            "kind: Agent\nname: a\nprovides:\n  - name: \"{{x\"\n---\nkind: Component\nname: c\n";
+        let sentence = validate_contract_content(text);
+        assert!(
+            sentence.starts_with("Line 6, column 7: kind: unknown variant"),
+            "{}",
+            sentence
+        );
+        assert_eq!(sentence.lines().count(), 1, "{}", sentence);
+        assert!(!contract_error_detail(text).contains("{{x"));
     }
 
     #[test]
-    fn test_validate_contract_content_missing_name() {
-        let content = "kind: Agent";
-        assert!(!validate_contract_content(content).is_empty());
+    fn a_problem_with_no_line_names_its_document() {
+        let problem = Problem {
+            kind: ProblemKind::NotAnItem,
+            document: 2,
+            line: None,
+            column: None,
+            message: "recursion limit exceeded".to_string(),
+            detail: "recursion limit exceeded".to_string(),
+            snippet: None,
+        };
+        assert_eq!(sentence(&problem), "Document 2: recursion limit exceeded");
+        let semantic = Problem {
+            kind: ProblemKind::Semantic,
+            message: "Agent/a provides[0]: bad".to_string(),
+            detail: "Agent/a provides[0]: bad".to_string(),
+            ..problem
+        };
+        assert_eq!(sentence(&semantic), "Agent/a provides[0]: bad");
+    }
+
+    #[test]
+    fn check_items_problems_are_one_per_line() {
+        let text = "kind: Agent\nname: a\nprovides:\n  - name: \"{{x\"\n  - name: \"{{y\"\n";
+        let expected = "Agent/a provides[0]: `{{x`: `{{` with no closing `}}`\n\
+                        Agent/a provides[1]: `{{y`: `{{` with no closing `}}`";
+        assert_eq!(validate_contract_content(text), expected);
+        assert_eq!(contract_error_detail(text), expected);
+    }
+
+    #[test]
+    fn text_with_no_items_is_valid() {
+        for text in [
+            "",
+            "  \n",
+            "# a comment\n",
+            "---\n",
+            "kind: Agent\nname: a\n---\n",
+            "~\n",
+        ] {
+            assert_eq!(validate_contract_content(text), "", "{:?}", text);
+            assert_eq!(contract_error_detail(text), "", "{:?}", text);
+        }
+    }
+
+    #[test]
+    fn the_detail_carries_the_pointer_and_the_sentence_does_not() {
+        let sentence = validate_contract_content(BOGUS);
+        assert_eq!(sentence.lines().count(), 1, "{}", sentence);
+        assert_eq!(
+            contract_error_detail(BOGUS),
+            format!("{}\n  |\n5 |     bogus: 1\n  |     ^", sentence)
+        );
+    }
+
+    #[test]
+    fn only_the_first_reading_problem_is_written() {
+        let text = "name: a\n---\nkind: Agent\nname: b\n---\n- c\n";
+        assert_eq!(
+            validate_contract_content(text),
+            "Line 1, column 1: missing field `kind`"
+        );
+        assert_eq!(contract_error_detail(text).lines().count(), 4);
     }
 }

@@ -510,6 +510,19 @@ pub fn exclusions_under<'a>(exclusions: &'a [String], dir: &str) -> Vec<&'a str>
         .collect()
 }
 
+/// Read again every card as it was stored. A stored error is what the build
+/// that saved it said, in its words and by its rules; the card shows what
+/// this build says. A parked server copy is judged again too: one that now
+/// reads becomes the content.
+pub fn recheck_stored(contracts: &mut [Contract]) {
+    for contract in contracts {
+        contract.err = validate_contract_content(&contract.content);
+        if let Some(pending) = contract.pending.take() {
+            apply_server_text(contract, &pending.text, ApplyMode::Follow);
+        }
+    }
+}
+
 /// Whether a card's content goes into the graph. A followed card is in when
 /// it has a good version (its last good content); a broken one is left out.
 pub fn in_graph(contract: &Contract) -> bool {
@@ -636,6 +649,60 @@ mod tests {
             follow,
             pending: None,
         }
+    }
+
+    #[test]
+    fn a_stored_error_is_judged_again() {
+        // What an older build stored: an error for text that is valid now,
+        // none for text that is not, and an error in the old words.
+        let mut now_valid = card("1", None, FollowState::Off, "kind: Agent\nname: a\n---\n");
+        now_valid.err = "Document 2: missing field `kind`".to_string();
+        let mut now_bad = card("2", None, FollowState::Off, BAD2);
+        now_bad.err = String::new();
+        let mut old_words = card("3", None, FollowState::Off, BAD);
+        old_words.err = "Document 1: something at line 1 column 7".to_string();
+        let mut cards = vec![now_valid, now_bad, old_words];
+        recheck_stored(&mut cards);
+        assert_eq!(cards[0].err, "");
+        assert!(in_graph(&cards[0]));
+        assert_eq!(cards[1].err, validate_contract_content(BAD2));
+        assert!(!cards[1].err.is_empty());
+        assert_eq!(cards[2].err, validate_contract_content(BAD));
+        assert!(
+            cards[2].err.starts_with("Line 1, column 7: "),
+            "{}",
+            cards[2].err
+        );
+    }
+
+    #[test]
+    fn a_stored_server_copy_is_judged_again() {
+        // Still bad: it stays parked, with the error in this build's words.
+        let mut kept = card("1", Some("a.yaml"), FollowState::Direct, GOOD);
+        kept.pending = Some(PendingServerCopy {
+            text: BAD.to_string(),
+            err: "old words".to_string(),
+        });
+        // Valid now: it becomes the content.
+        let now_valid = "kind: Agent\nname: b\n---\n";
+        let mut taken = card("2", Some("b.yaml"), FollowState::Direct, GOOD);
+        taken.pending = Some(PendingServerCopy {
+            text: now_valid.to_string(),
+            err: "Document 2: missing field `kind`".to_string(),
+        });
+        let mut cards = vec![kept, taken];
+        recheck_stored(&mut cards);
+        assert_eq!(cards[0].content, GOOD);
+        assert_eq!(
+            cards[0].pending,
+            Some(PendingServerCopy {
+                text: BAD.to_string(),
+                err: validate_contract_content(BAD),
+            })
+        );
+        assert_eq!(cards[1].content, now_valid);
+        assert_eq!(cards[1].err, "");
+        assert_eq!(cards[1].pending, None);
     }
 
     #[test]
