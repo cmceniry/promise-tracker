@@ -74,14 +74,11 @@ async fn main() -> anyhow::Result<()> {
                 }
                 Err(e) => {
                     invalid_count += 1;
-                    warn!(
-                        "Contract {} is invalid and will not be served: {}",
-                        contract_id, e
-                    );
+                    warn!("Contract {} is invalid: {}", contract_id, e);
                 }
             },
             Err(e) => {
-                invalid_count += 1;
+                // Not counted: a file that cannot be read cannot be served.
                 warn!("Failed to load contract {}: {}", contract_id, e);
             }
         }
@@ -89,12 +86,16 @@ async fn main() -> anyhow::Result<()> {
 
     if invalid_count > 0 {
         warn!(
-            "Found {} invalid contract(s) that will not be served",
+            "Found {} invalid contract(s); they are served as they are",
             invalid_count
         );
     }
 
-    info!("Serving {} valid contract(s)", valid_count);
+    info!(
+        "Serving {} contract(s), {} valid",
+        valid_count + invalid_count,
+        valid_count
+    );
 
     // Create app state
     let app_state = AppState::new(storage, cli.dev, cli.dev_server_url.clone())?;

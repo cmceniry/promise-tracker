@@ -208,11 +208,52 @@ Nothing in the repository uses `wpt`, and nothing outside it is known to.
 the Dockerfile line, the devcontainer's `wasm-pack` install and the mentions
 in `AGENTS.md` and the design docs. The readers to keep in step are five.
 
+### 8. What the server answers (#19)
+
+`PUT /contracts/{path}` reads the text with `contract::read` and refuses it
+when there is any problem. It reports what `reported()` gives. The answer
+takes one of three forms, chosen by `Accept`:
+
+- HTML when it names `text/html`. This is checked first, as before.
+- JSON when it names `application/json`.
+- Plain text otherwise.
+
+The plain and HTML answers keep their form and their sentences. Only the
+rule of decision 1 changes what is rejected. The sentence is
+`Validation error: YAML parsing error: DETAIL` for a reading problem, where
+`DETAIL` is serde_yaml's own text, with its `at line N column M` wherever
+serde_yaml wrote one. For `check_items` problems it is
+`Validation error: Invalid content: DETAIL`, one `DETAIL` per line, each as
+`check_items` wrote it.
+
+In JSON every error is an object whose `error` is the plain sentence. That
+covers bad UTF-8 (400), a failed save (500) and a refusal (400). A refusal
+adds `problems`, in the order of `reported()`; `line` and `column` are null
+where there is no place, and `message` has the place removed:
+
+```json
+{"error": "Validation error: YAML parsing error: provides[0]: unknown field `bogus`, … at line 5 column 5",
+ "problems": [{"kind": "not-an-item", "document": 1, "line": 5, "column": 5,
+               "message": "provides[0]: unknown field `bogus`, …"}]}
+```
+
+`kind` is `syntax`, `not-an-item` or `semantic`. A save that works answers
+plain text, even when JSON is asked for.
+
+The editor asks for JSON when it pushes a contract. On a failure it shows
+the server's `error`, else the body's text, else the status line.
+
+At startup the server reads every contract and logs each invalid one as
+`Contract ID is invalid: SENTENCE`, then
+`Found N invalid contract(s); they are served as they are` when there are
+any, and `Serving N contract(s), M valid`. The old log said invalid contracts
+would not be served, but `GET` always served them. It still does: the editor
+must fetch a broken file to show it and fix it. A file that cannot be read at
+all is logged as `Failed to load contract ID: …` and is in neither count:
+`GET` cannot serve it.
+
 ## Left to the parts
 
-- #19 decides whether a rejected `PUT` carries the line and column apart
-  from the message, whether the editor shows the server's message, and what
-  the startup pass says about a contract `GET` serves anyway.
 - #20 decides how the editor writes a located problem.
 
 ## The order of the parts

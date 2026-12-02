@@ -8,7 +8,6 @@ promise_tracker = { path = "../" }
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
-serde_yaml = "0.9"
 tower-http = { version = "0.5", features = ["cors"] }
 anyhow = "1.0"
 tracing = "0.1"

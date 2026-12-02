@@ -16,7 +16,7 @@ use tower_http::cors::CorsLayer;
 
 use crate::static_files::serve_static_or_proxy;
 use crate::storage::{DirectoryEntry, EntryType, Storage};
-use crate::validation::validate_contract;
+use crate::validation::{validate_contract, ReportedProblem};
 use crate::watch::{FollowSet, WatchManager};
 
 /// Application state containing the storage
@@ -59,6 +59,70 @@ fn prefers_html(headers: &HeaderMap) -> bool {
         }
     }
     false
+}
+
+/// The form of a `PUT /contracts/{path}` response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseForm {
+    Html,
+    Json,
+    Plain,
+}
+
+/// HTML when Accept names `text/html` (it wins), else JSON when it names
+/// `application/json`, else plain text.
+fn response_form(headers: &HeaderMap) -> ResponseForm {
+    if prefers_html(headers) {
+        return ResponseForm::Html;
+    }
+    let wants_json = headers
+        .get(header::ACCEPT)
+        .and_then(|accept| accept.to_str().ok())
+        .map(|accept| accept.to_lowercase().contains("application/json"))
+        .unwrap_or(false);
+    if wants_json {
+        ResponseForm::Json
+    } else {
+        ResponseForm::Plain
+    }
+}
+
+/// The JSON body of a `PUT` error: the sentence the plain body carries, and
+/// for a validation rejection the problems.
+#[derive(Debug, serde::Serialize)]
+struct JsonError {
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problems: Option<Vec<ReportedProblem>>,
+}
+
+/// A `PUT` error response in the form asked for.
+fn put_error(
+    form: ResponseForm,
+    status: StatusCode,
+    message: String,
+    problems: Option<Vec<ReportedProblem>>,
+) -> Response {
+    let (content_type, body) = match form {
+        ResponseForm::Html => (
+            "text/html; charset=utf-8",
+            render_error_html(status, &message),
+        ),
+        ResponseForm::Json => (
+            "application/json",
+            serde_json::to_string(&JsonError {
+                error: message,
+                problems,
+            })
+            .unwrap(),
+        ),
+        ResponseForm::Plain => ("text/plain", message),
+    };
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(body))
+        .unwrap()
 }
 
 /// Render directory listing as HTML
@@ -457,27 +521,14 @@ async fn put_contract(
         .map(|decoded| decoded.to_string())
         .unwrap_or(contract_id);
 
-    let wants_html = prefers_html(&headers);
+    let form = response_form(&headers);
 
     // Parse the request body as string
     let content = match String::from_utf8(body.to_vec()) {
         Ok(content) => content,
         Err(e) => {
             let error_msg = format!("Invalid UTF-8 in request body: {}", e);
-            if wants_html {
-                let html = render_error_html(StatusCode::BAD_REQUEST, &error_msg);
-                return Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                    .body(Body::from(html))
-                    .unwrap();
-            } else {
-                return Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .header(header::CONTENT_TYPE, "text/plain")
-                    .body(Body::from(error_msg))
-                    .unwrap();
-            }
+            return put_error(form, StatusCode::BAD_REQUEST, error_msg, None);
         }
     };
 
@@ -488,7 +539,9 @@ async fn put_contract(
             let mut storage = state.storage.write().await;
             match storage.save_contract(&contract_id, &content) {
                 Ok(_) => {
-                    if wants_html {
+                    // A success is plain text unless HTML is asked for,
+                    // whatever else Accept names.
+                    if form == ResponseForm::Html {
                         let html = render_error_html(StatusCode::OK, "Contract saved successfully");
                         Response::builder()
                             .status(StatusCode::OK)
@@ -505,39 +558,272 @@ async fn put_contract(
                 }
                 Err(e) => {
                     let error_msg = format!("Failed to save contract: {}", e);
-                    if wants_html {
-                        let html = render_error_html(StatusCode::INTERNAL_SERVER_ERROR, &error_msg);
-                        Response::builder()
-                            .status(StatusCode::INTERNAL_SERVER_ERROR)
-                            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                            .body(Body::from(html))
-                            .unwrap()
-                    } else {
-                        Response::builder()
-                            .status(StatusCode::INTERNAL_SERVER_ERROR)
-                            .header(header::CONTENT_TYPE, "text/plain")
-                            .body(Body::from(error_msg))
-                            .unwrap()
-                    }
+                    put_error(form, StatusCode::INTERNAL_SERVER_ERROR, error_msg, None)
                 }
             }
         }
-        Err(e) => {
-            let error_msg = format!("Validation error: {}", e);
-            if wants_html {
-                let html = render_error_html(StatusCode::BAD_REQUEST, &error_msg);
-                Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                    .body(Body::from(html))
-                    .unwrap()
-            } else {
-                Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .header(header::CONTENT_TYPE, "text/plain")
-                    .body(Body::from(error_msg))
-                    .unwrap()
-            }
+        Err(rejection) => {
+            let error_msg = format!("Validation error: {}", rejection);
+            put_error(
+                form,
+                StatusCode::BAD_REQUEST,
+                error_msg,
+                Some(rejection.problems()),
+            )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn accept(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    async fn parts(response: Response) -> (StatusCode, String, String) {
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            content_type,
+            String::from_utf8(bytes.to_vec()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_form_follows_accept() {
+        assert_eq!(response_form(&HeaderMap::new()), ResponseForm::Plain);
+        assert_eq!(response_form(&accept("text/plain")), ResponseForm::Plain);
+        assert_eq!(response_form(&accept("*/*")), ResponseForm::Plain);
+        assert_eq!(response_form(&accept("text/html")), ResponseForm::Html);
+        assert_eq!(
+            response_form(&accept("application/json")),
+            ResponseForm::Json
+        );
+        assert_eq!(
+            response_form(&accept("Application/JSON")),
+            ResponseForm::Json
+        );
+        assert_eq!(
+            response_form(&accept("application/json, text/html;q=0.1")),
+            ResponseForm::Html
+        );
+        assert_eq!(
+            response_form(&accept("text/html,application/xhtml+xml,application/json")),
+            ResponseForm::Html
+        );
+    }
+
+    #[tokio::test]
+    async fn a_json_error_carries_the_plain_sentence() {
+        let (status, content_type, body) = parts(put_error(
+            ResponseForm::Json,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to save contract: disk full".to_string(),
+            None,
+        ))
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(content_type, "application/json");
+        assert_eq!(body, r#"{"error":"Failed to save contract: disk full"}"#);
+    }
+
+    #[tokio::test]
+    async fn a_json_rejection_carries_its_problems() {
+        let content = "kind: Agent\nname: a\n---\nkind: Agent\nname: b\nprovides:\n  - name: s\n    bogus: 1\n";
+        let rejection = validate_contract(content).unwrap_err();
+        let problem = &rejection.problems()[0];
+        let sentence = format!("Validation error: {}", rejection);
+
+        let (status, content_type, body) = parts(put_error(
+            ResponseForm::Json,
+            StatusCode::BAD_REQUEST,
+            sentence.clone(),
+            Some(rejection.problems()),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(content_type, "application/json");
+        let expected = format!(
+            r#"{{"error":{},"problems":[{{"kind":"not-an-item","document":2,"line":{},"column":{},"message":{}}}]}}"#,
+            serde_json::to_string(&sentence).unwrap(),
+            problem.line.unwrap(),
+            problem.column.unwrap(),
+            serde_json::to_string(&problem.message).unwrap(),
+        );
+        assert_eq!(body, expected);
+
+        let semantic =
+            validate_contract("kind: Agent\nname: a\nprovides:\n  - name: \"{{?svc}} is up\"\n")
+                .unwrap_err();
+        let (_, _, body) = parts(put_error(
+            ResponseForm::Json,
+            StatusCode::BAD_REQUEST,
+            format!("Validation error: {}", semantic),
+            Some(semantic.problems()),
+        ))
+        .await;
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["problems"][0]["kind"], "semantic");
+        assert_eq!(value["problems"][0]["document"], 1);
+        assert!(value["problems"][0]["line"].is_null());
+        assert!(value["problems"][0]["column"].is_null());
+    }
+
+    #[tokio::test]
+    async fn plain_and_html_errors_are_unchanged() {
+        let message = "Validation error: YAML parsing error: x".to_string();
+        let (status, content_type, body) = parts(put_error(
+            ResponseForm::Plain,
+            StatusCode::BAD_REQUEST,
+            message.clone(),
+            Some(vec![]),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(content_type, "text/plain");
+        assert_eq!(body, message);
+
+        let (status, content_type, body) = parts(put_error(
+            ResponseForm::Html,
+            StatusCode::BAD_REQUEST,
+            message.clone(),
+            Some(vec![]),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(content_type, "text/html; charset=utf-8");
+        assert_eq!(body, render_error_html(StatusCode::BAD_REQUEST, &message));
+    }
+
+    /// A base dir of its own for one test, removed when the test ends.
+    struct BaseDir(std::path::PathBuf);
+
+    impl BaseDir {
+        fn new(test: &str) -> BaseDir {
+            let path = std::env::temp_dir().join(format!("pt-put-{}-{}", std::process::id(), test));
+            std::fs::create_dir_all(&path).unwrap();
+            BaseDir(path)
+        }
+    }
+
+    impl Drop for BaseDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// What `PUT /contracts/{path}` answers over `dir`.
+    async fn put(
+        dir: &BaseDir,
+        path: &str,
+        headers: HeaderMap,
+        body: &[u8],
+    ) -> (StatusCode, String, String) {
+        let state = AppState::new(Storage::new(&dir.0).unwrap(), false, String::new()).unwrap();
+        let response = put_contract(
+            State(state),
+            Path(path.to_string()),
+            headers,
+            axum::body::Bytes::copy_from_slice(body),
+        )
+        .await
+        .into_response();
+        parts(response).await
+    }
+
+    const UNREADABLE: &str = "kind: Agent\nname: [x\n";
+
+    #[tokio::test]
+    async fn put_saves_text_that_reads_and_answers_in_plain_text() {
+        let dir = BaseDir::new("saves");
+        for (path, text) in [("a.yaml", "kind: Agent\nname: a\n"), ("empty.yaml", "")] {
+            let (status, content_type, body) =
+                put(&dir, path, accept("application/json"), text.as_bytes()).await;
+            assert_eq!(status, StatusCode::OK, "{}", body);
+            assert_eq!(content_type, "text/plain");
+            assert_eq!(body, "Contract saved successfully");
+            assert_eq!(std::fs::read_to_string(dir.0.join(path)).unwrap(), text);
+        }
+    }
+
+    #[tokio::test]
+    async fn put_rejects_text_that_does_not_read_and_saves_nothing() {
+        let dir = BaseDir::new("rejects");
+        let (status, content_type, plain) =
+            put(&dir, "a.yaml", HeaderMap::new(), UNREADABLE.as_bytes()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(content_type, "text/plain");
+        assert!(
+            plain.starts_with("Validation error: YAML parsing error: "),
+            "{}",
+            plain
+        );
+
+        let (status, content_type, body) = put(
+            &dir,
+            "a.yaml",
+            accept("application/json"),
+            UNREADABLE.as_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(content_type, "application/json");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["error"], plain.as_str());
+        assert_eq!(value["problems"].as_array().unwrap().len(), 1);
+        assert_eq!(value["problems"][0]["kind"], "syntax");
+
+        let (status, content_type, _) =
+            put(&dir, "a.yaml", accept("text/html"), UNREADABLE.as_bytes()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(content_type, "text/html; charset=utf-8");
+
+        assert!(!dir.0.join("a.yaml").exists());
+    }
+
+    #[tokio::test]
+    async fn put_errors_that_are_not_validation_carry_no_problems() {
+        let dir = BaseDir::new("others");
+        let (status, content_type, body) =
+            put(&dir, "a.yaml", accept("application/json"), &[0xff, 0xfe]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(content_type, "application/json");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let error = value["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("Invalid UTF-8 in request body: "),
+            "{}",
+            error
+        );
+        assert!(value.get("problems").is_none(), "{}", body);
+
+        let (status, content_type, body) = put(
+            &dir,
+            ".hidden.yaml",
+            accept("application/json"),
+            b"kind: Agent\nname: a\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(content_type, "application/json");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let error = value["error"].as_str().unwrap();
+        assert!(error.starts_with("Failed to save contract: "), "{}", error);
+        assert!(value.get("problems").is_none(), "{}", body);
     }
 }

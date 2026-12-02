@@ -119,7 +119,12 @@ just dev-leptos       # Run frontend dev server
 - REST endpoints (served at the root, not under `/api`):
   - `GET /contracts` - list the base directory (JSON, or HTML for browsers)
   - `GET /contracts/{path}` - a contract's YAML, or a subdirectory listing
-  - `PUT /contracts/{path}` - validate and save a contract
+  - `PUT /contracts/{path}` - read (`contract::read`) and save a contract.
+    Answers HTML if `Accept` names `text/html`, else JSON if it names
+    `application/json`, else plain text. A JSON error is
+    `{"error": "<the plain sentence>"}`, plus `problems` (kind, document,
+    line, column, message) for a refused contract
+    (`docs/design/contract-reading.md` §8)
   - `GET /events?file=<path>&file=<path>&dir=<path>` - Server-Sent Events for
     followed contracts (`file`/`dir` repeatable; paths relative to
     `--base-dir`, `/`-separated, no `..`/`.`/dot-names; `dir=` alone follows
