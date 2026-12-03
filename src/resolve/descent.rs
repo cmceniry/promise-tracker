@@ -119,10 +119,7 @@ impl crate::Tracker {
             return (refused(goal), None);
         }
         // A promise that depends on itself, however far around, keeps nothing.
-        if let Some(at) = state.in_progress.iter().position(|g| g == goal) {
-            state
-                .loops
-                .insert(rotate_to_first(&state.in_progress[at..]));
+        if state.closes_loop(goal) {
             return (Resolution::new(goal).with_gap(Gap::Loop), None);
         }
         let depth = state.in_progress.len();
@@ -144,7 +141,7 @@ impl crate::Tracker {
             return (known.answer.clone(), Some(known.height));
         }
 
-        state.in_progress.push(goal.to_string());
+        state.in_progress.push(InProgress::goal(goal));
         let mut r = Resolution::new(goal);
         let mut height = Some(0);
         // Some promise's answer is uncertain because of the cap.
@@ -277,19 +274,45 @@ pub(super) fn deepest(a: Option<usize>, b: Option<usize>) -> Option<usize> {
 /// A `DescentState::default()` has a memo of its own, empty.
 #[derive(Default)]
 pub(super) struct DescentState {
-    /// The goals (and gathered rows, by pattern text) on the way down to the
-    /// one being resolved, outermost first.
-    pub(super) in_progress: Vec<String>,
+    /// The goals and gathered rows on the way down to the one being
+    /// resolved, outermost first.
+    pub(super) in_progress: Vec<InProgress>,
     /// What earlier answers settled.
     pub(super) memo: Memo,
-    /// Every loop met at a cycle guard, each rotated to its first name in sort
-    /// order ([`rotate_to_first`]), so each is held once.
+    /// Every loop met at a cycle guard, as the texts on it, each rotated to
+    /// its smallest rotation ([`rotate_to_first`]), so each is held once.
     pub(super) loops: BTreeSet<Vec<String>>,
     /// The descents finished in this question whose answer was not stored
     /// (counted towards [`MAX_QUESTION_WORK`]).
     pub(super) work: usize,
     /// Some descent of this question was refused: the work ran out.
     pub(super) ran_out: bool,
+}
+
+/// One goal or gathered row being resolved: the text it is shown by, and
+/// the question it is, which is what the cycle guard compares. A goal's key
+/// is its text. A gathered row's is its memo key (`gathered_key`: its text
+/// and the parts filled in, apart from every goal), so two rows that only
+/// read the same are two questions and neither stops the other.
+pub(super) struct InProgress {
+    text: String,
+    key: String,
+}
+
+impl InProgress {
+    pub(super) fn goal(goal: &str) -> InProgress {
+        InProgress {
+            text: goal.to_string(),
+            key: goal.to_string(),
+        }
+    }
+
+    pub(super) fn row(text: &str, key: &str) -> InProgress {
+        InProgress {
+            text: text.to_string(),
+            key: key.to_string(),
+        }
+    }
 }
 
 /// Every answer that stands on its own, kept for as long as the working
@@ -392,6 +415,21 @@ impl std::fmt::Debug for SharedMemo {
 }
 
 impl DescentState {
+    /// The cycle guard: is the question `key` (a goal's text, a gathered
+    /// row's memo key) already in progress? If so the loop it closes is
+    /// recorded: the texts from that entry to the top of the stack.
+    pub(super) fn closes_loop(&mut self, key: &str) -> bool {
+        let Some(at) = self.in_progress.iter().position(|e| e.key == key) else {
+            return false;
+        };
+        let texts: Vec<String> = self.in_progress[at..]
+            .iter()
+            .map(|e| e.text.clone())
+            .collect();
+        self.loops.insert(rotate_to_first(&texts));
+        true
+    }
+
     /// Is the question out of work? Asked on the way into a descent (a goal
     /// or a gathered row), first; a yes is remembered (`ran_out`), and the
     /// descent is refused.
@@ -431,20 +469,17 @@ impl DescentState {
     }
 }
 
-/// One loop rotated to begin at its first name in sort order, so the same loop
-/// entered at two different points comes out as one answer.
+/// One loop rotated to its smallest rotation, the whole lists compared, so
+/// the same loop entered at two different points comes out as one answer.
+/// With no name repeated that begins at its first name in sort order; a
+/// name can come twice (two gathered rows that read the same), and then the
+/// names after it decide.
 pub(crate) fn rotate_to_first(loop_goals: &[String]) -> Vec<String> {
-    let start = loop_goals
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| a.cmp(b))
-        .map(|(i, _)| i)
+    let from = |start: usize| loop_goals[start..].iter().chain(loop_goals[..start].iter());
+    let start = (0..loop_goals.len())
+        .min_by(|a, b| from(*a).cmp(from(*b)))
         .unwrap_or(0);
-    loop_goals[start..]
-        .iter()
-        .chain(loop_goals[..start].iter())
-        .cloned()
-        .collect()
+    from(start).cloned().collect()
 }
 
 #[cfg(test)]
@@ -1172,8 +1207,9 @@ provides:
     #[test]
     fn a_row_nothing_names_met_again_on_its_own_text_is_unfound() {
         // `by-self`'s row names `web/prod reads R1` (through `{{!self}}`),
-        // which needs `by-hand`, whose row has the same text: the guard
-        // stops it, but written out by hand it names nothing, wherever met.
+        // which needs `by-hand`, whose row has the same text: another
+        // question, so not stopped, and written out by hand it names
+        // nothing, wherever met.
         let t = crate::test_contracts::load(BY_SELF_AND_BY_HAND);
         let unfound = Some(Gap::Unfound {
             variables: vec!["env".into()],
@@ -1189,6 +1225,256 @@ provides:
             gap_of(&t.resolved().goal("by-hand"), "web/{{env}} reads R1"),
             unfound
         );
+    }
+
+    // --- A row is stopped only by the same question (issue #24) ---------
+
+    /// Issue #24's example. The row `web/{{env}} reads R1` is asked two
+    /// ways: with `web` filled in through `{{!self}}` (`by-self`), which
+    /// names `web/prod reads R1` and `web/dev reads R1`, and written out by
+    /// hand (`by-hand`), which names only `web/dev reads R1`. No loop:
+    /// `web/dev reads R1` needs something nobody promises.
+    const SAME_TEXT_TWO_QUESTIONS: &str = r#"kind: Agent
+name: web
+provides:
+  - name: by-self
+    forSome: [env]
+    conditions: ["{{!self}}/{{env}} reads R1"]
+  - name: by-hand
+    forSome: [env]
+    conditions: ["web/{{env}} reads R1"]
+---
+kind: Agent
+name: P
+provides:
+  - name: "{{who}}/prod reads R1"
+    conditions: [by-hand]
+  - name: "web/dev reads R1"
+    conditions: [nothing-here]
+"#;
+
+    /// The same, but `web/dev reads R1` needs `by-self`: a loop through
+    /// both rows, `by-self` → the row filled in → `web/prod reads R1` →
+    /// `by-hand` → the row written by hand → `web/dev reads R1` →
+    /// `by-self`. The row filled in also names `web/dev reads R1` itself,
+    /// which is a second, shorter loop.
+    const A_LOOP_THROUGH_BOTH_ROWS: &str = r#"kind: Agent
+name: web
+provides:
+  - name: by-self
+    forSome: [env]
+    conditions: ["{{!self}}/{{env}} reads R1"]
+  - name: by-hand
+    forSome: [env]
+    conditions: ["web/{{env}} reads R1"]
+---
+kind: Agent
+name: P
+provides:
+  - name: "{{who}}/prod reads R1"
+    conditions: [by-hand]
+  - name: "web/dev reads R1"
+    conditions: [by-self]
+"#;
+
+    const THE_ROW: &str = "web/{{env}} reads R1";
+
+    /// Every resolution in `r` named `name`, outermost first.
+    fn named<'a>(r: &'a Resolution, name: &str) -> Vec<&'a Resolution> {
+        fn walk<'a>(r: &'a Resolution, name: &str, out: &mut Vec<&'a Resolution>) {
+            if r.get_behavior_name() == name {
+                out.push(r);
+            }
+            for offer in r
+                .get_satisfying_offers()
+                .iter()
+                .chain(r.get_unsatisfying_offers())
+            {
+                for condition in offer.get_resolved_conditions() {
+                    walk(condition, name, out);
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(r, name, &mut out);
+        out
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn a_row_is_not_stopped_by_another_that_only_reads_the_same() {
+        let load = || crate::test_contracts::load(SAME_TEXT_TWO_QUESTIONS);
+        let cold = load().resolved().goal("by-self");
+        let t = load();
+        t.resolved().goal("by-hand");
+        let after = t.resolved().goal("by-self");
+        assert_eq!(after, cold);
+        assert_eq!(
+            serde_json::to_string(&after).unwrap(),
+            serde_json::to_string(&cold).unwrap()
+        );
+        assert_eq!(gaps(&after), gaps(&cold));
+
+        // Under `by-self`: its own row, and below `web/prod reads R1` and
+        // `by-hand`, the row written by hand, with the one offer it has
+        // asked on its own.
+        for by_self in [&cold, &after] {
+            let rows = named(by_self, THE_ROW);
+            assert_eq!(rows.len(), 2);
+            let by_hand = rows[1];
+            assert_eq!(by_hand.gap(), None);
+            assert!(by_hand.get_satisfying_offers().is_empty());
+            let offers = by_hand.get_unsatisfying_offers();
+            assert_eq!(offers.len(), 1);
+            assert_eq!(offers[0].get_behavior(), Some("web/dev reads R1"));
+            assert!(gaps(by_self)
+                .iter()
+                .all(|(_, gap, _)| gap != &Some(Gap::Loop)));
+            assert_eq!(gap_of(by_self, "nothing-here"), Some(Gap::Unpromised));
+        }
+        let alone = load().resolved().goal("by-hand");
+        assert_eq!(named(&alone, THE_ROW)[0], named(&cold, THE_ROW)[1]);
+    }
+
+    #[test]
+    fn two_rows_that_only_read_the_same_are_no_loop() {
+        let load = || crate::test_contracts::load(SAME_TEXT_TWO_QUESTIONS);
+        assert!(load().resolved().loops().is_empty());
+        for first in ["by-self", "by-hand"] {
+            let t = load();
+            t.resolved().goal(first);
+            assert!(t.resolved().loops().is_empty(), "{} first", first);
+        }
+        // Nor does either question meet one, asked on its own.
+        for goal in ["by-self", "by-hand"] {
+            let mut state = resolve::DescentState::default();
+            load().resolve_goal(goal, &mut state);
+            assert!(state.loops().is_empty(), "{}", goal);
+        }
+    }
+
+    #[test]
+    fn a_loop_through_two_rows_that_read_the_same_lists_the_text_twice() {
+        let load = || crate::test_contracts::load(A_LOOP_THROUGH_BOTH_ROWS);
+        let through_both = strings(&[
+            "by-hand",
+            THE_ROW,
+            "web/dev reads R1",
+            "by-self",
+            THE_ROW,
+            "web/prod reads R1",
+        ]);
+        // The row filled in names `web/dev reads R1` too.
+        let short = strings(&["by-self", THE_ROW, "web/dev reads R1"]);
+        let expected = vec![through_both.clone(), short];
+
+        assert_eq!(load().resolved().loops(), expected);
+        for first in ["by-self", "by-hand"] {
+            let t = load();
+            let asked = t.resolved().goal(first);
+            assert!(!asked.is_satisfied());
+            assert!(
+                gaps(&asked)
+                    .iter()
+                    .any(|(_, gap, _)| gap == &Some(Gap::Loop)),
+                "{} first: {:?}",
+                first,
+                gaps(&asked)
+            );
+            assert_eq!(t.resolved().loops(), expected, "{} first", first);
+        }
+
+        // Entered at any goal on it, the loop is recorded once and the same.
+        for entry in [
+            "by-self",
+            "by-hand",
+            "web/dev reads R1",
+            "web/prod reads R1",
+        ] {
+            let mut state = resolve::DescentState::default();
+            let (r, stands_alone) = load().resolve_goal(entry, &mut state);
+            assert!(!stands_alone);
+            assert!(!r.is_satisfied());
+            let met: Vec<_> = state
+                .loops()
+                .into_iter()
+                .filter(|l| l.len() == through_both.len())
+                .collect();
+            assert_eq!(met, vec![through_both.clone()], "entered at {}", entry);
+        }
+    }
+
+    #[test]
+    fn a_row_meeting_itself_with_the_same_parts_filled_in_is_a_loop() {
+        // Both rows are filled in through `{{!self}}`: one question. Under
+        // `by-self` it names `web/prod reads R1`, which needs `also-self`,
+        // whose row is the one in progress.
+        let t = crate::test_contracts::load(
+            r#"kind: Agent
+name: web
+provides:
+  - name: by-self
+    forSome: [env]
+    conditions: ["{{!self}}/{{env}} reads R1"]
+  - name: also-self
+    forSome: [env]
+    conditions: ["{{!self}}/{{env}} reads R1"]
+---
+kind: Agent
+name: P
+provides:
+  - name: "web/prod reads R1"
+    conditions: [also-self]
+"#,
+        );
+        let mut state = resolve::DescentState::default();
+        let (by_self, stands_alone) = t.resolve_goal("by-self", &mut state);
+        assert!(!stands_alone);
+        let rows = named(&by_self, THE_ROW);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].gap(), None, "the outer row has an offer");
+        assert_eq!(rows[1].gap(), Some(&Gap::Loop));
+        assert!(!has_any_offer(rows[1]));
+        assert_eq!(
+            state.loops(),
+            vec![strings(&["also-self", THE_ROW, "web/prod reads R1"])]
+        );
+    }
+
+    fn has_any_offer(r: &Resolution) -> bool {
+        !r.get_satisfying_offers().is_empty() || !r.get_unsatisfying_offers().is_empty()
+    }
+
+    #[test]
+    fn a_loop_with_a_repeated_name_is_rotated_alike_from_every_entry() {
+        // The smallest name comes twice: the first one found is not enough
+        // to tell where the loop begins.
+        for looped in [
+            strings(&["a", "x", "a", "b"]),
+            strings(&["row", "n1", "h", "row", "n2", "s"]),
+            strings(&["a", "b", "a", "b"]),
+            strings(&["a", "a", "b", "a", "c"]),
+        ] {
+            let canonical = super::rotate_to_first(&looped);
+            for at in 0..looped.len() {
+                let mut entered = looped[at..].to_vec();
+                entered.extend_from_slice(&looped[..at]);
+                assert_eq!(super::rotate_to_first(&entered), canonical, "{:?}", entered);
+            }
+        }
+        assert_eq!(
+            super::rotate_to_first(&strings(&["b", "a", "x", "a"])),
+            strings(&["a", "b", "a", "x"])
+        );
+        // With no name repeated: from its first name in sort order.
+        assert_eq!(
+            super::rotate_to_first(&strings(&["c", "a", "b"])),
+            strings(&["a", "b", "c"])
+        );
+        assert!(super::rotate_to_first(&[]).is_empty());
     }
 
     #[test]

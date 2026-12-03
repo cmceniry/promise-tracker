@@ -1,6 +1,5 @@
 use super::descent::{
-    below, deepest, has_offers, refused, rotate_to_first, DescentState, Memo, Stored,
-    MAX_RESOLVE_DEPTH,
+    below, deepest, has_offers, refused, DescentState, InProgress, Memo, Stored, MAX_RESOLVE_DEPTH,
 };
 use super::search::HoldsForAny;
 use super::{settle_offer, Gap, Resolution};
@@ -546,12 +545,14 @@ impl crate::Tracker {
 
     /// A gathered row: one resolution under the condition's pattern text,
     /// with the offers of every behavior it could be answered by, each
-    /// naming the behavior it keeps. Cached by the pattern text, like a
-    /// concrete goal; what depends on how it was reached is put on by
-    /// [`as_reached_by`].
+    /// naming the behavior it keeps. Cached by the pattern text and the
+    /// parts filled in ([`gathered_key`]); what depends on how it was
+    /// reached is put on by [`as_reached_by`].
     ///
-    /// The row sits on the in-progress stack under its pattern text, so a
-    /// loop through it is recorded with that text in it.
+    /// The row sits on the in-progress stack as that same question: only
+    /// the same text with the same parts filled in stops it, and a row that
+    /// merely reads the same does not. A loop through it is recorded with
+    /// its pattern text in it.
     ///
     /// Returns its height, `None` when cut short (see [`Tracker::descend`]).
     fn resolve_gathered(
@@ -564,27 +565,26 @@ impl crate::Tracker {
         if state.refuses() {
             return (refused(text), None);
         }
-        // At both guards the answer is cut short, but a row nothing can
-        // name says so wherever it is met: the reason is the row's own,
-        // and only a row with names is a loop or too deep. The search
-        // never runs once the question is out of work: refused above.
-        if let Some(at) = state.in_progress.iter().position(|g| g == text) {
-            state
-                .loops
-                .insert(rotate_to_first(&state.in_progress[at..]));
-            let gap = self.row_gap_or(pattern, &mut state.memo, Gap::Loop);
-            return (Resolution::new(text).with_gap(gap), None);
+        // At both guards the answer is cut short. A row is stopped only by
+        // itself (its text and the parts filled in), and a row in progress
+        // has names: it is descending one of them. So it is a loop.
+        let key = gathered_key(pattern);
+        if state.closes_loop(&key) {
+            return (Resolution::new(text).with_gap(Gap::Loop), None);
         }
         let depth = state.in_progress.len();
         if depth >= MAX_RESOLVE_DEPTH {
+            // A row nothing can name says so wherever it is met: the reason
+            // is the row's own, and only a row with names is too deep. The
+            // search never runs once the question is out of work: refused
+            // above.
             let gap = self.row_gap_or(pattern, &mut state.memo, Gap::TooDeep);
             return (Resolution::new(text).with_gap(gap), None);
         }
-        let key = gathered_key(pattern);
         if let Some(known) = state.memo.settled_at(&key, depth) {
             return (known.answer.clone(), Some(known.height));
         }
-        state.in_progress.push(text.clone());
+        state.in_progress.push(InProgress::row(text, &key));
         let plain = Pattern::parse_lossy(text);
         let mut r = Resolution::new(text);
         let mut height = Some(0);
@@ -642,9 +642,9 @@ impl crate::Tracker {
 }
 
 impl crate::Tracker {
-    /// A row stopped at a guard: [`Tracker::unfound_row`] when nothing can
-    /// name it, else `otherwise` (`Loop` or `TooDeep`). Its own search, with
-    /// its own spans, memoized.
+    /// A row stopped at the depth cap: [`Tracker::unfound_row`] when nothing
+    /// can name it, else `otherwise` (`TooDeep`). Its own search, with its
+    /// own spans, memoized.
     fn row_gap_or(&self, pattern: &Pattern, memo: &mut Memo, otherwise: Gap) -> Gap {
         if self.gathered_names(pattern, memo).is_empty() {
             self.unfound_row(pattern, memo)
@@ -678,9 +678,9 @@ impl crate::Tracker {
 }
 
 /// The memo's key for a gathered row, kept apart from the concrete goals
-/// it otherwise holds. What the row could be answered by
-/// depends on which of its parts were filled in (the wording rule reads
-/// them), so those are part of the key.
+/// it otherwise holds, and what the cycle guard knows the row by. What the
+/// row could be answered by depends on which of its parts were filled in
+/// (the wording rule reads them), so those are part of the key.
 fn gathered_key(pattern: &Pattern) -> String {
     format!("\u{0}{}", pattern.key())
 }

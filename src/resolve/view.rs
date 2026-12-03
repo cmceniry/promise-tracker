@@ -79,10 +79,13 @@ impl<'a> Resolved<'a> {
     /// circular promise keeps nothing — but it is not the whole story, and this
     /// is what tells the two apart for anything that wants to say so.
     ///
-    /// Each loop is listed once, rotated to start at its first name in sort
-    /// order so that the same loop reached from two different goals is
-    /// recognized as one. The loop closes back on its first entry: `["b1",
-    /// "b2"]` is b1 depending on b2 depending on b1.
+    /// Each loop is listed once, rotated to its smallest rotation (with no
+    /// name repeated, the one starting at its first name in sort order) so
+    /// that the same loop reached from two different goals is recognized as
+    /// one. The loop closes back on its first entry: `["b1", "b2"]` is b1
+    /// depending on b2 depending on b1. A loop is listed by text: two
+    /// gathered rows that read the same but differ in what was filled in
+    /// are two questions, and a loop through both has that text twice.
     ///
     /// The loops are the ones the descent records as it meets them: every
     /// working behavior is resolved, in sort order, with one shared

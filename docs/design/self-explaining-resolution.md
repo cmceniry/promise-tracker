@@ -2,7 +2,7 @@
 
 **Status**: Decided in issue #11. #12 (the promise behind an offer), #13
 (the reason behind a gap) and #14 (the behavior an offer keeps) are
-implemented
+implemented. #24 changed what stops a gathered row at the cycle guard
 **Date**: 2026-11-28
 
 ## Goal
@@ -227,7 +227,8 @@ crate's tests (`with_gap`). A resolution with offers never carries one.
 | `descend` and `resolve_gathered`, refused at the work limit | `WorkLimit`, with the mark |
 | `descend`, already in progress | `Loop` |
 | `descend` at the depth cap | `Unpromised` when no promise of any working agent matches the goal, else `TooDeep`; not descended, not stored |
-| `resolve_gathered`, already in progress or at the depth cap | the row's own `Unfound` when its search, with its own parts filled in, finds no name; else `Loop` or `TooDeep`; not descended, not stored |
+| `resolve_gathered`, the same row (text and filled-in parts) already in progress | `Loop`: a row in progress has names; not descended, not stored |
+| `resolve_gathered` at the depth cap | the row's own `Unfound` when its search, with its own parts filled in, finds no name; else `TooDeep`; not descended, not stored |
 | `descend`, finished with no offers | `Unpromised` when no promise matched, else `WorkLimit` |
 | `resolve_gathered`, no name found | `Unfound`, from the row's own search (the one `gathered_names` starts from) |
 | `resolve_gathered`, names found, none made an offer | the reason of the first name descended |
@@ -243,16 +244,30 @@ refused first, and a row not refused begins before the question ran out.
 "Named in full" is private to `resolve`, and settled before any resolution
 leaves it.
 
-The guard that stops a row compares its text only, while a row's memo key
-and search read its text and the parts filled in. The same text reached
-two ways (written out by hand, and filled in through `{{!self}}`) is two
-questions, and one can stop the other at the guard. For a row nothing can
-name, the reason is still the row's own `Unfound`, decided by its own
-search, whatever was asked first. A row that has names and is stopped this
-way is `Loop`, and whether it is stopped at all depends on what was in
-progress above it: asked on its own it has offers. That was so before the
-reasons were added (the tree itself differs, not only the reason), and it
-is left as it is here.
+The guard that stops a row compares the row's question: its text and the
+parts filled in, which is the memo's key for it and what its search reads.
+Decided in issue #24; until then the guard compared the text only. The
+same text reached two ways (written out by hand, and filled in through
+`{{!self}}`) is two questions, and neither stops the other. A row is
+stopped only by itself, and then it is `Loop`: a row in progress is
+descending one of its names, so it has some. A row nothing can name is
+never in progress above itself; it says its own `Unfound` where it is
+resolved, and at the depth cap.
+
+Issue #24's example is `by-self`, needing `{{!self}}/{{env}} reads R1` on
+agent `web`, and `by-hand`, needing `web/{{env}} reads R1`, where
+`{{who}}/prod reads R1` needs `by-hand` and `web/dev reads R1` needs
+something nobody promises. `by-self` goes to its row, `web/prod reads R1`,
+`by-hand`, the row written by hand, `web/dev reads R1`, and ends there.
+`loops()` reports none. Before #24 it also reported none, but only because
+`by-hand` sorts first and was settled before `by-self` was asked:
+`goal("by-self")` asked cold met a false loop at the second row, which had
+no offers there and its one offer when asked after `goal("by-hand")`. Now
+the answer is the same whatever was asked first.
+
+A loop is still a list of texts. One that really passes through two rows
+reading the same (the example with `web/dev reads R1` needing `by-self`)
+lists that text twice.
 
 "Some promise matched but there is no offer" happens only once the question
 has run out: until then every group of readings has at least one, so every

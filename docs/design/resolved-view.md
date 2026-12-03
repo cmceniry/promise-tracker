@@ -296,7 +296,13 @@ The descent records each loop as it meets it (#7); there is no second walk.
 Nothing on a loop is ever stored, so a loop is met again by every descent
 that reaches it, and reusing a stored answer can never hide one. `loops()`
 resolves every root (each working behavior, in sort order) and reports what was recorded: each loop once,
-rotated to its first name in sort order.
+rotated to its smallest rotation (the whole lists compared; with no text
+repeated, that starts at its first name in sort order).
+
+A loop is listed by text. A gathered row is stopped only by the same
+question, its text and the parts filled in (#24), so two rows that read the
+same but differ in what was filled in can both be on one loop, and then
+that text appears in it twice.
 
 Each root has its own work allowance (see The work limit), and a root that
 runs out stops there. So `loops()` gives the loops met before the limit, not

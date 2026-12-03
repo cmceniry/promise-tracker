@@ -547,8 +547,9 @@ command.
   `Offer::answering(name)` and what the row's variables matched
   (`with_matched`). It is kept in the memo's `settled` under the pattern
   text and spans, apart from concrete goals, and sits on the in-progress
-  stack under that text, so a loop through it is recorded, and reported by
-  `Resolved::loops`, with the pattern in it. `as_reached_by` re-marks any
+  stack as that same question (text and spans, #24), so a loop through it
+  is recorded, and reported by `Resolved::loops`, with the pattern text in
+  it. `as_reached_by` re-marks any
   non-ground row with what its variables matched in each behavior kept.
 - `Tracker::search` is the candidate search (private to `resolve`, which
   calls it where the readings are built; outside `resolve` the crate
