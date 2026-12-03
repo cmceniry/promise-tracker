@@ -740,16 +740,6 @@ impl Tracker {
         })
     }
 
-    /// Does any working agent make a promise that could keep the concrete
-    /// `goal`, whether or not its conditions hold?
-    pub fn has_provider(&self, goal: &str) -> bool {
-        self.working_agents.values().any(|variants| {
-            variants
-                .iter()
-                .any(|a| a.provides().iter().any(|b| b.match_goal(goal).is_some()))
-        })
-    }
-
     fn collect_members(&self, name: &str, visiting: &mut HashSet<String>, out: &mut Vec<String>) {
         if !visiting.insert(name.to_string()) {
             return;

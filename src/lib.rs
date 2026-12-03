@@ -3602,7 +3602,7 @@ bindings:
     }
 
     #[test]
-    fn test_get_agent_promises_and_has_provider() {
+    fn test_get_agent_promises() {
         let mut t = Tracker::new();
         t.add_agent(Agent::build("a").with_provides(vec![
             Behavior::build("x").with_conditions(vec![String::from("y")]),
@@ -3612,9 +3612,6 @@ bindings:
         assert_eq!(promises.len(), 2);
         assert_eq!(promises[0].get_conditions(), vec!["y"]);
         assert_eq!(t.get_agent_promises("nobody"), None);
-        assert!(t.has_provider("x"));
-        assert!(t.has_provider("db-main"));
-        assert!(!t.has_provider("y"));
     }
 
     // --- Fold: Unneeded alternatives ---------------------------------------

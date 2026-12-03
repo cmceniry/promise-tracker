@@ -300,5 +300,5 @@ Three rules keep the rest as it was: a goal nobody promises is
 guards too; and anything with no offers marked over the work limit is
 `WorkLimit` (a row whose first name met a loop and which then ran out of
 work is not a cause). Everything else printed, compared or
-serialized is unchanged. `Tracker::has_provider` remains, public, with no
-caller outside the tests.
+serialized is unchanged. `Tracker::has_provider` was left with no caller
+outside the tests, and was removed in #25.
