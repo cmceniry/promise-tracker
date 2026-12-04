@@ -981,6 +981,85 @@ mod tests {
             .collect()
     }
 
+    /// Patterns made of up to three pieces: small literals and the variables
+    /// `x` and `y`, never two variables side by side. Only those that parse.
+    fn small_patterns() -> Vec<Pattern> {
+        let pieces = ["a", "-", "a-", "-a", "{{x}}", "{{y}}"];
+        let mut sources: Vec<String> = vec![String::new()];
+        let mut last: Vec<Vec<&str>> = vec![vec![]];
+        for _ in 0..3 {
+            let mut next: Vec<Vec<&str>> = vec![];
+            for have in &last {
+                for piece in pieces {
+                    let var = piece.starts_with("{{");
+                    if var && have.last().is_some_and(|p| p.starts_with("{{")) {
+                        continue;
+                    }
+                    let mut more = have.clone();
+                    more.push(piece);
+                    sources.push(more.concat());
+                    next.push(more);
+                }
+            }
+            last = next;
+        }
+        sources.sort();
+        sources.dedup();
+        sources
+            .iter()
+            .filter_map(|s| Pattern::parse(s).ok())
+            .collect()
+    }
+
+    /// The lemma behind "a gathered row's first name is never unpromised"
+    /// (`docs/design/self-explaining-resolution.md`): what `unify` returns is
+    /// a common instance. Give each aligned pair its own value, and both sides
+    /// become the same ground name, which the right side matches. The left
+    /// side is also tried partly filled, so the wording rule is in play.
+    #[test]
+    fn unify_gives_a_common_instance() {
+        let rights = small_patterns();
+        let mut lefts = rights.clone();
+        for p in &rights {
+            for var in ["x", "y"] {
+                if p.vars().contains(var) {
+                    lefts.push(p.substitute(&binds(&[(var, "a-")])));
+                }
+            }
+        }
+        let mut checked = 0;
+        let mut with_aligned = 0;
+        for l in &lefts {
+            for r in &rights {
+                let Some(u) = l.unify(r) else { continue };
+                let mut left = u.left_values();
+                let mut right = u.right_values();
+                if !u.aligned().is_empty() {
+                    with_aligned += 1;
+                }
+                for (i, (lv, rv)) in u.aligned().into_iter().enumerate() {
+                    let value = format!("V{i}-{i}");
+                    left.insert(lv, value.clone());
+                    right.insert(rv, value);
+                }
+                let from_left = l.substitute(&left);
+                let from_right = r.substitute(&right);
+                let (l_src, r_src) = (l.source(), r.source());
+                assert!(from_left.is_ground(), "{l_src} with {r_src}");
+                assert!(from_right.is_ground(), "{r_src} with {l_src}");
+                assert_eq!(from_left.source(), from_right.source(), "{l_src} {r_src}");
+                assert!(
+                    r.match_ground(from_left.source()).is_some(),
+                    "{r_src} does not match {} from {l_src}",
+                    from_left.source()
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 1000, "only {checked} pairs unified");
+        assert!(with_aligned > 100, "only {with_aligned} pairs lined up variables");
+    }
+
     #[test]
     fn ground_patterns_are_plain_names() {
         let p = Pattern::parse("process-execution").unwrap();

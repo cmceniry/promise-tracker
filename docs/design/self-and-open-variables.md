@@ -589,7 +589,7 @@ command.
 
   | Cause | Read from |
   |---|---|
-  | `Unprovided` | `Gap::Unpromised`: no promise matches the goal (at the depth cap too), or a gathered row's first name |
+  | `Unprovided` | `Gap::Unpromised`: no promise matches the goal (at the depth cap too); never a gathered row's first name, which some promise always matches (`self-explaining-resolution.md`, item 2 of the changes) |
   | `Cycle` | `Gap::Loop` (the cycle guard) or `Gap::TooDeep` (the depth cap), on a goal, on a gathered row something names, or on a row whose first name met one |
   | `Unfound` | `Gap::Unfound`, with its variables and holders, decided where the readings are built, or wherever a gathered row finds no name, its guards included |
   | `CutShort` | `Resolution::is_cut_short`, unchanged |

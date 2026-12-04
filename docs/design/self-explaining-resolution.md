@@ -54,7 +54,7 @@ Two identical declarations of one agent are one promise.
 
 | `Gap` | The goal has no offers because |
 |---|---|
-| `Unpromised` | no promise matches it (at the depth cap too); or it is a gathered row whose first name no promise matches |
+| `Unpromised` | no promise matches it (at the depth cap too) |
 | `Loop` | it, or the gathered row, was already in progress: the cycle guard (a row only when something names it) |
 | `TooDeep` | the chain reached the depth cap, and some promise matches it (a row only when something names it) |
 | `WorkLimit` | the question ran out of work before anything kept it: the descent was refused, or stopped with no offer made; the resolution is marked over the work limit |
@@ -73,7 +73,8 @@ Two identical declarations of one agent are one promise.
   search names no value for, with the holders, or, when each is named
   somewhere but no set of values fills them together, for all its
   variables with no holders. A row for which names were found, none of
-  which made an offer, takes the reason its first name met.
+  which made an offer, takes the reason its first name met. That reason is
+  `Loop`, `TooDeep` or `WorkLimit`, never `Unpromised`.
 - A resolution with no offers that ends marked over the work limit is
   `WorkLimit`, whatever else was known.
 
@@ -127,7 +128,7 @@ answers that are never stored.
 
 `Loop` and `TooDeep` are both printed as a cycle, as before; telling them
 apart in print would be a new decision. What the report prints changed only
-in the three corner cases listed under "The reason behind a gap, as
+in the corner cases listed under "The reason behind a gap, as
 implemented".
 
 ## The behavior an offer keeps
@@ -231,7 +232,7 @@ crate's tests (`with_gap`). A resolution with offers never carries one.
 | `resolve_gathered` at the depth cap | the row's own `Unfound` when its search, with its own parts filled in, finds no name; else `TooDeep`; not descended, not stored |
 | `descend`, finished with no offers | `Unpromised` when no promise matched, else `WorkLimit` |
 | `resolve_gathered`, no name found | `Unfound`, from the row's own search (the one `gathered_names` starts from) |
-| `resolve_gathered`, names found, none made an offer | the reason of the first name descended |
+| `resolve_gathered`, names found, none made an offer | the reason of the first name descended: `Loop`, `TooDeep` or `WorkLimit`, never `Unpromised` |
 | `DescentState::finish`, an answer with no offers marked over the work limit | `WorkLimit`, replacing any other |
 | a condition left holding a variable (`ConditionGoal::Unbound`) | when the readings are built: `Unfound` for the variables its search names no value for, with the holders; named in full, left to its offer |
 | `resolve_readings`, each offer's conditions once put together | a condition named in full: `Waiting` beside an `Unfound` sibling, else `Unfound` for all its variables, no holders |
@@ -283,13 +284,32 @@ nothing above the refusal). `as_reached_by`, `without_unneeded_alternatives`,
 
 **What changed in the unsatisfied report.** Before, `src/query.rs` asked
 `has_provider` and ran the candidate search again by condition name. The
-reason resolution gives differs from that in three corner cases:
+reason resolution gives differs from that in two corner cases that can
+occur, and a third that cannot (item 2):
 
 1. A gathered row whose names are found only in two steps (one variable,
    then another), each cut by a loop: a cycle (it was "no value found" for
    all its variables).
 2. A gathered row with names, the first of which nobody promises (the
-   wording-rule edge): that name's own reason (it was a cycle).
+   wording-rule edge). This cannot occur, so no contract shows it:
+   - One name is finished by one unification with one promise R. The
+     search proposes it from the partly filled goal and R's name, and it is
+     ground only when every aligned pair got a value.
+   - What `unify` returns is a common instance: the goal and R's name give
+     the same text once the values it returns are put in. The wording rule
+     only refuses matches, it never accepts one. So the finished name is an
+     instance of R's name.
+   - `match_ground` backtracks over every split, so it finds every
+     instance, and R matches the name.
+   - `descend` asks the same working agents with `match_goal`, which is
+     `match_ground`. So R is found, the name is promised, and its gap is
+     `Loop`, `TooDeep` or `WorkLimit`, never `Unpromised`.
+
+   The search's guards (cycle guard, depth cap) only drop proposals, the
+   memo reuses an answer found the same way under the same key, and the
+   renaming only renames variables, so none of them changes this. The
+   second step is pinned by the test `unify_gives_a_common_instance` in
+   `src/components/pattern.rs`.
 3. An invalid contract with a condition variable neither in the promise's
    name nor in `forSome`, named in full: "no value found" for all its
    variables, or no cause beside a sibling that is `Unfound` (it was a

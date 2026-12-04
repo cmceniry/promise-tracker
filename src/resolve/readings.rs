@@ -622,7 +622,9 @@ impl crate::Tracker {
                 self.unfound_row(pattern, &mut state.memo)
             } else {
                 // The reason the first name met; none descended, the work
-                // ran out first.
+                // ran out first. Never `Unpromised`: the search only proposes
+                // a name some promise's name unified with, and that promise
+                // matches the name (self-explaining-resolution.md).
                 first_gap.flatten().unwrap_or(Gap::WorkLimit)
             });
         }
