@@ -1040,6 +1040,8 @@ provides:
     #[test]
     fn a_condition_named_in_full_with_no_unfound_sibling_is_unfound_for_all() {
         // Not a valid contract: `{{x}}` is neither in the name nor declared.
+        // No valid one reaching this case was found, fuzzing about 250,000
+        // condition groups (#26).
         // Something names it, but nothing fills it in, and no sibling is
         // the cause, so it is unfound for all its variables.
         let mut t = Tracker::new();

@@ -664,11 +664,17 @@ impl crate::Tracker {
                 variables,
                 holds_for_any,
             },
-            // Each variable named by some proposal, yet no name completed
-            // a step at a time (`gathered_names`). No contract is known to
-            // reach this: pooling the proposals has completed every one
-            // tried. It is kept so the row still says which variables it
-            // could not fill, as an Unbound condition named in full does.
+            // Each variable is named by some proposal, yet `gathered_names`
+            // completed no name. No contract reaching this was found: a
+            // fuzzer over about 166,000 such rows always completed a name
+            // (#26). It is probably unreachable. A proposal naming only some
+            // variables rests on a promise that holds for any value of the
+            // others, and filling those in keeps that match valid. It is not
+            // proven: `unify` keeps only its first match, the cycle guard can
+            // cut a node whose key comes to equal an ancestor's, and the
+            // depth cap is not checked step by step. It is kept so the row
+            // still says which variables it could not fill, as a condition
+            // named in full does.
             Unbound::NamedInFull(variables) => Gap::Unfound {
                 variables,
                 holds_for_any: vec![],
@@ -770,5 +776,242 @@ mod tests {
         let (v, _) = t.resolve_goal("v is covered", &mut state);
         assert_eq!(row(&v).get_behavior_name(), "{{who}} backs up");
         assert_eq!(row(&v).gap(), Some(&unfound));
+    }
+}
+
+/// Searches for the two cases `Unbound::NamedInFull` stands for, over random
+/// small contracts (#26): a gathered row named in full that
+/// `gathered_names` completes no name for, and a condition named in full
+/// with no `Unfound` sibling in its offer. Neither has been found, and each test fails
+/// if one is. They are slow, so they are ignored; run them with
+/// `cargo test --release -p promise_tracker --lib fuzz_named_in_full -- --ignored --nocapture`.
+/// Each contract is checked on its own thread and skipped if it takes over
+/// 500 ms (the search can run without bound, #28); the skips are counted.
+/// A skipped check's thread is not stopped, and runs on until the test ends.
+#[cfg(test)]
+mod fuzz_named_in_full {
+    use super::{ConditionGoal, Unbound};
+    use crate::components::{Agent, Behavior, Pattern, Segment};
+    use crate::resolve::descent::Memo;
+    use crate::Tracker;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const CONTRACTS: usize = 100_000;
+    const TIMEOUT: Duration = Duration::from_millis(500);
+
+    /// A small xorshift generator, so a run is the same every time.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+            &xs[(self.next() % xs.len() as u64) as usize]
+        }
+
+        fn chance(&mut self, n: u64) -> bool {
+            self.next() % n == 0
+        }
+    }
+
+    /// Literals that contain the separators of the others, so values can
+    /// match across them.
+    const LITS: [&str; 10] = [" ", "-", " p ", "1", "2", " p 1", "1 p ", "x", " q ", "1-2"];
+
+    /// A random pattern over `vars`, with a variable between literals, that
+    /// holds a `{{v}}` for each of `must` and some alphanumeric literal.
+    fn pattern(rng: &mut Rng, vars: &[&str], must: &[&str]) -> String {
+        loop {
+            let n = 1 + (rng.next() % 5) as usize;
+            let mut s = String::new();
+            let mut var_next = rng.chance(2);
+            for _ in 0..n {
+                if var_next && !vars.is_empty() {
+                    s.push_str(&format!("{{{{{}}}}}", rng.pick(vars)));
+                } else {
+                    s.push_str(rng.pick(&LITS));
+                }
+                var_next = !var_next;
+            }
+            let has_literal = Pattern::parse_lossy(&s).segments().iter().any(
+                |g| matches!(g, Segment::Literal(l) if l.chars().any(|c| c.is_alphanumeric())),
+            );
+            if must.iter().all(|m| s.contains(&format!("{{{{{m}}}}}")))
+                && has_literal
+                && Pattern::parse(&s).is_ok()
+            {
+                return s;
+            }
+        }
+    }
+
+    /// A random contract of two to six agents, each with one promise that
+    /// may have variables, a `forSome` and conditions; and a line for each
+    /// agent describing it.
+    fn contract(rng: &mut Rng) -> (Tracker, Vec<String>) {
+        let mut t = Tracker::new();
+        let mut desc = vec![];
+        let n = 2 + rng.next() % 5;
+        for i in 0..n {
+            let vars: &[&str] = rng.pick(&[&[][..], &["w"][..], &["w", "v"][..]]);
+            let name = pattern(rng, vars, &[]);
+            let mut b = Behavior::build(&name);
+            let mut d = name.clone();
+            if !rng.chance(2) {
+                let mut cvars: Vec<&str> = vars.to_vec();
+                if rng.chance(2) {
+                    cvars.push("u");
+                    b = b.with_for_some(vec!["u".into()]);
+                    d.push_str(" forSome[u]");
+                }
+                let conditions: Vec<String> = (0..1 + rng.next() % 2)
+                    .map(|_| pattern(rng, &cvars, &[]))
+                    .collect();
+                d.push_str(&format!(" if {conditions:?}"));
+                b = b.with_conditions(conditions);
+            }
+            desc.push(format!("ag{i}: {d}"));
+            t.add_agent(Agent::build(&format!("ag{i}")).with_provides(vec![b]));
+        }
+        (t, desc)
+    }
+
+    /// Runs `check` on its own thread; `None` if it took over `TIMEOUT`.
+    fn within_timeout<T: Send + 'static>(check: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(check());
+        });
+        rx.recv_timeout(TIMEOUT).ok()
+    }
+
+    fn report(what: &str, hits: &[String], checked: usize, skipped: usize) {
+        println!(
+            "{what}: {checked} checked, {skipped} skipped on timeout, {} hits",
+            hits.len()
+        );
+        assert!(
+            hits.is_empty(),
+            "{} hits, the first {}:\n{}",
+            hits.len(),
+            hits.len().min(3),
+            hits.iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn a_gathered_row_named_in_full_completes() {
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        let (mut checked, mut skipped) = (0, 0);
+        let mut hits = vec![];
+        for _ in 0..CONTRACTS {
+            let (t, desc) = contract(&mut rng);
+            for _ in 0..4 {
+                let goal = pattern(&mut rng, &["a", "b"], &["a", "b"]);
+                let text = goal.clone();
+                let t = t.clone();
+                let found = within_timeout(move || {
+                    let p = Pattern::parse_lossy(&text);
+                    let mut memo = Memo::default();
+                    match t.named_or_not(&p, &mut memo) {
+                        Unbound::NamedInFull(_) => Some(t.gathered_names(&p, &mut memo).is_empty()),
+                        _ => None,
+                    }
+                });
+                match found {
+                    None => skipped += 1,
+                    Some(None) => {}
+                    Some(Some(empty)) => {
+                        checked += 1;
+                        if empty {
+                            hits.push(format!("goal {goal:?}\n  {}", desc.join("\n  ")));
+                        }
+                    }
+                }
+            }
+        }
+        report("gathered rows named in full", &hits, checked, skipped);
+    }
+
+    #[test]
+    #[ignore]
+    fn a_condition_named_in_full_has_an_unfound_sibling() {
+        let mut rng = Rng(0x1234567);
+        let (mut checked, mut skipped) = (0, 0);
+        let mut hits = vec![];
+        for _ in 0..CONTRACTS {
+            let (t, desc) = contract(&mut rng);
+            let conditions: Vec<String> = (0..2 + rng.next() % 2)
+                .map(|i| {
+                    let must: &[&str] = if i == 0 { &["a", "b"] } else { &[] };
+                    pattern(&mut rng, &["a", "b"], must)
+                })
+                .collect();
+            let promise = Behavior::build("goal")
+                .with_for_some(vec!["a".into(), "b".into()])
+                .with_conditions(conditions.clone());
+            let patterns: Vec<Pattern> =
+                conditions.iter().map(|c| Pattern::parse_lossy(c)).collect();
+            // As `settle_offer` reads an offer: one reading of each group.
+            // A hit is an offer with a condition named in full and no
+            // `Unfound` condition: a reading of one group with such a
+            // condition and none `Unfound`, and in every other group a
+            // reading with none `Unfound`.
+            let found = within_timeout(move || {
+                let mut memo = Memo::default();
+                let readings = t.readings(&promise, &patterns, &mut memo);
+                let counts = |reading: &[ConditionGoal]| {
+                    let (mut named, mut unfound) = (0, 0);
+                    for c in reading {
+                        match c {
+                            ConditionGoal::Unbound(_, Unbound::NamedInFull(_)) => named += 1,
+                            ConditionGoal::Unbound(_, Unbound::Unfound(..)) => unfound += 1,
+                            _ => {}
+                        }
+                    }
+                    (named, unfound)
+                };
+                let groups: Vec<Vec<(usize, usize)>> = readings
+                    .groups
+                    .iter()
+                    .map(|g| g.readings.iter().map(|r| counts(r)).collect())
+                    .collect();
+                let unbound = groups.iter().flatten().any(|(n, u)| n + u > 0);
+                let hit = groups.iter().enumerate().any(|(i, group)| {
+                    group.iter().any(|(n, u)| *n > 0 && *u == 0)
+                        && groups
+                            .iter()
+                            .enumerate()
+                            .all(|(j, other)| j == i || other.iter().any(|(_, u)| *u == 0))
+                });
+                (unbound, hit)
+            });
+            match found {
+                None => skipped += 1,
+                Some((unbound, hit)) => {
+                    if unbound {
+                        checked += 1;
+                    }
+                    if hit {
+                        hits.push(format!(
+                            "conditions {conditions:?}\n  {}",
+                            desc.join("\n  ")
+                        ));
+                    }
+                }
+            }
+        }
+        report("condition groups left as written", &hits, checked, skipped);
     }
 }
