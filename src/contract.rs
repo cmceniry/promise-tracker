@@ -51,7 +51,6 @@
 use crate::components::Item;
 use crate::resolve::UnnamableVariable;
 use crate::validate::check_items;
-use crate::MAX_QUESTION_WORK;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use std::fmt;
@@ -289,8 +288,8 @@ impl fmt::Display for SetProblem {
             ),
             SetProblem::OverWorkLimit(goal) => write!(
                 f,
-                "`{}` is not resolved in full: its promises lead back to themselves, or on to ever longer names, along too many paths; resolution stopped after {} descents it could not reuse",
-                goal, MAX_QUESTION_WORK
+                "`{}` is not resolved in full: its promises lead back to themselves, or on to ever longer names; resolution, or a search for values it needed, stopped before it finished",
+                goal
             ),
         }
     }
@@ -1112,7 +1111,7 @@ wants:
         assert_eq!(
             sentences(&t),
             vec![
-                "`a` is not resolved in full: its promises lead back to themselves, or on to ever longer names, along too many paths; resolution stopped after 256 descents it could not reuse",
+                "`a` is not resolved in full: its promises lead back to themselves, or on to ever longer names; resolution, or a search for values it needed, stopped before it finished",
             ]
         );
     }

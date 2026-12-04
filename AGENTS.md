@@ -74,7 +74,10 @@ just dev-leptos       # Run frontend dev server
   again on every path to it. Past that the question stops; a goal not kept
   by then is marked (`Resolution::is_over_work_limit`), a kept one never.
   The check comes before the memo lookup, so the answer is the same cold or
-  warm. `over_work_limit()` lists the marked behaviors and wants; `loops()`
+  warm. Each candidate search (empty stack) has its own allowance by the
+  same rule, and refuses a goal over 4096 bytes (variables renamed); a
+  goal not kept that relied on a search that ran out is marked too.
+  `over_work_limit()` lists the marked behaviors and wants; `loops()`
   gives the loops met before the limit (see `docs/design/resolved-view.md`)
   `Resolution::without_unneeded_alternatives` is the one rule behind the
   "Fold: Unneeded alternatives" display option (`--fold-alternatives`): at
@@ -93,7 +96,8 @@ just dev-leptos       # Run frontend dev server
   work limit gets `CauseKind::WorkLimit` first, and a goal the limit stopped
   is not a cause), unused promises. A promise's conditions are judged by
   its own offers in the resolution of the behavior it keeps (resolved
-  apart only when that question ran out of work before reading it in full).
+  apart only when it was not read in full: that question, or a candidate
+  search it relied on, ran out of work).
   `QueryOptions::fold_alternatives` drops promises that are not held, for a
   behavior something else keeps, from a behavior's providers and an agent's
   provides; unsatisfied and unused ignore it
@@ -215,8 +219,8 @@ Key concepts:
   (`CauseKind::CutShort`), when it is not kept, one of its groups was cut
   with nothing tried holding, and every group with nothing holding was cut
   or fails on a condition itself cut short. A declared variable only a holds-for-any
-  promise answers is invalid (`validate`). The old `{{?x}}` is a validation
-  error that spells out the rewrite. See
+  promise answers is invalid (`validate`), unless its search ran out. The
+  old `{{?x}}` is a validation error that spells out the rewrite. See
   `docs/design/self-and-open-variables.md` §3, §5
 
 ## Technology Stack

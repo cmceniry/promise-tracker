@@ -125,9 +125,8 @@ fn causes(causes: &[Cause]) -> String {
                     "was cut short: a promise for it has more readings than the cap of {}, and not every one was tried",
                     promise_tracker::MAX_CONDITION_READINGS
                 ),
-                CauseKind::WorkLimit => format!(
-                    "was not resolved in full: resolution stopped after {} descents that a loop or the depth limit kept it from reusing",
-                    promise_tracker::MAX_QUESTION_WORK
+                CauseKind::WorkLimit => String::from(
+                    "was not resolved in full: resolution, or a search for values it needed, stopped before it finished",
                 ),
                 CauseKind::Unfound {
                     variables,
@@ -254,7 +253,7 @@ mod tests {
         assert_eq!(rows[0].causes[0].kind, CauseKind::WorkLimit);
         assert_eq!(
             causes(&rows[0].causes[..1]),
-            "a was not resolved in full: resolution stopped after 256 descents that a loop or the depth limit kept it from reusing"
+            "a was not resolved in full: resolution, or a search for values it needed, stopped before it finished"
         );
         assert!(causes(&rows[0].causes).starts_with("a was not resolved in full: "));
     }

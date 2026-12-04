@@ -34,6 +34,9 @@ pub(super) struct ReadingGroup {
     pub(super) readings: Vec<Vec<ConditionGoal>>,
     /// The cap left some of the group's readings unresolved.
     cut: bool,
+    /// A candidate search for the group's values ran out of work, so it
+    /// may have values the search did not reach.
+    searched_out: bool,
     /// What the group reads, whatever its variables are called and wherever
     /// its conditions were written: its conditions' text with open
     /// variables written alike, sorted. Groups are put together in this
@@ -62,6 +65,9 @@ pub(super) enum Unbound {
     /// Something names a value for each of these (all its variables, in
     /// name order): settled with its offer ([`settle_offer`]).
     NamedInFull(Vec<String>),
+    /// The search ran out of work ([`crate::MAX_QUESTION_WORK`]) with some
+    /// variable not named: what it did not reach could have named it.
+    OverWorkLimit,
 }
 
 /// A goal's resolution, as the condition or want `reached` came to it: the
@@ -97,12 +103,13 @@ impl crate::Tracker {
     /// order or variable names.
     ///
     /// Also returns how far below the promise's goal the answers went, `None`
-    /// when they do not stand on their own (see [`Tracker::descend`]), and
+    /// when they do not stand on their own (see [`Tracker::descend`]),
     /// whether the answer is cut short: not
     /// kept, and that only because the cap left a group unresolved — some
     /// cut group has no reading that holds, and every group with no reading
-    /// that holds was cut or fails on a condition itself cut short. Groups
-    /// that read alike are ordered by what their readings came to.
+    /// that holds was cut or fails on a condition itself cut short — and
+    /// whether a candidate search for some group's values ran out of work.
+    /// Groups that read alike are ordered by what their readings came to.
     ///
     /// Once the question has run out of work (`DescentState::ran_out`) no
     /// further reading is resolved. A group may then have fewer readings
@@ -113,8 +120,9 @@ impl crate::Tracker {
         readings: Readings,
         count: usize,
         state: &mut DescentState,
-    ) -> (Vec<Vec<Resolution>>, Option<usize>, bool) {
+    ) -> (Vec<Vec<Resolution>>, Option<usize>, bool, bool) {
         let mut height = Some(0);
+        let searched_out = readings.groups.iter().any(|g| g.searched_out);
         // Each group's resolved readings, those that hold first; how many
         // hold; whether it was cut; and whether its failure, if it fails, is
         // uncertain (cut, or resting on a condition that was cut short).
@@ -190,7 +198,7 @@ impl crate::Tracker {
             for reading in &mut readings {
                 settle_offer(reading);
             }
-            return (readings, height, cut_short);
+            return (readings, height, cut_short, searched_out);
         }
         let assemble = |choice: &[usize]| -> Vec<Resolution> {
             let mut out: Vec<Option<Resolution>> = vec![None; count];
@@ -232,7 +240,7 @@ impl crate::Tracker {
                 conditions
             })
             .collect();
-        (combinations, height, cut_short)
+        (combinations, height, cut_short, searched_out)
     }
 
     /// Resolve the conditions of one reading, and say how far below the
@@ -267,6 +275,9 @@ impl crate::Tracker {
                             holds_for_any,
                         }),
                         Unbound::NamedInFull(variables) => left.named_in_full(variables),
+                        Unbound::OverWorkLimit => {
+                            left.with_over_work_limit().with_gap(Gap::WorkLimit)
+                        }
                     });
                 }
             }
@@ -301,6 +312,7 @@ impl crate::Tracker {
                     conditions: (0..conditions.len()).collect(),
                     readings: vec![reading],
                     cut: false,
+                    searched_out: false,
                     order: vec![],
                 }],
             };
@@ -376,7 +388,7 @@ impl crate::Tracker {
                 .filter(|v| mine.iter().any(|c| uses(c, v)))
                 .cloned()
                 .collect();
-            let (values, cut) = self.candidate_values(&mine, &their_shared, memo);
+            let (values, cut, searched_out) = self.candidate_values(&mine, &their_shared, memo);
             let mut order: Vec<String> = mine.iter().map(unnamed_text).collect();
             order.sort();
             let readings = if values.is_empty() {
@@ -395,6 +407,7 @@ impl crate::Tracker {
                 conditions: positions,
                 readings,
                 cut,
+                searched_out,
                 order,
             });
         }
@@ -413,9 +426,11 @@ impl crate::Tracker {
     }
 
     /// What the candidate search, asked of `pattern` as it stands, names
-    /// of its variables ([`Unbound`]).
+    /// of its variables ([`Unbound`]). Named in full is that, even when
+    /// the search ran out of work; otherwise a search that ran out says so,
+    /// in place of the variables it did not name.
     fn named_or_not(&self, pattern: &Pattern, memo: &mut Memo) -> Unbound {
-        let (found, _) = self.search(pattern, &mut vec![], memo);
+        let found = self.search(pattern, memo);
         let variables: Vec<String> = pattern.vars().into_iter().map(str::to_string).collect();
         let unnamed: Vec<String> = variables
             .iter()
@@ -424,6 +439,9 @@ impl crate::Tracker {
             .collect();
         if unnamed.is_empty() {
             return Unbound::NamedInFull(variables);
+        }
+        if found.over_work_limit {
+            return Unbound::OverWorkLimit;
         }
         let holders = unnamed
             .iter()
@@ -434,7 +452,8 @@ impl crate::Tracker {
     }
 
     /// Every complete set of values for `shared` the conditions propose,
-    /// sorted, and whether the cap cut any off. Each condition mentioning a
+    /// sorted, whether the cap cut any off, and whether any of the
+    /// candidate searches ran out of work. Each condition mentioning a
     /// variable still missing proposes, with what the reading has so far
     /// filled in, and the proposals are pooled; a reading that cannot be
     /// completed is dropped. With nothing shared, the one empty reading.
@@ -449,7 +468,7 @@ impl crate::Tracker {
         conditions: &[Pattern],
         shared: &[String],
         memo: &mut Memo,
-    ) -> (Vec<Bindings>, bool) {
+    ) -> (Vec<Bindings>, bool, bool) {
         // A reading's place in line: how many shared variables it still
         // misses, then the conditions as it fills them in, sorted, with any
         // variable still open written the same whatever it is called. None
@@ -472,6 +491,7 @@ impl crate::Tracker {
         let mut todo: BTreeSet<Place> = BTreeSet::new();
         todo.insert(place(Bindings::new()));
         let mut cut = false;
+        let mut searched_out = false;
         while let Some((missing_count, texts, reading)) = todo.pop_first() {
             if missing_count == 0 {
                 if done.len() < MAX_CONDITION_READINGS {
@@ -492,7 +512,8 @@ impl crate::Tracker {
                     continue;
                 }
                 let goal = condition.substitute(&reading);
-                let (found, _) = self.search(&goal, &mut vec![], memo);
+                let found = self.search(&goal, memo);
+                searched_out |= found.over_work_limit;
                 for proposal in found.values {
                     let mut next = reading.clone();
                     let before = next.len();
@@ -511,16 +532,22 @@ impl crate::Tracker {
                 todo.insert(next);
             }
         }
-        (done.into_iter().map(|(_, b)| b).collect(), cut)
+        (
+            done.into_iter().map(|(_, b)| b).collect(),
+            cut,
+            searched_out,
+        )
     }
 
     /// The concrete behaviors a gathered row could be answered by: every
     /// complete filling-in of its variables the search proposes, in the order
-    /// found, each once.
-    fn gathered_names(&self, pattern: &Pattern, memo: &mut Memo) -> Vec<String> {
+    /// found, each once; and whether any of its searches ran out of work,
+    /// so that there may be names it did not reach.
+    fn gathered_names(&self, pattern: &Pattern, memo: &mut Memo) -> (Vec<String>, bool) {
         let mut names: Vec<String> = vec![];
         let mut seen: BTreeSet<Bindings> = BTreeSet::new();
         let mut todo: std::collections::VecDeque<Bindings> = [Bindings::new()].into();
+        let mut searched_out = false;
         while let Some(reading) = todo.pop_front() {
             let goal = pattern.substitute(&reading);
             if goal.is_ground() {
@@ -530,7 +557,8 @@ impl crate::Tracker {
                 continue;
             }
             let vars = goal.vars();
-            let (found, _) = self.search(&goal, &mut vec![], memo);
+            let found = self.search(&goal, memo);
+            searched_out |= found.over_work_limit;
             for proposal in found.values {
                 let mut next = reading.clone();
                 let before = next.len();
@@ -540,7 +568,7 @@ impl crate::Tracker {
                 }
             }
         }
-        names
+        (names, searched_out)
     }
 
     /// A gathered row: one resolution under the condition's pattern text,
@@ -577,9 +605,13 @@ impl crate::Tracker {
             // A row nothing can name says so wherever it is met: the reason
             // is the row's own, and only a row with names is too deep. The
             // search never runs once the question is out of work: refused
-            // above.
-            let gap = self.row_gap_or(pattern, &mut state.memo, Gap::TooDeep);
-            return (Resolution::new(text).with_gap(gap), None);
+            // above. A row whose own search ran out is marked, with that
+            // reason.
+            let r = match self.row_gap_or(pattern, &mut state.memo, Gap::TooDeep) {
+                Gap::WorkLimit => refused(text),
+                gap => Resolution::new(text).with_gap(gap),
+            };
+            return (r, None);
         }
         if let Some(known) = state.memo.settled_at(&key, depth) {
             return (known.answer.clone(), Some(known.height));
@@ -589,7 +621,10 @@ impl crate::Tracker {
         let mut r = Resolution::new(text);
         let mut height = Some(0);
         let mut gathered_cut_short = false;
-        let names = self.gathered_names(pattern, &mut state.memo);
+        let (names, searched_out) = self.gathered_names(pattern, &mut state.memo);
+        // Not kept, the row is marked over the work limit when its search
+        // ran out, or when a name it descended is so marked.
+        let mut over_work_limit = searched_out;
         // Why the first name descended has no offers, if it has none.
         let mut first_gap: Option<Option<Gap>> = None;
         for name in &names {
@@ -602,6 +637,7 @@ impl crate::Tracker {
             // The row stands for each behavior it gathers: if one of those
             // was cut short, so is the row, unless another keeps it.
             gathered_cut_short |= resolved.is_cut_short();
+            over_work_limit |= resolved.is_over_work_limit();
             let matched = plain.spans_on(name).unwrap_or_default();
             for offer in resolved.get_satisfying_offers() {
                 r = r.add_satisfying_offer(
@@ -617,8 +653,14 @@ impl crate::Tracker {
         if gathered_cut_short && !r.is_satisfied() {
             r = r.with_cut_short();
         }
+        if over_work_limit && !r.is_satisfied() {
+            r = r.with_over_work_limit();
+        }
         if !has_offers(&r) {
-            r = r.with_gap(if names.is_empty() {
+            let marked = r.is_over_work_limit();
+            r = r.with_gap(if marked {
+                Gap::WorkLimit
+            } else if names.is_empty() {
                 self.unfound_row(pattern, &mut state.memo)
             } else {
                 // The reason the first name met; none descended, the work
@@ -644,11 +686,15 @@ impl crate::Tracker {
 }
 
 impl crate::Tracker {
-    /// A row stopped at the depth cap: [`Tracker::unfound_row`] when nothing
-    /// can name it, else `otherwise` (`TooDeep`). Its own search, with its
-    /// own spans, memoized.
+    /// A row stopped at the depth cap: [`Gap::WorkLimit`] when its search
+    /// ran out of work, else [`Tracker::unfound_row`] when nothing can name
+    /// it, else `otherwise` (`TooDeep`). Its own search, with its own spans,
+    /// memoized.
     fn row_gap_or(&self, pattern: &Pattern, memo: &mut Memo, otherwise: Gap) -> Gap {
-        if self.gathered_names(pattern, memo).is_empty() {
+        let (names, searched_out) = self.gathered_names(pattern, memo);
+        if searched_out {
+            Gap::WorkLimit
+        } else if names.is_empty() {
             self.unfound_row(pattern, memo)
         } else {
             otherwise
@@ -681,6 +727,9 @@ impl crate::Tracker {
                 variables,
                 holds_for_any: vec![],
             },
+            // Not met: this is the search `gathered_names` started from, and
+            // a row whose search ran out is not asked here.
+            Unbound::OverWorkLimit => Gap::WorkLimit,
         }
     }
 }
@@ -788,8 +837,9 @@ mod tests {
 /// if one is. They are slow, so they are ignored; run them with
 /// `cargo test --release -p promise_tracker --lib fuzz_named_in_full -- --ignored --nocapture`.
 /// Each contract is checked on its own thread and skipped if it takes over
-/// 500 ms (the search can run without bound, #28); the skips are counted.
-/// A skipped check's thread is not stopped, and runs on until the test ends.
+/// 500 ms; the skips are counted. Each search has a work allowance (#28),
+/// but what is stored is not bounded, and a large one can still be slow. A
+/// skipped check's thread is not stopped, and runs on until the test ends.
 #[cfg(test)]
 mod fuzz_named_in_full {
     use super::{ConditionGoal, Unbound};
@@ -927,7 +977,9 @@ mod fuzz_named_in_full {
                     let p = Pattern::parse_lossy(&text);
                     let mut memo = Memo::default();
                     match t.named_or_not(&p, &mut memo) {
-                        Unbound::NamedInFull(_) => Some(t.gathered_names(&p, &mut memo).is_empty()),
+                        Unbound::NamedInFull(_) => {
+                            Some(t.gathered_names(&p, &mut memo).0.is_empty())
+                        }
                         _ => None,
                     }
                 });

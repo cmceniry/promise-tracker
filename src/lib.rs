@@ -115,6 +115,52 @@ wants:
   - name: "x ready"
 "#;
 
+    /// Issue #28: `{{w}} p {{v}}` answers the candidate search for its own
+    /// conditions with ever new goals, and the cycle guard and the depth
+    /// cap only cut them short, so nothing is stored. Without the search's
+    /// own work allowance, asking `goal` does not return.
+    pub(crate) const SELF_MATCHING_SEARCH: &str = r#"kind: Agent
+name: ag3
+provides:
+  - name: "{{w}} p {{v}}"
+    conditions: ["{{v}}1 p {{w}}", "{{v}} p {{w}} q {{w}}"]
+---
+kind: Agent
+name: o
+provides:
+  - name: goal
+    forSome: [a]
+    conditions: ["1 p {{a}}"]
+---
+kind: Agent
+name: u
+wants:
+  - name: goal
+"#;
+
+    /// Issue #28, with names that stay short: each search node for
+    /// `1 p {{a}}` asks two others a character longer, down to the depth
+    /// cap, so the search runs out on its node allowance, not on the
+    /// length of a goal.
+    pub(crate) const SEARCH_OUT_OF_NODES: &str = r#"kind: Agent
+name: ag
+provides:
+  - name: "{{w}} p {{v}}"
+    conditions: ["{{v}} p {{w}}a", "{{v}} p {{w}}b", "{{v}}c p {{w}}", "{{v}}d p {{w}}"]
+---
+kind: Agent
+name: o
+provides:
+  - name: goal
+    forSome: [a]
+    conditions: ["1 p {{a}}"]
+---
+kind: Agent
+name: u
+wants:
+  - name: goal
+"#;
+
     /// Issue #23's second contract (without the `provides` its SuperAgent
     /// `sa0` had, which the loader refuses): a few goals tied into loops,
     /// each descended again on every path to it. The depth cap is never
@@ -3831,6 +3877,160 @@ bindings:
         );
         let row = rows.iter().find(|r| r.behavior == "b2").unwrap();
         assert_eq!(row.causes[0].kind, crate::query::CauseKind::Unprovided);
+    }
+
+    /// `goal` resolved on its own thread, or `None` if it takes a second.
+    fn goal_within_a_second(t: &Tracker, goal: &str) -> Option<Resolution> {
+        let (t, goal) = (t.clone(), goal.to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(t.resolved().goal(&goal));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(1)).ok()
+    }
+
+    /// Issue #28: the candidate search for `goal`'s row never finished.
+    /// Without the search's own allowance this test does not return.
+    #[test]
+    fn test_a_candidate_search_that_runs_out_is_reported() {
+        let t = crate::test_contracts::load(crate::test_contracts::SELF_MATCHING_SEARCH);
+        let goal = goal_within_a_second(&t, "goal").expect("resolved well under a second");
+
+        // Not kept, and not resolved in full: its one offer rests on a row
+        // whose search ran out, so the row names nothing and says why.
+        assert!(!goal.is_satisfied());
+        assert!(goal.is_over_work_limit());
+        assert_eq!(goal.gap(), None);
+        assert_eq!(goal.get_unsatisfying_offers().len(), 1);
+        let row = &goal.get_unsatisfying_offers()[0].get_resolved_conditions()[0];
+        assert_eq!(row.get_behavior_name(), "1 p {{a}}");
+        assert!(row.get_unsatisfying_offers().is_empty());
+        assert!(row.is_over_work_limit());
+        assert_eq!(row.gap(), Some(&crate::resolve::Gap::WorkLimit));
+
+        // Every reader says so: the list, `validate`'s problems (and no
+        // variable said to be anything: the search may not have reached
+        // what names it), and the want's causes.
+        assert_eq!(t.resolved().over_work_limit(), vec!["goal".to_string()]);
+        assert_eq!(
+            t.problems(),
+            vec![crate::contract::SetProblem::OverWorkLimit("goal".into())]
+        );
+        assert!(t.unnamable_variables().is_empty());
+        let rows = crate::query::unsatisfied(&t, crate::query::QueryOptions::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].causes,
+            vec![crate::query::Cause {
+                behavior: "goal".into(),
+                kind: crate::query::CauseKind::WorkLimit,
+                needed_by: None,
+            }]
+        );
+
+        // Asked again, and cold on a fresh tracker: the same answer, the
+        // same marks, the same serialized form.
+        let warm = t.resolved().goal("goal");
+        let cold = crate::test_contracts::load(crate::test_contracts::SELF_MATCHING_SEARCH)
+            .resolved()
+            .goal("goal");
+        for again in [&warm, &cold] {
+            assert_eq!(again, &goal);
+            assert!(again.is_over_work_limit());
+            assert!(
+                again.get_unsatisfying_offers()[0].get_resolved_conditions()[0]
+                    .is_over_work_limit()
+            );
+            assert_eq!(
+                serde_json::to_string(again).unwrap(),
+                serde_json::to_string(&goal).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_variable_whose_search_ran_out_is_not_said_to_be_anything() {
+        // `a` is also used by `{{a}} is up`, for which `h` holds for any
+        // value. The search for `1 p {{a}}` runs out of nodes, and may have
+        // missed a promise that names one: `a` is not listed.
+        let contract = |conditions: &str| {
+            let yaml = crate::test_contracts::SEARCH_OUT_OF_NODES
+                .replace(
+                    r#"["{{v}} p {{w}}a", "{{v}} p {{w}}b", "{{v}}c p {{w}}", "{{v}}d p {{w}}"]"#,
+                    conditions,
+                )
+                .replace(
+                    r#"conditions: ["1 p {{a}}"]"#,
+                    r#"conditions: ["1 p {{a}}", "{{a}} is up"]"#,
+                );
+            crate::test_contracts::load(&format!(
+                "{}---\nkind: Agent\nname: h\nprovides:\n  - name: \"{{{{y}}}} is up\"\n",
+                yaml
+            ))
+        };
+        let t =
+            contract(r#"["{{v}} p {{w}}a", "{{v}} p {{w}}b", "{{v}}c p {{w}}", "{{v}}d p {{w}}"]"#);
+        let found = t.resolved().propose("1 p {{a}}");
+        assert!(found.over_work_limit);
+        assert!(!found.names("a"));
+        let up = t.resolved().propose("{{a}} is up");
+        assert!(!up.over_work_limit);
+        assert_eq!(up.holding_for_any("a").len(), 1);
+        assert!(t.unnamable_variables().is_empty());
+        assert!(!t
+            .problems()
+            .iter()
+            .any(|p| matches!(p, crate::contract::SetProblem::UnnamableVariable(_))));
+
+        // With `ag`'s search one that finishes (a single chain to the depth
+        // cap, naming nothing), the same holder makes `a` listed.
+        let t = contract(r#"["{{v}} p {{w}}a", "{{v}}c p {{w}}"]"#);
+        let found = t.resolved().propose("1 p {{a}}");
+        assert!(!found.over_work_limit);
+        assert!(!found.names("a"));
+        let listed = t.unnamable_variables();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].agent, "o");
+        assert_eq!(listed[0].variable, "a");
+        assert_eq!(listed[0].holders[0].agent, "h");
+    }
+
+    #[test]
+    fn test_a_search_that_runs_out_for_shared_values_marks_the_goal() {
+        // `a` is shared, so its values are looked for once for the group,
+        // and that search runs out. No reading is found; the condition left
+        // holding `a` says the search ran out, and so does the goal.
+        let yaml = crate::test_contracts::SELF_MATCHING_SEARCH.replace(
+            r#"conditions: ["1 p {{a}}"]"#,
+            r#"conditions: ["1 p {{a}}", "{{a}} is up"]"#,
+        );
+        let t = crate::test_contracts::load(&yaml);
+        let goal = goal_within_a_second(&t, "goal").expect("resolved well under a second");
+        assert!(!goal.is_satisfied());
+        assert!(goal.is_over_work_limit());
+        let conditions = goal.get_unsatisfying_offers()[0].get_resolved_conditions();
+        assert_eq!(conditions[0].get_behavior_name(), "1 p {{a}}");
+        assert!(conditions[0].is_over_work_limit());
+        assert_eq!(conditions[0].gap(), Some(&crate::resolve::Gap::WorkLimit));
+        assert_eq!(t.resolved().over_work_limit(), vec!["goal".to_string()]);
+    }
+
+    #[test]
+    fn test_a_goal_kept_is_not_marked_when_a_search_it_asked_runs_out() {
+        // `z` keeps `goal` outright. `o`'s offer is still there, not kept,
+        // its row's search out of work, but the goal is kept and unmarked.
+        let yaml = format!(
+            "{}---\nkind: Agent\nname: z\nprovides:\n  - name: goal\n",
+            crate::test_contracts::SELF_MATCHING_SEARCH
+        );
+        let t = crate::test_contracts::load(&yaml);
+        let goal = goal_within_a_second(&t, "goal").expect("resolved well under a second");
+        assert!(goal.is_satisfied());
+        assert!(!goal.is_over_work_limit());
+        let row = &goal.get_unsatisfying_offers()[0].get_resolved_conditions()[0];
+        assert!(row.is_over_work_limit());
+        assert!(t.resolved().over_work_limit().is_empty());
+        assert!(t.problems().is_empty());
     }
 
     #[test]

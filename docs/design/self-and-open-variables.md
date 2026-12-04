@@ -410,7 +410,12 @@ Offers keep today's order between promises: agents by name, then
 declaration order. The search uses resolution's two guards: an in-progress
 stack, compared with variables renamed so that the same question under
 different variable names is recognized, and the depth cap
-(`MAX_RESOLVE_DEPTH`, 64).
+(`MAX_RESOLVE_DEPTH`, 64). Each search asked from an empty stack also has a
+work allowance of its own (#28): it stops after 256 search nodes finished
+without their answer being stored, and refuses a goal longer than 4096
+bytes, its variables renamed. A search that stops says so, and a goal not
+kept that relied on it is marked over the work limit. See
+`resolved-view.md`, The candidate search's allowance.
 
 The cap:
 
@@ -554,9 +559,9 @@ command.
 - `Tracker::search` is the candidate search (private to `resolve`, which
   calls it where the readings are built; outside `resolve` the crate
   reaches it only through `Resolved::unnamable`, and the tests through
-  `Resolved::propose(goal)`), returning `Proposals { values, any }`: the
-  value sets found, and the promises that held for any value
-  (`HoldsForAny`). Its stack holds canonical goals; an answer not cut short
+  `Resolved::propose(goal)`), returning `Proposals { values, any,
+  over_work_limit }`: the value sets found, the promises that held for any
+  value (`HoldsForAny`), and whether the search ran out of work (#28). Its stack holds canonical goals; an answer not cut short
   is kept in the tracker's memo by canonical text and spans, with its
   height, for as long as the working agents stay the same, and reused only
   where a cold search from there would not have reached the cap
@@ -566,8 +571,10 @@ command.
   declarations and asks `Resolved::unnamable` (crate-only), which searches
   under one lock: for each declared variable, the search runs on every
   condition using it as written (the promise name's variables open too, so
-  a value named for any asker counts), and the variable is listed when nothing names a value and some promise
-  holds for any. It walks declarations as written, not working agents: each
+  a value named for any asker counts), and the variable is listed when
+  nothing names a value and some promise holds for any. It is not listed
+  when one of those searches ran out of work (#28): that search may not
+  have reached the promise that names it. It walks declarations as written, not working agents: each
   agent's promises (a collective's member and an instance's base included)
   and each instance's own, so a folded member is reported once, under its
   own name and the variable name it wrote, never as the collective or a

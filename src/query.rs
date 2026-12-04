@@ -151,7 +151,9 @@ pub enum CauseKind {
     CutShort,
     /// The want is not kept, but it was not resolved in full: resolution
     /// stopped at the work limit ([`crate::MAX_QUESTION_WORK`]), after that
-    /// many descents a loop or the depth cap kept it from reusing, with
+    /// many descents a loop or the depth cap kept it from reusing, or a
+    /// candidate search it needed stopped after that many search nodes or
+    /// at a goal too long to read (`docs/design/resolved-view.md`), with
     /// promises still untried. Reported for the want itself, first; the
     /// other causes are only as far as resolution went.
     WorkLimit,
@@ -559,9 +561,16 @@ fn conditions(
         vec![true; conditions.len()]
     } else {
         let offers: Vec<&Offer> = resolved.get_unsatisfying_offers().iter().filter(own).collect();
-        // Did the goal's question read this promise in full? Not when it
-        // ran out of work first: the promise then has no offer, or one
-        // resting on a condition the work limit stopped.
+        // Did the goal's question read this promise in full? Not when the
+        // question ran out of work while reading it: the promise then has
+        // no offer, or one resting on a condition marked over the work
+        // limit, and resolved apart, with an allowance of its own, it may
+        // get further. A candidate search that ran out is no reason to
+        // resolve apart: it runs out the same way there. A condition it
+        // marked sends the promise apart all the same, to the same answer;
+        // and where it marked only the goal (a shared group's search ran
+        // out after another condition found values), the offers are already
+        // what any resolution of the promise gives.
         let read_in_full = !offers.is_empty()
             && !offers
                 .iter()

@@ -22,6 +22,11 @@ pub(crate) const MAX_RESOLVE_DEPTH: usize = 64;
 /// Only the descents that are not stored count, because those are the ones
 /// the memo cannot save, and their number is the same whatever was resolved
 /// before. See `docs/design/resolved-view.md`.
+///
+/// It also bounds each candidate search asked from an empty stack, by the
+/// same rule: a search has an allowance of its own, of search nodes
+/// finished without their answer being stored. A goal not kept that relied
+/// on a search that ran out is marked too.
 pub const MAX_QUESTION_WORK: usize = 256;
 
 impl crate::Tracker {
@@ -148,6 +153,8 @@ impl crate::Tracker {
         let mut promise_cut_short = false;
         // Some promise matches the goal, whether or not it made an offer.
         let mut promised = false;
+        // A candidate search for some promise's readings ran out of work.
+        let mut searched_out = false;
 
         for (agent_name, variants) in self.each_working_agent() {
             for variant_agent in variants {
@@ -190,10 +197,11 @@ impl crate::Tracker {
                         .map(|c| c.substitute(&bindings))
                         .collect();
                     let readings = self.readings(behavior, &conditions, &mut state.memo);
-                    let (combinations, below, cut_short) =
+                    let (combinations, below, cut_short, out) =
                         self.resolve_readings(readings, conditions.len(), state);
                     height = deepest(height, below);
                     promise_cut_short |= cut_short;
+                    searched_out |= out;
                     for resolved_conditions in combinations {
                         // if all conditions are satisfied, add this as a satisfied Offer
                         if resolved_conditions.iter().all(|x| x.is_satisfied()) {
@@ -219,11 +227,24 @@ impl crate::Tracker {
         if promise_cut_short && !r.is_satisfied() {
             r = r.with_cut_short();
         }
+        // Not kept, and resting on a candidate search that ran out, or on a
+        // condition marked so: what was not reached could have kept it.
+        // Before the question itself runs out this mark comes only from a
+        // search, which answers the same whatever was asked first.
+        let condition_marked = r.get_unsatisfying_offers().iter().any(|o| {
+            o.get_resolved_conditions()
+                .iter()
+                .any(|c| c.is_over_work_limit())
+        });
+        if (searched_out || condition_marked) && !r.is_satisfied() {
+            r = r.with_over_work_limit();
+        }
         state.in_progress.pop();
         // No offers: nobody promises it, or every promise for it was passed
         // over once the question ran out (`finish` says so too).
         if !has_offers(&r) {
-            r = r.with_gap(if promised {
+            let marked = r.is_over_work_limit();
+            r = r.with_gap(if promised || marked {
                 Gap::WorkLimit
             } else {
                 Gap::Unpromised
@@ -1204,6 +1225,77 @@ provides:
             &["a grows", "c on", "w is covered", "r is ready", "nobody"],
         );
         same_whatever_was_asked_first(&|| crate::test_contracts::load(BY_SELF_AND_BY_HAND), &[]);
+    }
+
+    #[test]
+    fn a_search_that_ran_out_does_not_depend_on_what_was_asked_first() {
+        // Issue #28's contract, with a goal whose own search is the row's,
+        // asked from the other side: the marks and reasons are the same
+        // whichever is asked first, and so is the serialized form.
+        let contract = || {
+            let mut t = crate::test_contracts::load(crate::test_contracts::SELF_MATCHING_SEARCH);
+            t.add_agent(
+                Agent::build("q").with_provides(vec![Behavior::build("other")
+                    .with_for_some(vec!["b".into()])
+                    .with_conditions(vec![String::from("1 p {{b}}")])]),
+            );
+            t
+        };
+        same_whatever_was_asked_first(&contract, &["goal", "other"]);
+        let serialized =
+            |t: &Tracker, goal: &str| serde_json::to_string(&t.resolved().goal(goal)).unwrap();
+        let t = contract();
+        let other_first = (serialized(&t, "other"), serialized(&t, "goal"));
+        let t = contract();
+        let goal_first = (serialized(&t, "goal"), serialized(&t, "other"));
+        assert_eq!(other_first.0, goal_first.1);
+        assert_eq!(other_first.1, goal_first.0);
+        assert!(goal_first.0.contains("\"over_work_limit\":true"));
+    }
+
+    #[test]
+    fn a_search_out_of_nodes_does_not_depend_on_what_was_asked_first() {
+        // The row's search runs out on its node allowance, never on the
+        // length of a goal. `other` asks the same search under another
+        // variable name, and `1 p 2` descends the same promise.
+        let contract = || {
+            let mut t = crate::test_contracts::load(crate::test_contracts::SEARCH_OUT_OF_NODES);
+            t.add_agent(
+                Agent::build("q").with_provides(vec![Behavior::build("other")
+                    .with_for_some(vec!["b".into()])
+                    .with_conditions(vec![String::from("1 p {{b}}")])]),
+            );
+            t
+        };
+        same_whatever_was_asked_first(&contract, &["goal", "other", "1 p 2"]);
+        let serialized =
+            |t: &Tracker, goal: &str| serde_json::to_string(&t.resolved().goal(goal)).unwrap();
+        let t = contract();
+        let other_first = (serialized(&t, "other"), serialized(&t, "goal"));
+        let t = contract();
+        let goal_first = (serialized(&t, "goal"), serialized(&t, "other"));
+        assert_eq!(other_first.0, goal_first.1);
+        assert_eq!(other_first.1, goal_first.0);
+        assert!(goal_first.0.contains("\"over_work_limit\":true"));
+
+        // The want: the same answer cold, and after everything else.
+        let t = contract();
+        let cold = t.resolved().want("u", "goal");
+        assert!(cold.is_over_work_limit());
+        let t = contract();
+        for goal in ["1 p 2", "other", "goal"] {
+            t.resolved().goal(goal);
+        }
+        let warm = t.resolved().want("u", "goal");
+        assert_eq!(warm, cold);
+        assert_eq!(
+            serde_json::to_string(&warm).unwrap(),
+            serde_json::to_string(&cold).unwrap()
+        );
+        assert_eq!(
+            t.resolved().over_work_limit(),
+            vec!["goal".to_string(), "other".to_string()]
+        );
     }
 
     #[test]

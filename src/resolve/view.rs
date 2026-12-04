@@ -119,8 +119,9 @@ impl<'a> Resolved<'a> {
     /// Every goal that was not resolved in full: each working behavior and
     /// each want whose resolution stopped at the work limit
     /// ([`crate::MAX_QUESTION_WORK`]) before it was kept
-    /// ([`Resolution::is_over_work_limit`]). Sorted, each once. Empty for
-    /// any contract resolution gets through.
+    /// ([`Resolution::is_over_work_limit`]), because its question or a
+    /// candidate search it relied on ran out of work. Sorted, each once.
+    /// Empty for any contract resolution gets through.
     ///
     /// Each is asked as a question of its own, as [`Resolved::goal`] asks
     /// it. The finished list is kept in the memo, and so is the wants list
@@ -180,7 +181,7 @@ impl<'a> Resolved<'a> {
 
     /// What promises propose for the variables of `goal`, a name still
     /// holding some: the candidate search, two-sided
-    /// ([`Pattern::unify`]). See [`Proposals`].
+    /// ([`Pattern::unify`]), with its own work allowance. See [`Proposals`].
     ///
     /// Only the tests ask it, and only test builds have it. Resolution
     /// calls the search itself, to choose candidates, and leaves deciding
@@ -190,7 +191,7 @@ impl<'a> Resolved<'a> {
     pub(crate) fn propose(&self, goal: &str) -> Proposals {
         let goal = Pattern::parse_lossy(goal);
         self.tracker
-            .with_state(|state| self.tracker.search(&goal, &mut vec![], &mut state.memo).0)
+            .with_state(|state| self.tracker.search(&goal, &mut state.memo))
     }
 
     /// Of `declarations`, each a promise under the name of the agent that
@@ -202,7 +203,9 @@ impl<'a> Resolved<'a> {
     /// condition using it, as written (the promise name's variables left
     /// open too), against the working agents. The variable is listed when
     /// no search names a value for it and some promise holds for any value
-    /// of it; the holders in the order found, each once.
+    /// of it; the holders in the order found, each once. It is not listed
+    /// when one of those searches ran out of work: that search may not have
+    /// reached the promise that names it.
     pub(crate) fn unnamable(&self, declarations: &[(String, Behavior)]) -> Vec<UnnamableVariable> {
         let tracker = self.tracker;
         tracker.with_state(|state| {
@@ -210,6 +213,7 @@ impl<'a> Resolved<'a> {
             for (agent_name, promise) in declarations {
                 for variable in promise.get_for_some() {
                     let mut named = false;
+                    let mut searched_out = false;
                     let mut holders: Vec<HoldsForAny> = vec![];
                     for condition in promise.get_condition_patterns() {
                         if !condition.vars().contains(variable.as_str()) {
@@ -217,15 +221,16 @@ impl<'a> Resolved<'a> {
                         }
                         // Each search is a question of its own: an empty
                         // stack, the memo shared, as a separate asking has.
-                        let found = tracker.search(condition, &mut vec![], &mut state.memo).0;
+                        let found = tracker.search(condition, &mut state.memo);
                         named |= found.names(variable);
+                        searched_out |= found.over_work_limit;
                         for holder in found.holding_for_any(variable) {
                             if !holders.contains(holder) {
                                 holders.push(holder.clone());
                             }
                         }
                     }
-                    if named || holders.is_empty() {
+                    if named || searched_out || holders.is_empty() {
                         continue;
                     }
                     let found = UnnamableVariable {

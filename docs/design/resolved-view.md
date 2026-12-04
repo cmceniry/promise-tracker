@@ -1,6 +1,6 @@
 # The resolved view
 
-**Status**: Implemented, in issues #6 to #10, #22 and #23
+**Status**: Implemented, in issues #6 to #10, #22, #23 and #28
 **Date**: 2026-11-28
 
 ## Goal
@@ -217,8 +217,9 @@ it is descended cold.
 The most any test from before the limit needs is 64, a single chain down to
 the depth cap. The Kubernetes example needs none.
 
-The candidate search keeps the same storing rule and has no limit of its
-own. It costs nothing in either of the issue's contracts.
+The candidate search keeps the same storing rule, and has an allowance of
+its own (see The candidate search's allowance). It costs nothing in either
+of the issue's contracts.
 
 ### An answer still does not depend on what was asked first
 
@@ -268,6 +269,69 @@ A root that ran out but is kept is not marked, so `over_work_limit()` does
 not list it and `validate` passes it. Its answer is right; the alternatives
 shown for it, and the loops met from it, may be fewer than there are, and
 nothing says so.
+
+### The candidate search's allowance (#28)
+
+Until #28 the search had no limit. A promise that answers the search for
+its own conditions with ever new goals, cut short only by the cycle guard
+and the depth cap, stores nothing, and asking a goal that relied on it did
+not return. Amended here: this section replaces "has no limit of its own".
+
+Each search asked from an empty stack has an allowance of its own: it may
+finish `MAX_QUESTION_WORK` (256) search nodes without their answer being
+stored. Every caller asks from an empty stack (the readings, the gathered
+rows and `unnamable`). The rule is the question's:
+
+- The refusal is checked first on the way into a search node: before the
+  cycle guard, the depth cap and the memo.
+- Only the nodes that finish without their answer being stored count.
+- A node refused proposes nothing and is not stored, so nothing above it
+  is.
+
+So the count is the same cold or warm, for the same reason as a
+question's, and a search's answer is still a pure function of the goal and
+the working agents. A descent that used it is stored exactly as before,
+and no descent's work count changes. The answer says it ran out
+(`Proposals::over_work_limit`).
+
+A goal the search reads is also refused, the same way, when its text, with
+its variables renamed as the memo's key has them, is longer than 4096 bytes
+(`MAX_SEARCH_GOAL_LEN`). So the same question under other variable names is
+treated alike. The node count does not bound the issue's contract on its
+own: a condition that writes one of its name's variables twice doubles the
+goal's text every few levels, so a single chain to the depth cap builds
+names no machine can hold, and matching one such name costs more than the
+rest of the search. That search stops after 19 nodes finished unstored, at
+a name of 5,124 bytes. The length of a goal does not depend on what was
+asked before, so the answer does not either.
+
+The search is not charged to the question's allowance. A stored descent
+skips its searches when asked warm, so the count would differ cold and
+warm unless every such descent stopped being stored, and that would change
+the counts and answers of contracts that resolve today.
+
+What a goal that relied on a search that ran out looks like:
+
+- A condition left holding a variable whose search ran out before naming
+  every variable has no offers, `Gap::WorkLimit`, and the mark. Named in
+  full, it is that, even if the search ran out.
+- A gathered row not kept is marked when its names search ran out, or when
+  a name it descended is marked. With no offers it has `Gap::WorkLimit`.
+- A goal not kept is marked when a search for a promise's readings ran
+  out, or when an unkept condition of its offers is marked. So the mark
+  carries up to the want, as it does for a question that ran out. A goal
+  that is kept is never marked.
+- `unnamable` does not list a variable whose searches did not name it
+  where one of them ran out: that search may not have reached the promise
+  that names it.
+
+Before a question itself runs out, a mark comes only from a search, which
+answers the same whatever was asked first. Stored answers never carry a
+question's mark, but they can carry a search's.
+
+The most any search in the tests from before #28 finishes unstored is 64,
+a single chain down to the depth cap, and the longest goal one reads is 82
+bytes, its variables renamed. The Kubernetes example needs none.
 
 ### What the limit does not bound
 
@@ -326,3 +390,4 @@ what was asked before. Only the finished report is stored.
 | #10 | marks reads the view; the engine's parts become private |
 | #22 | callers move to the view; `Tracker`'s six methods go |
 | #23 | the work limit, and `over_work_limit()` |
+| #28 | the candidate search's own allowance |

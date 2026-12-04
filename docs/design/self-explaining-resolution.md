@@ -2,7 +2,8 @@
 
 **Status**: Decided in issue #11. #12 (the promise behind an offer), #13
 (the reason behind a gap) and #14 (the behavior an offer keeps) are
-implemented. #24 changed what stops a gathered row at the cycle guard
+implemented. #24 changed what stops a gathered row at the cycle guard;
+#28 added `WorkLimit` for a candidate search that ran out
 **Date**: 2026-11-28
 
 ## Goal
@@ -57,7 +58,7 @@ Two identical declarations of one agent are one promise.
 | `Unpromised` | no promise matches it (at the depth cap too) |
 | `Loop` | it, or the gathered row, was already in progress: the cycle guard (a row only when something names it) |
 | `TooDeep` | the chain reached the depth cap, and some promise matches it (a row only when something names it) |
-| `WorkLimit` | the question ran out of work before anything kept it: the descent was refused, or stopped with no offer made; the resolution is marked over the work limit |
+| `WorkLimit` | the question, or a candidate search it relied on, ran out of work before anything kept it: the descent was refused, or stopped with no offer made, or it is a condition or row whose search ran out without naming what it needed; the resolution is marked over the work limit |
 | `Unfound { variables, holds_for_any }` | it is a condition still holding variables, and nothing names a value for `variables`; `holds_for_any` lists the promises that answered them while holding for any value |
 | `Waiting` | it is a condition whose variables are each named somewhere, no reading filled them in, and a sibling condition of the same offer is `Unfound` |
 
@@ -75,6 +76,9 @@ Two identical declarations of one agent are one promise.
   variables with no holders. A row for which names were found, none of
   which made an offer, takes the reason its first name met. That reason is
   `Loop`, `TooDeep` or `WorkLimit`, never `Unpromised`.
+- A condition or gathered row whose candidate search ran out of work
+  (#28) before naming every variable is `WorkLimit`, marked, in place of
+  `Unfound`: what the search did not reach could have named them.
 - A resolution with no offers that ends marked over the work limit is
   `WorkLimit`, whatever else was known.
 
@@ -87,8 +91,9 @@ point is that it runs nothing.
 Neither mark is a reason for having no offers. `cut_short` sits on a goal
 that has offers, none kept, where the reading cap left something untried.
 `over_work_limit` sits on a goal the limit refused, and also on a goal with
-failing offers whose question ran out. Both stay exactly as they are. A goal
-with no offers that has the mark has `Gap::WorkLimit`, set together.
+failing offers whose question, or a candidate search it relied on, ran out
+(#28). Both stay exactly as they are. A goal with no offers that has the
+mark has `Gap::WorkLimit`, set together.
 
 Considered and dropped: one status in place of the two marks and the reason.
 It would change the serialized `cut_short` and `over_work_limit`.
@@ -229,12 +234,14 @@ crate's tests (`with_gap`). A resolution with offers never carries one.
 | `descend`, already in progress | `Loop` |
 | `descend` at the depth cap | `Unpromised` when no promise of any working agent matches the goal, else `TooDeep`; not descended, not stored |
 | `resolve_gathered`, the same row (text and filled-in parts) already in progress | `Loop`: a row in progress has names; not descended, not stored |
-| `resolve_gathered` at the depth cap | the row's own `Unfound` when its search, with its own parts filled in, finds no name; else `TooDeep`; not descended, not stored |
+| `resolve_gathered` at the depth cap | `WorkLimit`, with the mark, when the row's own search ran out; else the row's own `Unfound` when its search, with its own parts filled in, finds no name; else `TooDeep`; not descended, not stored |
 | `descend`, finished with no offers | `Unpromised` when no promise matched, else `WorkLimit` |
+| `resolve_gathered`, not kept, its search ran out or a name it descended is marked | the mark; with no offers, `WorkLimit` |
 | `resolve_gathered`, no name found | `Unfound`, from the row's own search (the one `gathered_names` starts from) |
 | `resolve_gathered`, names found, none made an offer | the reason of the first name descended: `Loop`, `TooDeep` or `WorkLimit`, never `Unpromised` |
 | `DescentState::finish`, an answer with no offers marked over the work limit | `WorkLimit`, replacing any other |
-| a condition left holding a variable (`ConditionGoal::Unbound`) | when the readings are built: `Unfound` for the variables its search names no value for, with the holders; named in full, left to its offer |
+| a condition left holding a variable (`ConditionGoal::Unbound`) | when the readings are built: `Unfound` for the variables its search names no value for, with the holders; `WorkLimit`, with the mark, when instead the search ran out; named in full, left to its offer, even when the search ran out |
+| `descend`, not kept, a search for a promise's readings ran out or a condition of its offers is marked | the mark; with no offers, `WorkLimit` |
 | `resolve_readings`, each offer's conditions once put together | a condition named in full: `Waiting` beside an `Unfound` sibling, else `Unfound` for all its variables, no holders |
 
 The readings are built only while the question still has work: `descend`
