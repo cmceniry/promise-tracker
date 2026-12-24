@@ -320,6 +320,9 @@ for `1 p 2`, took 7.6 GB in five seconds. It is now refused at once.
   count is the same cold or warm.
 - The mark carries up to the want as a search's does. `over_work_limit()` and
   the unsatisfied report name the want.
+- A goal whose own name is over the limit is reported with that as the reason,
+  and its name shortened. Of any other goal the sentence says that it may rest
+  on such a name (#84).
 
 The check is written once, in the guard all the walks call (see One guard).
 

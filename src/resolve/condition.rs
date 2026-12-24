@@ -125,7 +125,13 @@ fn short_name(written: &Pattern, values: &Bindings, len: usize) -> Pattern {
         .filter(|(start, _)| *start < shown.len())
         .map(|(start, end)| (*start, (*end).min(shown.len())))
         .collect();
-    Pattern::parse_lossy(&format!("{}… ({} bytes)", shown, len)).with_bound(&bound)
+    Pattern::parse_lossy(&shortened(filled.source(), len)).with_bound(&bound)
+}
+
+/// How a text of `len` bytes too long to read is shown, given at least as
+/// much of its `start` as is shown.
+pub(crate) fn shortened(start: &str, len: usize) -> String {
+    format!("{}… ({} bytes)", cut(start, SHOWN), len)
 }
 
 /// The start of `text`, at most `at` bytes, ending between two characters.

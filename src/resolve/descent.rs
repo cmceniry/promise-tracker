@@ -39,7 +39,7 @@ pub const MAX_QUESTION_WORK: usize = 256;
 /// ([`Resolution::is_over_work_limit`]). A question goes on after it, with
 /// one less of its work left; a search says it ran out.
 /// See `docs/design/resolved-view.md`.
-pub(super) const MAX_GOAL_LEN: usize = 4096;
+pub(crate) const MAX_GOAL_LEN: usize = 4096;
 
 impl crate::Tracker {
     /// `want` as `agent` wrote it, when the agent wants it and a

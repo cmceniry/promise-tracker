@@ -9,11 +9,12 @@ mod readings;
 mod search;
 mod view;
 
-// The marks leave out the conditions resolution does not build. The tracker
+// The marks leave out the conditions resolution does not build, and the
+// sentence on a name too long to read shows it the same way. The tracker
 // holds the memo, and its membership check rotates loops the
 // way the descent does; the rest of the engine stays inside `resolve`.
-pub(crate) use condition::is_too_long;
-pub(crate) use descent::{rotate_to_first, SharedMemo};
+pub(crate) use condition::{is_too_long, shortened};
+pub(crate) use descent::{rotate_to_first, SharedMemo, MAX_GOAL_LEN};
 // For the tests that drive the descent by hand (`descent.rs`).
 #[cfg(test)]
 use descent::DescentState;

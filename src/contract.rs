@@ -50,7 +50,7 @@
 //! what a list of its kind goes under.
 
 use crate::components::Item;
-use crate::resolve::UnnamableVariable;
+use crate::resolve::{shortened, UnnamableVariable, MAX_GOAL_LEN};
 use crate::validate::check_items;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
@@ -333,10 +333,16 @@ impl fmt::Display for SetProblem {
                 "circular dependency: {}; these promises depend on themselves, so nothing can keep them",
                 closed_chain(chain)
             ),
+            SetProblem::OverWorkLimit(goal) if goal.len() > MAX_GOAL_LEN => write!(
+                f,
+                "`{}` is not resolved in full: its name is too long to read (over {} bytes)",
+                shortened(goal, goal.len()),
+                MAX_GOAL_LEN
+            ),
             SetProblem::OverWorkLimit(goal) => write!(
                 f,
-                "`{}` is not resolved in full: its promises lead back to themselves, or on to ever longer names; resolution, or a search for values it needed, stopped before it finished",
-                goal
+                "`{}` is not resolved in full: its promises lead back to themselves, on to ever longer names or down chains too deep to follow, or rest on a name too long to read (over {} bytes); resolution, or a search for values it needed, stopped before it finished",
+                goal, MAX_GOAL_LEN
             ),
             SetProblem::KeptNotInFull(goal) => write!(
                 f,
@@ -1174,9 +1180,29 @@ wants:
         assert_eq!(
             sentences(&t),
             vec![
-                "`a` is not resolved in full: its promises lead back to themselves, or on to ever longer names; resolution, or a search for values it needed, stopped before it finished",
+                "`a` is not resolved in full: its promises lead back to themselves, on to ever longer names or down chains too deep to follow, or rest on a name too long to read (over 4096 bytes); resolution, or a search for values it needed, stopped before it finished",
             ]
         );
+    }
+
+    #[test]
+    fn a_name_too_long_to_read_is_the_reason_given() {
+        // Written out in full, with nothing that loops or grows.
+        let contract = |len: usize| {
+            format!(
+                "kind: Agent\nname: a\nprovides:\n  - name: {}\n    conditions: [b]\n---\n\
+                 kind: Agent\nname: z\nprovides:\n  - name: b\n",
+                "x".repeat(len)
+            )
+        };
+        assert_eq!(
+            sentences(&load(&contract(4097))),
+            vec![format!(
+                "`{}… (4097 bytes)` is not resolved in full: its name is too long to read (over 4096 bytes)",
+                "x".repeat(64)
+            )]
+        );
+        assert!(sentences(&load(&contract(4096))).is_empty());
     }
 
     #[test]
