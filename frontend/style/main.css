@@ -64,7 +64,7 @@ body {
     margin-bottom: 0.5rem;
 }
 
-/* Promise Network Graph Styles */
+/* Promise Graph Styles */
 .promise-network-container {
     width: 100%;
     min-height: 400px;
@@ -74,13 +74,6 @@ body {
 
 .promise-network-container canvas {
     display: block;
-}
-
-/* Ensure the graph canvas container takes full width */
-.promise-network-container > div[id^="graph-container-"] {
-    width: 100%;
-    height: 400px;
-    min-height: 300px;
 }
 
 /* Legend styles */
@@ -105,17 +98,8 @@ body {
     display: inline-block;
 }
 
-.promise-network-legend-color.circle {
-    border-radius: 50%;
-}
-
 /* Responsive adjustments */
 @media (max-width: 768px) {
-    .promise-network-container > div[id^="graph-container-"] {
-        height: 300px;
-        min-height: 250px;
-    }
-
     .promise-network-legend {
         font-size: 0.75em;
         gap: 0.5rem;

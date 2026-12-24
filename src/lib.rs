@@ -3,7 +3,6 @@ pub mod contract;
 pub mod diagram;
 pub mod fold;
 pub mod marks;
-pub mod network_diagram;
 pub mod promise_graph;
 pub mod query;
 pub mod trace;

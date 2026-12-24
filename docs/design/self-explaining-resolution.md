@@ -152,11 +152,8 @@ serialized, compared or printed changes.
 `Offer::get_behavior()` remains, for the other question: whether an offer
 answers a gathered row at all.
 
-`src/network_diagram.rs` was checked and gives a different answer. It links
-a gathered row's provider under the row's pattern text, never under the
-behavior the offer keeps. Its only consumer, the `PromiseNetworkGraph`
-component, is not mounted in any view. Making it agree means deciding how
-that graph draws a gathered row, a view decision left open.
+`src/network_diagram.rs` gave a different answer. It and its only consumer,
+the unmounted `PromiseNetworkGraph` component, were removed in issue #35.
 
 ## The promise behind an offer, as implemented
 
