@@ -1,5 +1,6 @@
 use crate::components::behavior::Behavior;
 use crate::components::pattern::{self_bindings, Bindings, Pattern};
+use crate::resolve::MAX_GOAL_LEN;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -317,7 +318,7 @@ impl Agent {
 }
 
 /// How many condition expansions one promise may go through before reduction
-/// gives up and passes the rest through untouched. A parameterized condition
+/// gives up and leaves the promise as written. A parameterized condition
 /// can name something longer than itself, so expansion is not guaranteed to
 /// settle on its own.
 const MAX_REDUCE_STEPS: usize = 1_000;
@@ -329,6 +330,13 @@ const MAX_REDUCE_STEPS: usize = 1_000;
 /// (`forSome`). Its conditions come along holding them, so the variables are
 /// declared on the outer promise too, renamed (`kc` to `kc_2`, ...) where
 /// the outer promise already uses the name.
+///
+/// A promise that does not settle, within `MAX_REDUCE_STEPS` expansions and
+/// without a condition too long to read (`MAX_GOAL_LEN`), is returned as
+/// written. The agent still makes every promise its conditions are met by, so
+/// resolution goes through them one by one, under its own limits. Half
+/// expanded, it would have up to a thousand conditions, each longer than the
+/// last, and every one of them would be resolved (#31).
 fn reduce_one(behavior: &Behavior, provides: &[Behavior]) -> Behavior {
     let own = behavior.get_name().clone();
     let mut for_some: Vec<String> = behavior.get_for_some().to_vec();
@@ -343,10 +351,8 @@ fn reduce_one(behavior: &Behavior, provides: &[Behavior]) -> Behavior {
 
     while let Some(condition) = queue.pop() {
         steps += 1;
-        if steps > MAX_REDUCE_STEPS {
-            external.insert(condition);
-            external.extend(queue.drain(..));
-            break;
+        if steps > MAX_REDUCE_STEPS || condition.source().len() > MAX_GOAL_LEN {
+            return behavior.clone();
         }
         // A condition that comes back around to the promise carrying it is not
         // met from inside — it is what makes the promise unkeepable. Keeping it
@@ -886,6 +892,25 @@ provides:
                 Behavior::build("outer").with_conditions(vec![String::from("external/p1")]),
             ]
         );
+    }
+
+    #[test]
+    fn test_reduce_leaves_a_promise_that_never_settles_as_written() {
+        // Each condition is met inside and names something longer: one
+        // letter more, or twice as long. The first would go on to the cap on
+        // steps; the second to a name no machine can hold long before.
+        for longer in ["{{x}}x up", "{{x}}-{{x}} up"] {
+            let mut a = Agent::build("sa").with_provides(vec![
+                Behavior::build("b").with_conditions(vec!["x up".into(), "c".into()]),
+                Behavior::build("c").with_conditions(vec!["outside".into()]),
+                Behavior::build("{{x}} up").with_conditions(vec![longer.into()]),
+            ]);
+            a.reduce();
+            assert_eq!(
+                a.provides[0],
+                Behavior::build("b").with_conditions(vec!["x up".into(), "c".into()])
+            );
+        }
     }
 
     #[test]

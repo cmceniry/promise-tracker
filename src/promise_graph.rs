@@ -5,10 +5,10 @@
 //! offers become dashed "missing" ghost nodes so unmet needs stay visible
 //! in the graph.
 
-use crate::resolve::{Offer, Resolution};
+use crate::resolve::{AnswerId, Resolution};
 use crate::Tracker;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// What relationship an edge represents: a top-level want, or a condition
 /// a provider needs in order to keep one of its promises.
@@ -142,7 +142,16 @@ impl PromiseGraphBuilder {
 
     /// `requirer` needs the resolution's behavior: emit one edge per offer,
     /// or a ghost edge when there are no offers at all.
-    fn emit_requirement(&mut self, requirer: &str, kind: PromiseKind, resolution: &Resolution) {
+    ///
+    /// `walked` holds the answers already gone through in this resolution:
+    /// what is under one does not depend on who asked, so once is enough.
+    fn emit_requirement(
+        &mut self,
+        requirer: &str,
+        kind: PromiseKind,
+        resolution: &Resolution,
+        walked: &mut HashSet<AnswerId>,
+    ) {
         let behavior = resolution.get_behavior_name();
         let satisfied = resolution.get_satisfying_offers();
         let unsatisfied = resolution.get_unsatisfying_offers();
@@ -154,33 +163,30 @@ impl PromiseGraphBuilder {
         }
         // An offer answering a gathered row is drawn under the concrete
         // behavior it keeps; the goal itself names none.
-        for offer in satisfied {
-            let kept = resolution.kept_by(offer);
-            self.emit_offer(requirer, kind, kept, offer, true);
+        for (offers, held) in [(satisfied, true), (unsatisfied, false)] {
+            for offer in offers {
+                let provider = offer.get_agent_name();
+                self.add_agent_node(provider);
+                self.merge_edge(requirer, provider, resolution.kept_by(offer), kind, held);
+            }
         }
-        for offer in unsatisfied {
-            let kept = resolution.kept_by(offer);
-            self.emit_offer(requirer, kind, kept, offer, false);
+        if !walked.insert(resolution.answer_id()) {
+            return;
         }
-    }
-
-    fn emit_offer(
-        &mut self,
-        requirer: &str,
-        kind: PromiseKind,
-        behavior: &str,
-        offer: &Offer,
-        satisfied: bool,
-    ) {
-        let provider = offer.get_agent_name();
-        self.add_agent_node(provider);
-        self.merge_edge(requirer, provider, behavior, kind, satisfied);
         // Conditions become edges from the provider: it needs them to keep
         // its promise. Unsatisfying offers still recurse — their satisfied
         // condition subtrees draw green.
-        for condition in offer.get_resolved_conditions() {
-            self.emit_requirement(provider, PromiseKind::Condition, condition);
+        for offer in satisfied.iter().chain(unsatisfied) {
+            for condition in offer.get_resolved_conditions() {
+                let provider = offer.get_agent_name();
+                self.emit_requirement(provider, PromiseKind::Condition, condition, walked);
+            }
         }
+    }
+
+    /// What `agent`'s want resolved to, drawn from the wanter down.
+    fn emit_want(&mut self, agent: &str, resolution: &Resolution) {
+        self.emit_requirement(agent, PromiseKind::Want, resolution, &mut HashSet::new());
     }
 
     /// Every node some edge starts or ends at.
@@ -261,11 +267,11 @@ pub fn promise_graph_with(tracker: &Tracker, fold_alternatives: bool) -> Promise
             }
             match unfolded.as_mut() {
                 Some(unfolded) => {
-                    unfolded.emit_requirement(agent_name, PromiseKind::Want, resolution);
+                    unfolded.emit_want(agent_name, resolution);
                     let folded = resolution.clone().without_unneeded_alternatives();
-                    builder.emit_requirement(agent_name, PromiseKind::Want, &folded);
+                    builder.emit_want(agent_name, &folded);
                 }
-                None => builder.emit_requirement(agent_name, PromiseKind::Want, resolution),
+                None => builder.emit_want(agent_name, resolution),
             }
         }
     }

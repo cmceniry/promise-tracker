@@ -443,11 +443,9 @@ bytes, its variables renamed. The Kubernetes example needs none.
 ### What the limit does not bound
 
 The limit is on descents that cannot be stored. A contract with no loop and
-no chain to the depth cap spends none of it, however large its answer. A
-resolution is a tree, so a contract whose goals share conditions many levels
-deep (each of 24 goals needing the next twice) has an answer of millions of
-nodes, and building it takes as long as it did before the limit. That is a
-different cause from the one in #23, and it is not addressed here.
+no chain to the depth cap spends none of it, however large its answer. That
+answer is not bounded, but it is held once per goal: see The slow shapes, the
+large answer.
 
 The text held for one promise is bounded another way (#82). It has at most
 256 readings, each with its conditions, and the name of each condition is at
@@ -470,9 +468,7 @@ its own, so a promise with 30 shared variables that take values of nearly
 4,000 bytes can still pass 400 MB and take minutes.
 
 `validate` asks `over_work_limit()` and `kept_not_in_full()`, which resolve
-every root, so
-`validate` now takes as long on such a contract as `check-unsatisfied`
-does. Before #23 it resolved nothing.
+every root. Before #23 it resolved nothing.
 
 Considered and dropped:
 
@@ -481,6 +477,66 @@ Considered and dropped:
 - *A limit on all descents, stored or not.* Simpler to state, but the count
   would then depend on what the memo already held, and so would the answer.
 - *A time limit.* Not repeatable.
+
+### The slow shapes
+
+#23 began with 33 of 610 generated contracts that did not finish in 20
+seconds. Its generator is lost, and five of the 33 were never looked at. The
+one in `src/resolve/slow_contracts.rs` (#31) writes contracts of the same
+kind, resolves each in a process of its own, and fails when one takes over 10
+seconds. It is ignored; the command that runs it is at the top of the file.
+
+Every contract found slow has one of these shapes:
+
+| Shape | What bounds it |
+|---|---|
+| Goals tied into loops, or on chains to the depth cap, descended on every path (#23) | `MAX_QUESTION_WORK`, for each question |
+| A candidate search that branches without end (#28) | `MAX_QUESTION_WORK`, for each search |
+| A name that grows at each step until it cannot be held (#29) | `MAX_GOAL_LEN` |
+| A promise folded into a collective that expands without end (#31) | `reduce()` leaves it as written; see `parameterized-behaviors.md`, the caps |
+| The large answer: goals sharing conditions many levels deep (#31) | nothing, but its parts are shared; see below |
+
+Before #31, 13 of the first 622 contracts took over a second, 8 of them over 10,
+and the next passed 2 GB. The fourth shape was behind 12 of the 13. After it, none
+of 4000 takes over 4 seconds on a quiet machine, everything resolution is asked of a whole
+contract counted. The 15 that take over one each have goals over the work
+limit. The two slowest spend it in candidate searches, many of them, each
+within its allowance.
+
+*The large answer.* A resolution reads as a tree, so where each of 24 goals
+needs the next by two ways it has millions of nodes. The descent never took
+that many steps, since each goal is stored, but every use of a stored answer
+copied all of it. Now copies share their offers (`Arc`), so the answer is held
+once per goal, whatever number of paths lead to it. What depends on how a goal
+was reached is on the copy, not on what is shared (`as_reached_by`). With two
+ways at each step, and two conditions nobody promises under the last, resolving
+every root:
+
+| Steps | Nodes as a tree | Copied | Shared |
+|---|---|---|---|
+| 14 | 32,767 | 26 ms, 56 MB | under 1 ms, 5 MB |
+| 18 | 524,287 | 387 ms, 822 MB | under 1 ms, 5 MB |
+| 22 | 8,388,607 | not run | under 1 ms, 5 MB |
+
+A reader that gathers something from an answer goes through each shared part
+once, not once per path (`Resolution::answer_id`): the causes of an
+unsatisfied want, the Overview graph and the fold of unneeded alternatives.
+The trace, the marks and the unused promises already went by name. So
+`validate`, the Overview, the Trace and the Inventory do not depend on the
+size of the tree.
+
+What writes the whole tree out does, and that is accepted: `simulate`,
+`check-unsatisfied` without `--summary`, the text view and the sequence
+diagram. Their output is that long, and it doubles with every step.
+With one such condition under the last step, `check-unsatisfied` writes 49,150
+lines at 14 steps (0.2 s), 196,606 at 16 (0.9 s) and 786,430 at 18 (3.7 s, 58 MB
+of text). It starts to hurt at about
+16. The largest answer to a want of the Kubernetes example has 7,260 nodes.
+`==` and `Debug` on a resolution walk the tree too.
+
+A limit on the size of an answer was not added: it would leave out what a
+reader that gathers can now read in full, to spare one whose output is too long
+to read anyway.
 
 ## Loops
 

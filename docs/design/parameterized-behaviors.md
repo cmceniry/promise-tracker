@@ -179,11 +179,24 @@ Two caps close it, and both are in the code:
 | Cap | What it bounds |
 |---|---|
 | `MAX_RESOLVE_DEPTH` (64) | how deep a chain of conditions may go before resolution stops descending |
-| `MAX_REDUCE_STEPS` (1000) | how many expansions one promise may go through in `reduce()` before the remainder passes through untouched |
+| `MAX_REDUCE_STEPS` (1000) | how many expansions one promise may go through in `reduce()` before it is left as written |
 
 The cleaner fix is a rule that a condition may not extend the term it belongs
 to, which would restore a real finiteness argument in place of a numeric bound.
 The caps are what ships, with a test asserting an ever-growing goal terminates.
+
+*Amended (#31).* A promise that reached `MAX_REDUCE_STEPS` used to keep what it
+had been expanded to, the remainder passing through untouched. That was up to a
+thousand conditions, each longer than the last and each a goal to resolve, and
+where the name doubles at each step the expansion used up all memory before
+resolution, with its own limits, was asked anything. Now such a promise is left
+as written, and so is one that comes to a condition longer than `MAX_GOAL_LEN`
+(4096 bytes). The collective still makes the promises its conditions are met by,
+so resolution goes through them one at a time, as it does unfolded. The cost is
+to a collective that would have settled past either limit. A chain of more than a
+thousand steps inside it now reaches `MAX_RESOLVE_DEPTH`, and a condition over
+4096 bytes that it met itself is now refused as too long to read. Both are the
+answers it has unfolded.
 
 ### Explicit non-goal: capacity
 

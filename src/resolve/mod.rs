@@ -1,12 +1,15 @@
 use crate::components::{mark_spans, merge_spans, Behavior};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 mod condition;
 mod descent;
 mod readings;
 mod search;
+#[cfg(test)]
+mod slow_contracts;
 mod view;
 
 // The marks leave out the conditions resolution does not build, and the
@@ -33,8 +36,12 @@ pub type Spans = Vec<(usize, usize)>;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Resolution {
     behavior_name: String,
-    satisfying_offers: Vec<Offer>,
-    unsatisfying_offers: Vec<Offer>,
+    /// The offers are shared by every copy of the answer: a goal many
+    /// others need is one list, however many paths lead to it. Read as a
+    /// tree, the answer can be far larger than what is held
+    /// (`docs/design/resolved-view.md`).
+    satisfying_offers: Arc<Vec<Offer>>,
+    unsatisfying_offers: Arc<Vec<Offer>>,
     /// The parts of `behavior_name` that whoever needs it filled in: its own
     /// `{{!self}}` or Instance binding, a value the promise's goal bound, or
     /// one a sibling condition found. Empty when the name was written out.
@@ -77,6 +84,12 @@ pub struct Resolution {
     #[serde(skip)]
     shortened: bool,
 }
+
+/// Which answer a resolution holds: copies of one answer, however each was
+/// reached, have the same. Only good while the resolutions it was taken from
+/// are held ([`Resolution::answer_id`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct AnswerId(*const Vec<Offer>, *const Vec<Offer>);
 
 /// Why a goal has no offers, as resolution found it. Read through
 /// [`Resolution::gap`]; see `docs/design/self-explaining-resolution.md`.
@@ -144,8 +157,8 @@ impl Resolution {
     pub fn new(behavior_name: &str) -> Resolution {
         Resolution {
             behavior_name: String::from(behavior_name),
-            satisfying_offers: vec![],
-            unsatisfying_offers: vec![],
+            satisfying_offers: Arc::default(),
+            unsatisfying_offers: Arc::default(),
             bound: vec![],
             cut_short: false,
             over_work_limit: false,
@@ -261,7 +274,7 @@ impl Resolution {
         for offer in self
             .satisfying_offers
             .iter()
-            .chain(&self.unsatisfying_offers)
+            .chain(self.unsatisfying_offers.iter())
         {
             if offer.behavior.is_none() {
                 spans = merge_spans(&spans, &offer.bound);
@@ -302,7 +315,7 @@ impl Resolution {
         for offer in self
             .satisfying_offers
             .iter()
-            .chain(&self.unsatisfying_offers)
+            .chain(self.unsatisfying_offers.iter())
         {
             out.push(format!(
                 "{}{}: {}",
@@ -317,23 +330,23 @@ impl Resolution {
     }
 
     fn offers_mut(&mut self) -> impl Iterator<Item = &mut Offer> {
-        self.satisfying_offers
+        Arc::make_mut(&mut self.satisfying_offers)
             .iter_mut()
-            .chain(self.unsatisfying_offers.iter_mut())
+            .chain(Arc::make_mut(&mut self.unsatisfying_offers).iter_mut())
     }
 
     pub fn add_satisfying_offer(mut self, offer: Offer) -> Resolution {
-        self.satisfying_offers.push(offer);
+        Arc::make_mut(&mut self.satisfying_offers).push(offer);
         self
     }
 
     pub fn add_satisfying_offers(mut self, offers: Vec<Offer>) -> Resolution {
-        self.satisfying_offers.extend(offers);
+        Arc::make_mut(&mut self.satisfying_offers).extend(offers);
         self
     }
 
     pub fn add_unsatisfying_offer(mut self, offer: Offer) -> Resolution {
-        self.unsatisfying_offers.push(offer);
+        Arc::make_mut(&mut self.unsatisfying_offers).push(offer);
         self
     }
 
@@ -354,17 +367,40 @@ impl Resolution {
     ///
     /// Display only: whether anything is satisfied never changes, and doing
     /// it twice changes nothing more.
-    pub fn without_unneeded_alternatives(mut self) -> Resolution {
+    pub fn without_unneeded_alternatives(self) -> Resolution {
+        self.folded(&mut HashMap::new())
+    }
+
+    /// The fold, each answer once: the copies of an answer share what it is
+    /// folded to, as they share the answer.
+    fn folded(&self, done: &mut HashMap<AnswerId, Resolution>) -> Resolution {
+        let mut folded = self.clone();
+        if let Some(known) = done.get(&self.answer_id()) {
+            folded.satisfying_offers = known.satisfying_offers.clone();
+            folded.unsatisfying_offers = known.unsatisfying_offers.clone();
+            return folded;
+        }
         if self.is_satisfied() {
-            self.unsatisfying_offers.clear();
+            folded.unsatisfying_offers = Arc::default();
         }
-        for offer in self.offers_mut() {
-            offer.resolved_conditions = std::mem::take(&mut offer.resolved_conditions)
-                .into_iter()
-                .map(Resolution::without_unneeded_alternatives)
-                .collect();
+        for offer in folded.offers_mut() {
+            for condition in &mut offer.resolved_conditions {
+                *condition = condition.folded(done);
+            }
         }
-        self
+        done.insert(self.answer_id(), folded.clone());
+        folded
+    }
+
+    /// Which answer this is, for a reader that goes through each answer
+    /// once and not once per path to it. What hangs under two resolutions
+    /// with the same id is the same; the name, and how it was reached, are
+    /// each resolution's own.
+    pub(crate) fn answer_id(&self) -> AnswerId {
+        AnswerId(
+            Arc::as_ptr(&self.satisfying_offers),
+            Arc::as_ptr(&self.unsatisfying_offers),
+        )
     }
 
     /// Returns the behavior name
@@ -407,7 +443,7 @@ impl Resolution {
             )
         };
         let mut ret: Vec<String> = vec![];
-        for offer in &self.satisfying_offers {
+        for offer in self.satisfying_offers.iter() {
             let colorized_agent = "|->".green();
             let spacer_offer = "   ".green();
             let mut offer_lines = offer.to_colorized_compressed_strings();
@@ -427,7 +463,7 @@ impl Resolution {
             }
             ret.extend(offer_lines);
         }
-        for offer in &self.unsatisfying_offers {
+        for offer in self.unsatisfying_offers.iter() {
             let colorized_agent = "|->".red();
             let spacer_offer = "   ".red();
             let mut offer_lines = offer.to_colorized_compressed_strings();
@@ -464,7 +500,7 @@ impl Resolution {
             )];
         }
         let mut ret = vec![];
-        for offer in &self.satisfying_offers {
+        for offer in self.satisfying_offers.iter() {
             let mut children = offer.to_strings_compressed(use_color);
             children[0] = format!(
                 "{} {} {}",
@@ -481,7 +517,7 @@ impl Resolution {
             }
             ret.extend(children);
         }
-        for offer in &self.unsatisfying_offers {
+        for offer in self.unsatisfying_offers.iter() {
             let mut children = offer.to_strings_compressed(use_color);
             children[0] = format!(
                 "{} {} {}",
@@ -514,7 +550,7 @@ impl Resolution {
         } else {
             self.behavior_name.red().to_string()
         }];
-        for offer in &self.satisfying_offers {
+        for offer in self.satisfying_offers.iter() {
             let mut offer_lines = offer.to_colorized_strings();
             offer_lines[0] = format!("  {} {}", "|->".green(), &offer_lines[0]);
             for i in 1..offer_lines.len() {
@@ -522,7 +558,7 @@ impl Resolution {
             }
             ret.extend(offer_lines);
         }
-        for offer in &self.unsatisfying_offers {
+        for offer in self.unsatisfying_offers.iter() {
             let mut offer_lines = offer.to_colorized_strings();
             offer_lines[0] = format!("  {} {}", "|->".red(), &offer_lines[0]);
             for i in 1..offer_lines.len() {
@@ -562,9 +598,9 @@ impl PartialEq for Resolution {
         if self.unsatisfying_offers.len() != other.unsatisfying_offers.len() {
             return false;
         }
-        for self_offer in &self.satisfying_offers {
+        for self_offer in self.satisfying_offers.iter() {
             let mut found = false;
-            for other_offer in &other.satisfying_offers {
+            for other_offer in other.satisfying_offers.iter() {
                 if self_offer == other_offer {
                     found = true;
                     break;
@@ -574,9 +610,9 @@ impl PartialEq for Resolution {
                 return false;
             }
         }
-        for self_offer in &self.unsatisfying_offers {
+        for self_offer in self.unsatisfying_offers.iter() {
             let mut found = false;
-            for other_offer in &other.unsatisfying_offers {
+            for other_offer in other.unsatisfying_offers.iter() {
                 if self_offer == other_offer {
                     found = true;
                     break;

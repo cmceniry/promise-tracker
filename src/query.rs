@@ -30,10 +30,10 @@
 //!   [`unsatisfied`] or [`unused`].
 
 use crate::components::Behavior;
-use crate::resolve::{Gap, Offer, Resolution};
+use crate::resolve::{AnswerId, Gap, Offer, Resolution};
 use crate::{HoldsForAny, Tracker};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// The display options that shape a query's lists.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,7 +368,7 @@ pub fn unsatisfied(tracker: &Tracker, options: QueryOptions) -> Vec<UnsatisfiedR
             continue;
         }
         let mut causes: BTreeSet<Cause> = BTreeSet::new();
-        leaf_causes(resolution, None, &mut causes);
+        leaf_causes(resolution, None, &mut HashSet::new(), &mut causes);
         // Where the cap cut resolution short, that is said first: the
         // rest are only as far as resolution went.
         let (cut_short, rest): (Vec<Cause>, Vec<Cause>) = causes
@@ -448,8 +448,14 @@ pub fn unused(tracker: &Tracker, options: QueryOptions) -> Vec<UnusedBehavior> {
 
 /// Descend through an unsatisfied resolution to the behaviors nothing keeps.
 /// A goal with no offers is a cause by the reason resolution gives for it
-/// ([`Resolution::gap`]); nothing is worked out here.
-fn leaf_causes(resolution: &Resolution, needed_by: Option<CauseSite>, out: &mut BTreeSet<Cause>) {
+/// ([`Resolution::gap`]); nothing is worked out here. `walked` holds the
+/// answers already gone through in this resolution.
+fn leaf_causes(
+    resolution: &Resolution,
+    needed_by: Option<CauseSite>,
+    walked: &mut HashSet<AnswerId>,
+    out: &mut BTreeSet<Cause>,
+) {
     let behavior = resolution.get_behavior_name();
     let offers = resolution.get_unsatisfying_offers();
     if offers.is_empty() && resolution.get_satisfying_offers().is_empty() {
@@ -484,6 +490,10 @@ fn leaf_causes(resolution: &Resolution, needed_by: Option<CauseSite>, out: &mut 
             needed_by: needed_by.clone(),
         });
     }
+    // What is under it does not depend on who asked: once is enough.
+    if !walked.insert(resolution.answer_id()) {
+        return;
+    }
     for offer in offers {
         let site = CauseSite {
             agent: offer.get_agent_name().to_string(),
@@ -492,7 +502,7 @@ fn leaf_causes(resolution: &Resolution, needed_by: Option<CauseSite>, out: &mut 
         };
         for condition in offer.get_resolved_conditions() {
             if !condition.is_satisfied() {
-                leaf_causes(condition, Some(site.clone()), out);
+                leaf_causes(condition, Some(site.clone()), walked, out);
             }
         }
     }
@@ -1038,7 +1048,7 @@ provides:
             let r = Resolution::new(promise)
                 .add_unsatisfying_offer(Offer::new_conditional("p", vec![condition]));
             let mut out = BTreeSet::new();
-            leaf_causes(&r, None, &mut out);
+            leaf_causes(&r, None, &mut HashSet::new(), &mut out);
             out.into_iter().map(|c| (c.behavior, c.kind)).collect::<Vec<_>>()
         };
         // A goal, and a row, that resolution says were cut by a loop are

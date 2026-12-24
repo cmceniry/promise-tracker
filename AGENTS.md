@@ -94,6 +94,12 @@ just dev-leptos       # Run frontend dev server
   every depth, a behavior that is kept loses its offers that are not kept,
   each with everything it rests on; a behavior nobody keeps keeps them all.
   Display only (see `docs/design/fold-alternatives.md`).
+  A resolution reads as a tree, but copies of an answer share their offers
+  (`Arc`), so it is held once per goal. A reader that gathers something walks
+  each `Resolution::answer_id` once; only what writes the tree out walks every
+  path. `slow_contracts.rs` (tests only) holds the slow shapes and an
+  `#[ignore]` generator that looks for more (see `docs/design/resolved-view.md`,
+  "The slow shapes")
   `Offer::promise()` is the declaration that made an offer, and
   `Resolution::gap()` why a goal has no offers (`Gap`: unpromised, loop,
   too deep, work limit, unfound, waiting), set where resolution decides it
