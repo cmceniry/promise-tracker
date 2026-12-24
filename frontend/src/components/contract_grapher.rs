@@ -172,13 +172,11 @@ pub fn ContractGrapher(
         // A short debounce only to coalesce bursts (a followed directory
         // landing many cards at once); a rebuild itself is cheap.
         let handle = Timeout::new(50, move || {
-            // If no contracts, clear everything
+            // With no contracts the detailed view has nothing to select. The
+            // trackers are still built, empty: a missing one means loading.
             if current_contracts.is_empty() {
-                set_main_tracker.set(None);
-                set_sim_trackers.set(HashMap::new());
                 set_d_component.set("---".to_string());
                 set_d_behavior.set("---".to_string());
-                return;
             }
 
             // Skip if any (unfollowed) contract has an error; a followed card

@@ -128,7 +128,8 @@ fn PromiseGraphLegend() -> impl IntoView {
 #[component]
 pub fn PromiseGraphView(
     #[prop(into)] tracker: Signal<Option<Tracker>>,
-    /// Whether a card in error is why there is no tracker yet
+    /// Whether a card in error holds the trackers back, so that one missing
+    /// or empty is not the last word
     #[prop(into)]
     blocked: Signal<bool>,
     sim_id: String,
@@ -306,6 +307,8 @@ pub fn PromiseGraphView(
     let state = Memo::new(move |_| {
         let t = tracker.get();
         match t {
+            None if blocked.get() => "blocked",
+            Some(ref tracker) if tracker.is_empty() && blocked.get() => "blocked",
             None => "loading",
             Some(ref tracker) if tracker.is_empty() => "empty",
             Some(_) => {
@@ -465,8 +468,12 @@ pub fn PromiseGraphView(
         >
         <div class="promise-network-container card-body">
             <Show when=move || state.get() == "loading">
+                <div style="padding: 2rem; text-align: center; color: #666;">"Loading..."</div>
+            </Show>
+
+            <Show when=move || state.get() == "blocked">
                 <div style="padding: 2rem; text-align: center; color: #666;">
-                    {move || if blocked.get() { "Not drawn while a card is in error." } else { "Loading..." }}
+                    "Not drawn while a card is in error."
                 </div>
             </Show>
 
