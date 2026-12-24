@@ -1,6 +1,6 @@
 # Assembling the working agents
 
-**Status**: Decided, not yet implemented; issues #52 to #56 implement it
+**Status**: Decided; #52 is implemented, issues #53 to #56 are to come
 **Date**: 2026-12-24
 
 ## Goal
@@ -22,9 +22,9 @@ reopen it. Where the code does something else today, the text says so.
 pub(crate) fn assemble(declared: &Declared, fold: bool) -> Assembly;
 ```
 
-`Declared` is the three lists of items. `Assembly` holds the working agents,
-the membership graph and the declarations as written. The names may change;
-these do not:
+`Declared` is the three lists of items, borrowed from `Tracker`. `Assembly`
+holds the working agents; the membership graph (#53) and the declarations as
+written (#55) are still to be added. The names may change; these do not:
 
 - Assembly reads only the items and the fold choice. It never sees the memo,
   and never resolves anything.

@@ -47,8 +47,11 @@ just test-page        # Test what the page draws, in headless Chrome
 ### Core Library (`src/`)
 - `lib.rs` - Module declarations, the re-exports (`Tracker` among them) and
   the tests that go through `Tracker`
-- `tracker.rs` - The `Tracker` struct: loading contracts, assembling the
-  working agents, the accessors over them and the whole-contract validation
+- `assembly.rs` - Private: `assemble` makes the working agents from the
+  declared items (`Declared`) and the fold choice; `Declared` also answers the
+  membership questions (see `docs/design/assembly.md`)
+- `tracker.rs` - The `Tracker` struct: loading contracts, calling `assemble`,
+  the accessors over the working agents and the whole-contract validation
   checks; `problems()` is the one list of those checks (`SetProblem`s, in a
   fixed order). Its fields are private; the crate reads the working agents
   through `each_working_agent()` (in name order) and `working_agent(name)`
