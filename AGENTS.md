@@ -39,6 +39,7 @@ just build-backend    # Build API server (release)
 just run-dev          # Run API in dev mode
 just build-leptos     # Build frontend (release)
 just dev-leptos       # Run frontend dev server
+just test-page        # Test what the page draws, in headless Chrome
 ```
 
 ## Key Components
@@ -262,10 +263,10 @@ Key concepts:
 
 ## Known Issues
 
-- Nothing tests what the page draws: the frontend's tests cover functions.
-  Components, layout and how the graph is drawn are only checked by hand in a
-  browser (#91)
-- No integration tests: every test is inline in a source file
+- Little tests what the page draws: `just test-page` covers the Overview's
+  messages, the edit modal's error and the panel toolbar. The rest, and how the
+  graph is drawn, is only checked by hand in a browser
+- No CI: nothing runs the tests but whoever makes a change
 
 ## Testing
 
@@ -274,9 +275,15 @@ Run tests:
 cargo test                    # All workspace tests
 cargo test -p promise_tracker # Core library only
 cargo test -p api             # API tests only
+just test-page                # The page, in headless Chrome
 ```
 
-Tests are inline in source files using `#[cfg(test)]` modules.
+Tests are inline in source files using `#[cfg(test)]` modules, but for the page
+tests in `api/tests/page.rs`: a Rust test starts the built server and drives
+the whole page in headless Chrome (`headless_chrome`), so it sees layout too.
+They need an installed Chrome and the network (the page's CDN), so `cargo test`
+lists them as ignored. Run them when the frontend changes, or something in the
+core that it shows, and add one for a fix that only shows in the page.
 
 ## Data Flow
 

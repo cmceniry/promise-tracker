@@ -16,3 +16,7 @@ build-leptos:
 [working-directory: './frontend']
 dev-leptos:
     trunk serve
+
+# Page tests: drive the page in headless Chrome (needs Chrome and the network)
+test-page:
+    cargo test -p api --test page -- --ignored

@@ -27,5 +27,6 @@ form_urlencoded = "1"
 libc = "0.2"
 
 [dev-dependencies]
+headless_chrome = "1.0"
 tempfile = "3"
 

@@ -3,7 +3,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-    // Rerun if frontend sources change
+    // Rerun if what the page is built from changes: the frontend, and the core
+    // library compiled into it
+    println!("cargo:rerun-if-changed=../src");
+    println!("cargo:rerun-if-changed=../Cargo.toml");
+    println!("cargo:rerun-if-changed=../Cargo.lock");
     println!("cargo:rerun-if-changed=../frontend/src");
     println!("cargo:rerun-if-changed=../frontend/Cargo.toml");
     println!("cargo:rerun-if-changed=../frontend/Trunk.toml");
