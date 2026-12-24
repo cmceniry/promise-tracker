@@ -509,6 +509,9 @@ produces, so the parser is a split on the first `/`. A bare name is accepted
 when it is unambiguous across both namespaces; ambiguity is a validation error,
 never a silent pick.
 
+*Amended (#51).* As built, a bare name that is both a collective and an agent
+means the collective, as a SuperAgent's member does; see `assembly.md`.
+
 ### Rust
 
 ```rust
@@ -536,21 +539,35 @@ and `get_instance_names` all delete. `SuperAgent` becomes
 ### rebuild()
 
 ```
-1. index agents / superagents / instances by name
-2. suppressed = { agents contained in any superagent }
-              ∪ { any base named by an instance }        # a base is a template
-3. each superagent not suppressed  -> merge members
-4. each instance                   -> resolve base, substitute bindings,
-                                      add own provides/wants
-5. each agent not suppressed       -> as it is
-6. what came of a superagent in 3 or 4 -> reduce(), knowing what all the others promise
+1. index the declared agents and collectives, each kind by name, those that
+   share one merged; look up each member and each base once: a collective, an
+   agent, or nothing
+2. templates, folded   = { what a member names } ∪ { what an instance's base names }
+              unfolded = { agents a copied collective reaches }
+                       ∪ { agents an instance's base names }
+                       − { agents a collective that is not copied reaches }
+3. folded only: each collective not a template -> merge members, through any nesting
+4. each instance                  -> resolve base, substitute bindings,
+                                     add own provides/wants
+5. each agent not a template      -> as it is
+6. what came of a collective in 3 or 4 -> reduce(), knowing what all the others promise
+7. whatever stands under one name -> merged into one working agent
+8. drop the memo
 ```
 
 *Amended (#95).* Step 6 used to be part of 3 and 4; see §8.1.
 
-Still a single pass over a precomputed suppression set, with no topological
-sort. That is only true because of the two v1 exclusions below, and it is the
-main thing keeping this change small.
+*Amended (#51).* Nesting and unfolding came after this was first written, and
+steps 1 to 7 are to be one function that `rebuild()` calls. `assembly.md` has
+the rule for what stands, what "copied" means, and what else the function
+returns. Until #54, the code keeps templates by name only, and takes the first
+agent of a base's name.
+
+The first version was a single pass with no topological sort, because
+collectives did not nest. They do now, and a collective is flattened by
+descending into its members, with a guard for those that contain one another.
+An Instance still cannot be a member or a base, so instances need no ordering
+among themselves.
 
 ### v1 decisions
 
