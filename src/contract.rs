@@ -614,6 +614,18 @@ mod tests {
                 )],
             },
             Row {
+                name: "a collective is not a kind",
+                text: "kind: Collective\nname: a\n",
+                items: &[],
+                problems: vec![(
+                    NotAnItem,
+                    1,
+                    Some(1),
+                    Some(7),
+                    "kind: unknown variant `Collective`, expected one of `Agent`, `SuperAgent`, `Instance`",
+                )],
+            },
+            Row {
                 name: "an unknown field",
                 text: "kind: Agent\nname: a\nbogus: 1\n",
                 items: &[],
@@ -837,9 +849,9 @@ mod tests {
         assert_eq!(documents, expected);
     }
 
-    /// What the CLI's reader builds from the first `Item::deserialize` error
-    /// today (`AddError::yaml` in `cli/src/lib.rs`), and the number of the
-    /// document it came from.
+    /// The first document `Item` refuses, asked of serde_yaml directly: the
+    /// document's number, the error's line and column, its message without
+    /// the location, and the pointer. `None` when `Item` takes every one.
     fn the_old_way(
         text: &str,
     ) -> Option<(usize, Option<usize>, Option<usize>, String, Option<String>)> {
@@ -1034,8 +1046,8 @@ mod tests {
         tracker.problems().iter().map(|p| p.to_string()).collect()
     }
 
-    /// What `cli validate` prints today for the four checks the issue names
-    /// (`cli/src/validate.rs`), built the way it builds them.
+    /// The sentences for the first four kinds of set problem, written out
+    /// here from each check's own accessor, apart from `SetProblem`.
     fn what_cli_validate_prints(t: &Tracker) -> Vec<String> {
         let mut out = vec![];
         for cycle in t.membership_cycles() {
@@ -1127,10 +1139,9 @@ provides:
 
     #[test]
     fn a_goal_not_resolved_in_full_is_a_problem() {
-        // `cli/src/validate.rs`'s own fixture: every name needs two longer
-        // ones. Each step down is a new name, never one already on the path,
-        // so resolution meets no loop and `loops()` is empty: the work limit
-        // is the only problem.
+        // Every name needs two longer ones. Each step down is a new name,
+        // never one already on the path, so resolution meets no loop and
+        // `loops()` is empty: the work limit is the only problem.
         let t = load(
             r#"kind: Agent
 name: grower

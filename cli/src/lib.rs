@@ -246,7 +246,9 @@ pub fn abort(e: AddError) -> ! {
 mod tests {
     use super::*;
 
-    fn report(contents: &str) -> String {
+    /// The reader's first reported problem with `contents`, and the error the
+    /// CLI prints for it.
+    fn report(contents: &str) -> (contract::Problem, String) {
         let reading = contract::read(contents);
         let problem = reading.reported()[0];
         assert_ne!(
@@ -254,11 +256,12 @@ mod tests {
             ProblemKind::Semantic,
             "expected a parse failure"
         );
-        AddError::Contract {
+        let printed = AddError::Contract {
             path: "contracts.yaml".to_string(),
             problem: problem.clone(),
         }
-        .to_string()
+        .to_string();
+        (problem.clone(), printed)
     }
 
     #[test]
@@ -308,26 +311,33 @@ mod tests {
 
     #[test]
     fn reports_file_line_and_column() {
-        let out = report("kind: Agent\nname: a\nprovides:\n  - name: http\n    bogus: 1\n");
+        let (problem, out) = report("kind: Agent\nname: [x]\n");
+        // Unequal, so that the two cannot change places unnoticed.
+        assert_ne!(problem.line, problem.column);
         assert_eq!(
             out.lines().next().unwrap(),
-            "contracts.yaml:5:5: provides[0]: unknown field `bogus`, \
-             expected one of `name`, `comment`, `forSome`, `conditions`"
+            format!(
+                "contracts.yaml:{}:{}: {}",
+                problem.line.unwrap(),
+                problem.column.unwrap(),
+                problem.message
+            )
         );
     }
 
     #[test]
     fn points_at_the_offending_column() {
-        let out = report("kind: Agent\nname: a\nprovides:\n  - name: http\n    bogus: 1\n");
+        let (problem, out) =
+            report("kind: Agent\nname: a\nprovides:\n  - name: http\n    bogus: 1\n");
         assert_eq!(
             out.lines().skip(1).collect::<Vec<&str>>(),
-            vec!["  |", "5 |     bogus: 1", "  |     ^"]
+            problem.snippet.unwrap().lines().collect::<Vec<&str>>()
         );
     }
 
     #[test]
     fn keeps_a_single_copy_of_the_location() {
-        let out = report("kind: Agent\nname:\n  - a\n");
+        let (_, out) = report("kind: Agent\nname:\n  - a\n");
         assert_eq!(out.matches("line").count(), 0);
         assert!(out.starts_with("contracts.yaml:3:3: "), "{}", out);
     }
@@ -366,53 +376,6 @@ mod tests {
         path.to_str().unwrap().to_string()
     }
 
-    #[test]
-    fn an_empty_file_has_no_items_and_no_error() {
-        let path = temp_file("empty", "");
-        let reading = check_file(&path).expect("an empty file reads");
-        assert!(reading.items.is_empty());
-        assert!(reading.problems.is_empty());
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn a_bad_document_is_the_first_reading_problem() {
-        let path = temp_file(
-            "bad",
-            "kind: Agent\nname: a\n---\nkind: Component\nname: b\n---\nname: [x\n",
-        );
-        let e = check_file(&path).expect_err("expected a reading problem");
-        match &e {
-            AddError::Contract { problem, .. } => {
-                assert_eq!(problem.kind, ProblemKind::NotAnItem);
-                assert_eq!(problem.document, 2);
-            }
-            AddError::Io { .. } => panic!("expected a contract problem: {}", e),
-        }
-        assert!(e.to_string().starts_with(&format!("{}:4:", path)), "{}", e);
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn a_check_items_problem_comes_with_the_items() {
-        let path = temp_file(
-            "semantic",
-            "kind: Agent\nname: a\nprovides:\n  - name: \"{{?svc}} is up\"\n",
-        );
-        let reading = check_file(&path).expect("a semantic problem is not an error");
-        assert_eq!(reading.items.len(), 1);
-        assert_eq!(reading.problems.len(), 1);
-        assert_eq!(reading.problems[0].kind, ProblemKind::Semantic);
-        assert!(
-            reading.problems[0]
-                .detail
-                .starts_with("Agent/a provides[0]: `{{?svc}} is up`: "),
-            "{}",
-            reading.problems[0].detail
-        );
-        std::fs::remove_file(&path).unwrap();
-    }
-
     const SEMANTIC: &str = "kind: Agent\nname: a\nprovides:\n  - name: \"{{?svc}} is up\"\n";
     const UNREADABLE: &str = "kind: Agent\nname: [x\n";
 
@@ -426,34 +389,23 @@ mod tests {
     fn loading_warns_of_each_check_items_problem_and_loads_the_items() {
         let two = format!("{}  - name: \"{{{{?db}}}} is up\"\n", SEMANTIC);
         let path = temp_file("load-semantic", &two);
-        let expected = [
-            format!(
-                "warning: {}: Agent/a provides[0]: `{{{{?svc}}}} is up`: ",
-                path
-            ),
-            format!(
-                "warning: {}: Agent/a provides[1]: `{{{{?db}}}} is up`: ",
-                path
-            ),
-        ];
-        let check = |err: Vec<u8>| {
-            let lines = warnings(err);
-            assert_eq!(lines.len(), expected.len(), "{:?}", lines);
-            for (line, start) in lines.iter().zip(&expected) {
-                assert!(line.starts_with(start.as_str()), "{}", line);
-            }
-        };
+        let expected: Vec<String> = contract::read(&two)
+            .problems
+            .iter()
+            .map(|p| format!("warning: {}: {}", path, p.detail))
+            .collect();
+        assert_eq!(expected.len(), 2, "{:?}", expected);
 
         let mut tracker = Tracker::new();
         let mut err = vec![];
         add_file(&path, &mut tracker, &mut err).expect("process_file loads it");
         assert_eq!(tracker.get_agent_names(), vec!["a"]);
-        check(err);
+        assert_eq!(warnings(err), expected);
 
         let mut err = vec![];
         let tracker = load(&vec![path.clone()], false, &mut err).expect("load loads it");
         assert_eq!(tracker.get_agent_names(), vec!["a"]);
-        check(err);
+        assert_eq!(warnings(err), expected);
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -470,15 +422,23 @@ mod tests {
 
     #[test]
     fn loading_stops_at_a_file_that_does_not_read() {
-        let path = temp_file("load-unreadable", UNREADABLE);
-        let mut tracker = Tracker::new();
-        let e = process_file(&path, &mut tracker).expect_err("process_file stops");
-        assert!(e.to_string().starts_with(&format!("{}:", path)), "{}", e);
-        let e = load(&vec![path.clone()], false, &mut vec![])
-            .err()
-            .expect("load stops");
-        assert!(e.to_string().starts_with(&format!("{}:", path)), "{}", e);
-        std::fs::remove_file(&path).unwrap();
+        // A syntax error, and a document that is not an item.
+        for (name, text) in [("syntax", UNREADABLE), ("not-an-item", "- a list\n")] {
+            let path = temp_file(&format!("load-{}", name), text);
+            let expected = AddError::Contract {
+                path: path.clone(),
+                problem: contract::read(text).problems[0].clone(),
+            }
+            .to_string();
+            let mut tracker = Tracker::new();
+            let e = process_file(&path, &mut tracker).expect_err("process_file stops");
+            assert_eq!(e.to_string(), expected);
+            let e = load(&vec![path.clone()], false, &mut vec![])
+                .err()
+                .expect("load stops");
+            assert_eq!(e.to_string(), expected);
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]

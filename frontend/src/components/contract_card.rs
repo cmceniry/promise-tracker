@@ -507,22 +507,6 @@ mod tests {
     }
 
     #[test]
-    fn a_component_lists_nothing() {
-        for text in [
-            "kind: Component\nname: c\n",
-            "kind: Collective\nname: c\n",
-            "name: c\n",
-        ] {
-            assert_eq!(
-                extract_agents_and_superagents(text),
-                (vec![], vec![], vec![]),
-                "{:?}",
-                text
-            );
-        }
-    }
-
-    #[test]
     fn a_good_document_beside_a_bad_one_is_listed() {
         assert_eq!(
             extract_agents_and_superagents("kind: Component\nname: c\n---\nkind: Agent\nname: a\n"),

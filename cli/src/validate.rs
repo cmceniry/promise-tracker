@@ -66,6 +66,7 @@ fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use promise_tracker::contract::{self, SetProblem};
 
     /// Contract files in a fresh dir under the temp dir, named for this
     /// process and `test`, in the order given.
@@ -104,7 +105,10 @@ provides:
     conditions: [b1]
 ";
 
-    const LOOP_LINE: &str = "circular dependency: b1 -> b2 -> b1; these promises depend on themselves, so nothing can keep them";
+    /// The line for [`LOOP`], as the core words it.
+    fn loop_line() -> String {
+        SetProblem::DependencyLoop(vec!["b1".to_string(), "b2".to_string()]).to_string()
+    }
 
     #[test]
     fn a_clean_file_is_found_and_has_no_problems() {
@@ -124,25 +128,13 @@ provides:
 
     #[test]
     fn a_check_items_problem_is_the_file_and_the_detail() {
-        let (dir, paths) = files(
-            "semantic",
-            &[(
-                "a.yaml",
-                "kind: Agent\nname: a\nprovides:\n  - name: \"{{?svc}} is up\"\n",
-            )],
-        );
+        let text = "kind: Agent\nname: a\nprovides:\n  - name: \"{{?svc}} is up\"\n";
+        let detail = contract::read(text).problems[0].detail.clone();
+        let (dir, paths) = files("semantic", &[("a.yaml", text)]);
         let (found, out, err) = run(&paths);
         assert_eq!(found, Ok(1));
         assert_eq!(out, "Found: Agent/a\n");
-        assert!(
-            err.starts_with(&format!(
-                "{}: Agent/a provides[0]: `{{{{?svc}}}} is up`: ",
-                paths[0]
-            )),
-            "{}",
-            err
-        );
-        assert_eq!(err.lines().count(), 1);
+        assert_eq!(err, format!("{}: {}\n", paths[0], detail));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -152,7 +144,7 @@ provides:
         let (found, out, err) = run(&paths);
         assert_eq!(found, Ok(1));
         assert_eq!(out, "Found: Agent/p\n");
-        assert_eq!(err, format!("{}\n", LOOP_LINE));
+        assert_eq!(err, format!("{}\n", loop_line()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -173,12 +165,8 @@ provides:
         assert_eq!(out, "Found: Agent/p\nFound: Agent/q\n");
         let lines: Vec<&str> = err.lines().collect();
         assert_eq!(lines.len(), 2, "{}", err);
-        assert!(
-            lines[0].starts_with(&format!("{}: Agent/q provides[0]: ", paths[1])),
-            "{}",
-            err
-        );
-        assert_eq!(lines[1], LOOP_LINE);
+        assert!(lines[0].starts_with(&format!("{}: ", paths[1])), "{}", err);
+        assert_eq!(lines[1], loop_line());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -200,17 +188,7 @@ provides:
         let (found, out, err) = run(&paths);
         assert_eq!(found, Ok(1));
         assert_eq!(out, "Found: Agent/p\nFound: Agent/q\n");
-        assert_eq!(err, format!("{}\n", LOOP_LINE));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn an_empty_file_is_no_problem() {
-        let (dir, paths) = files("empty", &[("a.yaml", ""), ("b.yaml", "# nothing\n---\n")]);
-        let (found, out, err) = run(&paths);
-        assert_eq!(found, Ok(0));
-        assert_eq!(out, "");
-        assert_eq!(err, "");
+        assert_eq!(err, format!("{}\n", loop_line()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

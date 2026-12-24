@@ -334,6 +334,21 @@ blocks do, in the order of `problems()`. The core gives every heading
 The two loop blocks keep their headings, explanations and chains, and the
 "Mark: Bound values" option on the dependency chains.
 
+## Where the rules are tested
+
+In the core, at its interface (`src/contract.rs`): the table of contract
+texts and the problems expected of each, the tests of `reported()`, and the
+sentences and headings of the set problems.
+
+A caller's tests do not assert these rules again. They hold one case for
+each kind of problem the caller words differently, and assert only the
+caller's own wording around what the reader returned: the CLI's
+`FILE:LINE:COL` and `warning:` lines, the server's sentence and JSON fields,
+the editor's `Line N, column M` and `Document N`. The words of a problem are
+taken from `contract::read` or `SetProblem`, not spelled out, so a change to
+a rule above is made and tested in the core. What is a caller's own, such as
+where the CLI stops or which names a card lists, it still tests itself.
+
 ## The order of the parts
 
 | Step | What |

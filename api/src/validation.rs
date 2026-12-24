@@ -94,25 +94,8 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_reading_problem_is_given() {
-        let content =
-            "kind: Agent\nname: a\nbogus: 1\n---\n- a list\n---\nkind: Component\nname: c\n";
-        let reading = contract::read(content);
-        assert_eq!(reading.problems.len(), 3);
-
-        let rejection = rejected(content);
-        assert_eq!(
-            rejection.to_string(),
-            format!("YAML parsing error: {}", reading.problems[0].detail)
-        );
-        assert_eq!(rejection.problems().len(), 1);
-        assert_eq!(rejection.problems()[0].kind, "not-an-item");
-        assert_eq!(rejection.problems()[0].document, 1);
-    }
-
-    #[test]
     fn a_document_that_is_not_an_item_is_a_yaml_parsing_error() {
-        let content = "kind: Agent\nname: a\n---\n- a list\n";
+        let content = "kind: Agent\nname: a\n---\n- a list\n---\n- another\n";
         let detail = contract::read(content).problems[0].detail.clone();
         assert_eq!(
             rejected(content).to_string(),
@@ -141,55 +124,31 @@ mod tests {
 
     #[test]
     fn problems_give_kind_document_place_and_message() {
-        let content = "kind: Agent\nname: a\n---\nkind: Agent\nname: b\nprovides:\n  - name: s\n    bogus: 1\n";
-        let problem = contract::read(content).problems[0].clone();
-        assert_eq!(
-            rejected(content).problems(),
-            vec![ReportedProblem {
-                kind: "not-an-item",
-                document: 2,
-                line: problem.line,
-                column: problem.column,
-                message: problem.message.clone(),
-            }]
-        );
-        assert!(problem.line.is_some() && problem.column.is_some());
-        assert!(!problem.message.contains(" at line "));
-
-        let syntax = rejected("kind: Agent\nname: [x\n").problems();
-        assert_eq!(syntax[0].kind, "syntax");
-        assert_eq!(syntax[0].document, 1);
-        assert!(syntax[0].line.is_some());
-    }
-
-    #[test]
-    fn check_items_problems_keep_their_order() {
-        let content = "kind: Agent\nname: a\nprovides:\n  - name: \"{{?one}} is up\"\n---\nkind: Agent\nname: b\nprovides:\n  - name: \"{{?two}} is up\"\n";
-        let problems = rejected(content).problems();
-        assert_eq!(problems.len(), 2);
-        assert_eq!((problems[0].document, problems[1].document), (1, 2));
-        assert!(
-            problems[0].message.contains("{{?one}}"),
-            "{}",
-            problems[0].message
-        );
-        assert!(
-            problems[1].message.contains("{{?two}}"),
-            "{}",
-            problems[1].message
-        );
-    }
-
-    #[test]
-    fn a_check_items_problem_has_no_place() {
-        let content = "kind: Agent\nname: a\n---\nkind: Agent\nname: b\nprovides:\n  - name: \"{{?svc}} is up\"\n";
-        let problems = rejected(content).problems();
-        assert!(!problems.is_empty());
-        for p in &problems {
-            assert_eq!(p.kind, "semantic");
-            assert_eq!(p.document, 2);
-            assert_eq!(p.line, None);
-            assert_eq!(p.column, None);
+        for (kind, content) in [
+            ("syntax", "kind: Agent\nname: [x\n"),
+            // The second bad document is not reported.
+            (
+                "not-an-item",
+                "kind: Agent\nname: a\n---\n- a list\n---\n- another\n",
+            ),
+            (
+                "semantic",
+                "kind: Agent\nname: a\nprovides:\n  - name: \"{{?svc}} is up\"\n",
+            ),
+        ] {
+            let expected: Vec<ReportedProblem> = contract::read(content)
+                .reported()
+                .into_iter()
+                .map(|p| ReportedProblem {
+                    kind,
+                    document: p.document,
+                    line: p.line,
+                    column: p.column,
+                    message: p.message.clone(),
+                })
+                .collect();
+            assert!(!expected.is_empty(), "{}", content);
+            assert_eq!(rejected(content).problems(), expected, "{}", content);
         }
     }
 
@@ -198,12 +157,5 @@ mod tests {
         let items = validate_contract("kind: Agent\nname: a1\n---\nkind: SuperAgent\nname: s\n")
             .expect("the contract reads");
         assert_eq!(items.len(), 2);
-    }
-
-    #[test]
-    fn empty_text_is_accepted() {
-        for content in ["", "\n", "# nothing\n", "---\n"] {
-            assert_eq!(validate_contract(content).map(|items| items.len()), Ok(0));
-        }
     }
 }
