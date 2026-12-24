@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 
 use crate::static_files::serve_static_or_proxy;
-use crate::storage::{DirectoryEntry, EntryType, Storage};
+use crate::storage::{DirectoryEntry, EntryType, SaveError, Storage};
 use crate::validation::{validate_contract, ReportedProblem};
 use crate::watch::{FollowSet, WatchManager};
 
@@ -556,7 +556,11 @@ async fn put_contract(
                             .unwrap()
                     }
                 }
-                Err(e) => {
+                Err(SaveError::Refused(reason)) => {
+                    let error_msg = format!("Cannot save contract: {}", reason);
+                    put_error(form, StatusCode::BAD_REQUEST, error_msg, None)
+                }
+                Err(SaveError::Disk(e)) => {
                     let error_msg = format!("Failed to save contract: {}", e);
                     put_error(form, StatusCode::INTERNAL_SERVER_ERROR, error_msg, None)
                 }
@@ -734,9 +738,22 @@ mod tests {
         headers: HeaderMap,
         body: &[u8],
     ) -> (StatusCode, String, String) {
-        let state = AppState::new(Storage::new(&dir.0).unwrap(), false, String::new()).unwrap();
+        put_to(&state(dir), path, headers, body).await
+    }
+
+    fn state(dir: &BaseDir) -> AppState {
+        AppState::new(Storage::new(&dir.0).unwrap(), false, String::new()).unwrap()
+    }
+
+    /// The same, from a server already running.
+    async fn put_to(
+        state: &AppState,
+        path: &str,
+        headers: HeaderMap,
+        body: &[u8],
+    ) -> (StatusCode, String, String) {
         let response = put_contract(
-            State(state),
+            State(state.clone()),
             Path(path.to_string()),
             headers,
             axum::body::Bytes::copy_from_slice(body),
@@ -819,11 +836,159 @@ mod tests {
             b"kind: Agent\nname: a\n",
         )
         .await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(content_type, "application/json");
+        assert_eq!(
+            body,
+            r#"{"error":"Cannot save contract: '.hidden.yaml' starts with '.'"}"#
+        );
+    }
+
+    const READABLE: &[u8] = b"kind: Agent\nname: a\n";
+
+    /// `PUT` refuses `path` for `reason`, in all three forms, and the server
+    /// knows no more contracts than before.
+    async fn assert_refused(state: &AppState, path: &str, reason: &str) {
+        let known = state.storage.read().await.list_contracts();
+        let sentence = format!("Cannot save contract: {}", reason);
+
+        let (status, content_type, body) = put_to(state, path, HeaderMap::new(), READABLE).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{}: {}", path, body);
+        assert_eq!(content_type, "text/plain");
+        assert_eq!(body, sentence);
+
+        let (status, content_type, body) =
+            put_to(state, path, accept("application/json"), READABLE).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(content_type, "application/json");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value, serde_json::json!({ "error": sentence }));
+
+        let (status, content_type, body) = put_to(state, path, accept("text/html"), READABLE).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(content_type, "text/html; charset=utf-8");
+        assert_eq!(body, render_error_html(StatusCode::BAD_REQUEST, &sentence));
+
+        assert_eq!(state.storage.read().await.list_contracts(), known);
+    }
+
+    #[tokio::test]
+    async fn put_refuses_a_name_that_is_not_a_contract_path() {
+        let dir = BaseDir::new("names");
+        let state = state(&dir);
+        for path in ["notes", "new/notes.txt", "a.YAML", "yaml"] {
+            let reason = format!("'{}' does not end in .yaml or .yml", path);
+            assert_refused(&state, path, &reason).await;
+        }
+        for path in ["new//b.yaml", "/b.yaml", "new/b.yaml/"] {
+            let reason = format!("'{}' has an empty path segment", path);
+            assert_refused(&state, path, &reason).await;
+        }
+        for (path, segment) in [
+            (".yaml", ".yaml"),
+            ("new/.b.yaml", ".b.yaml"),
+            (".new/b.yaml", ".new"),
+            ("new/./b.yaml", "."),
+            ("new/../b.yaml", ".."),
+        ] {
+            let reason = format!("'{}' starts with '.'", segment);
+            assert_refused(&state, path, &reason).await;
+        }
+        for (path, c) in [
+            ("new/a b.yaml", ' '),
+            ("n\u{e9}w/b.yaml", '\u{e9}'),
+            ("new\\b.yaml", '\\'),
+        ] {
+            let reason = format!(
+                "{:?} is not allowed in a contract path, only a-z, A-Z, 0-9, '-', '_' and '.'",
+                c
+            );
+            assert_refused(&state, path, &reason).await;
+        }
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn put_refuses_to_write_through_a_link() {
+        use std::os::unix::fs::symlink;
+
+        let dir = BaseDir::new("links");
+        let outside = BaseDir::new("links-outside");
+        // Made after the scan, which would enter the links in the map.
+        let state = state(&dir);
+        std::fs::create_dir(dir.0.join("real")).unwrap();
+        std::fs::write(dir.0.join("real/in.yaml"), "inside").unwrap();
+        std::fs::write(outside.0.join("out.yaml"), "outside").unwrap();
+        symlink("real/in.yaml", dir.0.join("in.yaml")).unwrap();
+        symlink("in.yaml", dir.0.join("real/again.yaml")).unwrap();
+        symlink(outside.0.join("out.yaml"), dir.0.join("out.yaml")).unwrap();
+        symlink("nowhere.yaml", dir.0.join("dangling.yaml")).unwrap();
+        symlink("real", dir.0.join("linked")).unwrap();
+        symlink(&outside.0, dir.0.join("away")).unwrap();
+
+        for (path, link) in [
+            ("in.yaml", "in.yaml"),
+            ("real/again.yaml", "real/again.yaml"),
+            ("out.yaml", "out.yaml"),
+            ("dangling.yaml", "dangling.yaml"),
+            ("linked/in.yaml", "linked"),
+            ("linked/new/b.yaml", "linked"),
+            ("away/new/b.yaml", "away"),
+        ] {
+            assert_refused(&state, path, &format!("'{}' is a link", link)).await;
+        }
+
+        let read = |path: std::path::PathBuf| std::fs::read_to_string(path).unwrap();
+        assert_eq!(read(dir.0.join("real/in.yaml")), "inside");
+        assert_eq!(read(outside.0.join("out.yaml")), "outside");
+        assert!(!dir.0.join("nowhere.yaml").exists());
+        assert!(!dir.0.join("real/new").exists());
+        assert!(!outside.0.join("new").exists());
+    }
+
+    #[tokio::test]
+    async fn put_refuses_a_file_on_the_way() {
+        let dir = BaseDir::new("file-on-the-way");
+        let state = state(&dir);
+        std::fs::write(dir.0.join("a.yaml"), "kept").unwrap();
+        assert_refused(&state, "a.yaml/new/b.yaml", "'a.yaml' is not a directory").await;
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join("a.yaml")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_saves_every_allowed_kind_of_name_in_new_directories_too() {
+        let dir = BaseDir::new("allowed");
+        let state = state(&dir);
+        let names = [
+            "Az-09_.b.yaml",
+            "a..yml",
+            "new.dir/Deep_er/a.yaml",
+            "new.dir/b.yml",
+        ];
+        for path in names {
+            let (status, _, body) = put_to(&state, path, HeaderMap::new(), READABLE).await;
+            assert_eq!(status, StatusCode::OK, "{}: {}", path, body);
+            assert_eq!(std::fs::read(dir.0.join(path)).unwrap(), READABLE);
+        }
+        assert_eq!(state.storage.read().await.list_contracts(), names);
+    }
+
+    #[tokio::test]
+    async fn put_answers_500_when_the_disk_fails() {
+        let dir = BaseDir::new("disk");
+        let state = state(&dir);
+        std::fs::create_dir(dir.0.join("a.yaml")).unwrap();
+        let (status, _, body) =
+            put_to(&state, "a.yaml", accept("application/json"), READABLE).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         let error = value["error"].as_str().unwrap();
         assert!(error.starts_with("Failed to save contract: "), "{}", error);
         assert!(value.get("problems").is_none(), "{}", body);
+        assert!(state.storage.read().await.list_contracts().is_empty());
     }
 }

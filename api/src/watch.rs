@@ -76,8 +76,9 @@ impl FollowSet {
     }
 }
 
-/// Same rules as `PUT`, plus no empty segments, since the follow set is
-/// matched against path-map keys as plain strings.
+/// The rules of `validate_contract_path`, plus no empty segments, since the
+/// follow set is matched against path-map keys as plain strings. `PUT` asks
+/// more of a name.
 fn validate_follow_path(path: &str) -> Result<(), String> {
     if path.split('/').any(str::is_empty) {
         return Err(format!("Empty path segment in '{}'", path));

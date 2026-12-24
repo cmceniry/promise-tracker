@@ -257,9 +257,10 @@ serde_yaml wrote one. For `check_items` problems it is
 `check_items` wrote it.
 
 In JSON every error is an object whose `error` is the plain sentence. That
-covers bad UTF-8 (400), a failed save (500) and a refusal (400). A refusal
-adds `problems`, in the order of `reported()`; `line` and `column` are null
-where there is no place, and `message` has the place removed:
+covers bad UTF-8 (400), text that is refused (400), a path that is refused
+(400) and a disk failure (500). Refused text adds `problems`, in the order
+of `reported()`; `line` and `column` are null where there is no place, and
+`message` has the place removed:
 
 ```json
 {"error": "Validation error: YAML parsing error: provides[0]: unknown field `bogus`, … at line 5 column 5",
@@ -269,6 +270,11 @@ where there is no place, and `message` has the place removed:
 
 `kind` is `syntax`, `not-an-item` or `semantic`. A save that works answers
 plain text, even when JSON is asked for.
+
+The path is looked at after the text (#72; the rule is in
+`follow-server-files.md`). The sentence for a refused path is
+`Cannot save contract: REASON`, and nothing is made or written. For a disk
+failure it is `Failed to save contract: DETAIL`.
 
 The editor asks for JSON when it pushes a contract. On a failure it shows
 the server's `error`, else the body's text, else the status line.

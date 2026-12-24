@@ -86,6 +86,7 @@ dependencies = [
  "clap",
  "form_urlencoded",
  "futures-util",
+ "libc",
  "mime_guess",
  "notify",
  "notify-debouncer-full",

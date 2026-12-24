@@ -18,8 +18,8 @@ This is a base API server capability, not a server mode. There is no flag.
 ### `GET /events` (SSE)
 
 - Query params name the follow set: `?file=<path>&file=<path>&dir=<path>`.
-  Paths are relative to `--base-dir`, `/`-separated, same validation as
-  `PUT` (no `..`, `.`, dot-names).
+  Paths are relative to `--base-dir`, `/`-separated, with no empty
+  segment, `..`, `.` or dot-name. `PUT` asks more of a name (below).
 - The browser opens one shared stream and **reconnects whenever its follow
   set changes**. On every connect/reconnect the browser refetches everything
   it follows (via the existing `GET /contracts/*path`), so the stream never
@@ -52,7 +52,13 @@ This is a base API server capability, not a server mode. There is no flag.
   - Removing a watched directory itself (often a single event for the whole
     tree) reports `removed` for every known contract under it, so a
     followed directory or a followed file's parent going away is not silent.
-- `PUT /contracts/*path` is unchanged.
+- Following does not change `PUT /contracts/*path`. It refuses (#72) a name
+  that is not a contract path: segments separated by `/`, each of `a-z`,
+  `A-Z`, `0-9`, `-`, `_` and `.`, none empty or starting with `.`, the last
+  ending in `.yaml` or `.yml`. It also refuses to write over a link, or under
+  a link or a file. What reads the disk asks less: a `.yaml` or `.yml` file
+  that is refused only for a character, a space say, or that is reached
+  through a link inside the base dir, is still listed, served and followed.
 
 ## Frontend
 

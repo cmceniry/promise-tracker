@@ -136,6 +136,9 @@ just dev-leptos       # Run frontend dev server
   - `GET /contracts` - list the base directory (JSON, or HTML for browsers)
   - `GET /contracts/{path}` - a contract's YAML, or a subdirectory listing
   - `PUT /contracts/{path}` - read (`contract::read`) and save a contract.
+    The path is `/`-separated segments of `a-z A-Z 0-9 - _ .`, none empty or
+    starting with `.`, ending in `.yaml` or `.yml`. Any other path, one with
+    a link at it, or one under a link or a file is refused (400), nothing written.
     Answers HTML if `Accept` names `text/html`, else JSON if it names
     `application/json`, else plain text. A JSON error is
     `{"error": "<the plain sentence>"}`, plus `problems` (kind, document,

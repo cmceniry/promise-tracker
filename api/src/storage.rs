@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
@@ -64,8 +65,8 @@ pub fn validate_contract_path(contract_id: &str) -> Result<()> {
             anyhow::bail!("Absolute paths not allowed: '{}'", contract_id);
         }
 
-        // Writing a dot-file or dot-directory would create something the
-        // scanner and listings deliberately ignore.
+        // The scanner and listings deliberately ignore a dot-file and
+        // whatever is in a dot-directory.
         if let std::path::Component::Normal(name) = component {
             if name.to_str().is_some_and(|n| n.starts_with('.')) {
                 anyhow::bail!(
@@ -76,6 +77,61 @@ pub fn validate_contract_path(contract_id: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a contract may be saved under `name`, from the name alone. The
+/// error is the reason, as a sentence.
+///
+/// Segments separated by `/`, each of `a-z`, `A-Z`, `0-9`, `-`, `_` and `.`,
+/// none empty and none starting with `.`, the last ending in `.yaml` or `.yml`.
+fn check_contract_name(name: &str) -> Result<(), String> {
+    for segment in name.split('/') {
+        if segment.is_empty() {
+            return Err(format!("'{}' has an empty path segment", name));
+        }
+        if segment.starts_with('.') {
+            return Err(format!("'{}' starts with '.'", segment));
+        }
+        let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+        if let Some(c) = segment.chars().find(|&c| !allowed(c)) {
+            return Err(format!(
+                "{:?} is not allowed in a contract path, only a-z, A-Z, 0-9, '-', '_' and '.'",
+                c
+            ));
+        }
+    }
+    if !is_contract_file(Path::new(name)) {
+        return Err(format!("'{}' does not end in .yaml or .yml", name));
+    }
+    Ok(())
+}
+
+/// Write `content` to `path`, making the file if there is none. On Unix this
+/// fails when `path` is a link, so one put there after it was looked at is not
+/// written through.
+fn write_no_follow(path: &Path, content: &str) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    options.open(path)?.write_all(content.as_bytes())
+}
+
+/// Why a contract was not saved.
+#[derive(Debug)]
+pub enum SaveError {
+    /// No contract is saved under this name, or it is a link, or something on
+    /// the way to it is not a real directory. Holds the reason; nothing was
+    /// made or written.
+    Refused(String),
+    /// The disk failed.
+    Disk(anyhow::Error),
+}
+
+impl From<anyhow::Error> for SaveError {
+    fn from(error: anyhow::Error) -> Self {
+        SaveError::Disk(error)
+    }
 }
 
 /// Where `path` really lives, or `None` when it does not resolve (a broken
@@ -325,21 +381,48 @@ impl Storage {
     }
 
     /// Save a contract to the file system
-    /// Creates directories as needed
-    pub fn save_contract(&mut self, contract_id: &str, content: &str) -> Result<()> {
-        // Validate path before creating directories - reject any use of ..
-        validate_contract_path(contract_id)?;
+    /// Creates directories as needed, and never goes through a link
+    pub fn save_contract(&mut self, contract_id: &str, content: &str) -> Result<(), SaveError> {
+        check_contract_name(contract_id).map_err(SaveError::Refused)?;
 
         let target_path = self.base_dir.join(contract_id);
 
-        // Create parent directories if they don't exist
-        if let Some(parent) = target_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory: {:?}", parent))?;
+        // Look at each directory on the way, then the file, before making
+        // anything: a refusal leaves nothing behind.
+        let mut missing_dirs = Vec::new();
+        let dir_ends = contract_id.match_indices('/').map(|(end, _)| end);
+        for end in dir_ends.chain([contract_id.len()]) {
+            let name = &contract_id[..end];
+            let path = self.base_dir.join(name);
+            let is_dir = end < contract_id.len();
+            match std::fs::symlink_metadata(&path) {
+                Ok(found) if found.is_symlink() => {
+                    return Err(SaveError::Refused(format!("'{}' is a link", name)));
+                }
+                Ok(found) if is_dir && !found.is_dir() => {
+                    return Err(SaveError::Refused(format!("'{}' is not a directory", name)));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if is_dir {
+                        missing_dirs.push(path);
+                    }
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e)
+                        .context(format!("Failed to look at: {:?}", path))
+                        .into());
+                }
+            }
+        }
+
+        for dir in missing_dirs {
+            std::fs::create_dir(&dir)
+                .with_context(|| format!("Failed to create directory: {:?}", dir))?;
         }
 
         // Write the file
-        std::fs::write(&target_path, content)
+        write_no_follow(&target_path, content)
             .with_context(|| format!("Failed to write contract file: {:?}", target_path))?;
 
         // Update the contracts map
@@ -767,6 +850,24 @@ mod tests {
         assert_eq!(storage.forget_missing_under(""), vec!["a.yaml".to_string()]);
         assert_eq!(storage.list_contracts(), vec!["sub/c.yaml".to_string()]);
         assert_eq!(storage.forget_contracts_under(""), vec!["sub/c.yaml".to_string()]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_write_does_not_follow_a_link() {
+        let dir = TempDir::new();
+        dir.write("real.yaml", "kept");
+        symlink("real.yaml", dir.0.join("link.yaml"));
+        symlink("nowhere.yaml", dir.0.join("dangling.yaml"));
+
+        let read = |name| std::fs::read_to_string(dir.0.join(name)).unwrap();
+        assert!(write_no_follow(&dir.0.join("link.yaml"), "new").is_err());
+        assert!(write_no_follow(&dir.0.join("dangling.yaml"), "new").is_err());
+        assert_eq!(read("real.yaml"), "kept");
+        assert!(!dir.0.join("nowhere.yaml").exists());
+
+        write_no_follow(&dir.0.join("real.yaml"), "new").unwrap();
+        assert_eq!(read("real.yaml"), "new");
     }
 
     #[test]
