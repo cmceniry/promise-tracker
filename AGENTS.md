@@ -212,9 +212,9 @@ name: my-cluster
 kind: Agent
 name: web-server
 provides:
-  - http-service
+  - name: http-service
 wants:
-  - database-connection
+  - name: database-connection
 ```
 
 Key concepts:
