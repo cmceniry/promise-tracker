@@ -2,6 +2,7 @@ use promise_tracker::components::Item;
 use promise_tracker::contract::{self, ProblemKind, Reading};
 use promise_tracker::Tracker;
 use std::collections::HashSet;
+use std::io::Write;
 
 #[derive(Debug)]
 pub enum AddError {
@@ -151,59 +152,75 @@ fn is_contract_file(path: &std::path::Path) -> bool {
     yaml && !hidden
 }
 
-/// Read one contract file. The first reading problem (a syntax error, or a
-/// document that is not an item) is the error; otherwise the reading holds
-/// the items and what `check_items` found in them.
+/// Read one contract file. A reading problem (a syntax error, or a document
+/// that is not an item) is the error; otherwise the reading holds the items
+/// and what `check_items` found in them.
 pub fn check_file(path: &str) -> Result<Reading, AddError> {
     let contents = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(e) => return Err(AddError::io(path, e)),
     };
     let reading = contract::read(&contents);
-    match first_reading_problem(&reading) {
+    // A reading problem is reported alone, so it can only come first.
+    let stopper = reading
+        .reported()
+        .first()
+        .filter(|p| p.kind != ProblemKind::Semantic)
+        .map(|&p| p.clone());
+    match stopper {
         Some(problem) => Err(AddError::Contract {
             path: path.to_string(),
-            problem: problem.clone(),
+            problem,
         }),
         None => Ok(reading),
     }
 }
 
-fn first_reading_problem(reading: &Reading) -> Option<&contract::Problem> {
-    reading
-        .problems
-        .iter()
-        .find(|p| p.kind != ProblemKind::Semantic)
+/// The items of one contract file, for the commands that carry on past a
+/// `check_items` problem: each is a warning line on `err`.
+fn read_items(path: &str, err: &mut impl Write) -> Result<Vec<Item>, AddError> {
+    let reading = check_file(path)?;
+    for problem in reading.reported() {
+        writeln!(err, "warning: {}: {}", path, problem.detail)
+            .unwrap_or_else(|e| panic!("failed printing to stderr: {}", e));
+    }
+    Ok(reading.items)
 }
 
+/// Add one file's items to `tracker`, saying on stderr what `check_items`
+/// found in them.
 pub fn process_file(path: &str, tracker: &mut Tracker) -> Result<(), AddError> {
-    let reading = check_file(path)?;
-    for item in reading.items {
+    add_file(path, tracker, &mut std::io::stderr())
+}
+
+/// [`process_file`] with the warnings written to `err`.
+fn add_file(path: &str, tracker: &mut Tracker, err: &mut impl Write) -> Result<(), AddError> {
+    for item in read_items(path, err)? {
         tracker.add_item(item);
     }
     Ok(())
 }
 
 /// Load the given files and dirs into a tracker, stopping on the first
-/// failure. `unfold` stands collectives' members on their own (see
+/// failure and saying on stderr what `check_items` found. `unfold` stands
+/// collectives' members on their own (see
 /// [`Tracker::set_fold_collectives`]); the default folds them.
 pub fn load_tracker(files: &Vec<String>, unfold: bool) -> Tracker {
-    match load(files, unfold) {
+    match load(files, unfold, &mut std::io::stderr()) {
         Ok(tracker) => tracker,
         Err(e) => abort(e),
     }
 }
 
-/// [`load_tracker`] with the failure handed back: the files in sorted order,
-/// up to the first that does not read. What `check_items` finds is left
-/// alone; only `validate` reports that.
-fn load(files: &Vec<String>, unfold: bool) -> Result<Tracker, AddError> {
+/// [`load_tracker`] with the warnings written to `err` and the failure handed
+/// back: the files in sorted order, up to the first that does not read.
+fn load(files: &Vec<String>, unfold: bool, err: &mut impl Write) -> Result<Tracker, AddError> {
     let mut tracker = Tracker::new();
     tracker.set_fold_collectives(!unfold);
     let todo = ManifestList::new(files)?;
     let mut items: Vec<Item> = vec![];
     for path in todo.sorted() {
-        items.extend(check_file(&path)?.items);
+        items.extend(read_items(&path, err)?);
     }
     tracker.add_items(items);
     Ok(tracker)
@@ -231,7 +248,12 @@ mod tests {
 
     fn report(contents: &str) -> String {
         let reading = contract::read(contents);
-        let problem = first_reading_problem(&reading).expect("expected a parse failure");
+        let problem = reading.reported()[0];
+        assert_ne!(
+            problem.kind,
+            ProblemKind::Semantic,
+            "expected a parse failure"
+        );
         AddError::Contract {
             path: "contracts.yaml".to_string(),
             problem: problem.clone(),
@@ -394,14 +416,55 @@ mod tests {
     const SEMANTIC: &str = "kind: Agent\nname: a\nprovides:\n  - name: \"{{?svc}} is up\"\n";
     const UNREADABLE: &str = "kind: Agent\nname: [x\n";
 
+    /// The warning lines `bytes` holds.
+    fn warnings(bytes: Vec<u8>) -> Vec<String> {
+        let text = String::from_utf8(bytes).unwrap();
+        text.lines().map(str::to_string).collect()
+    }
+
     #[test]
-    fn loading_leaves_check_items_problems_alone() {
-        let path = temp_file("load-semantic", SEMANTIC);
+    fn loading_warns_of_each_check_items_problem_and_loads_the_items() {
+        let two = format!("{}  - name: \"{{{{?db}}}} is up\"\n", SEMANTIC);
+        let path = temp_file("load-semantic", &two);
+        let expected = [
+            format!(
+                "warning: {}: Agent/a provides[0]: `{{{{?svc}}}} is up`: ",
+                path
+            ),
+            format!(
+                "warning: {}: Agent/a provides[1]: `{{{{?db}}}} is up`: ",
+                path
+            ),
+        ];
+        let check = |err: Vec<u8>| {
+            let lines = warnings(err);
+            assert_eq!(lines.len(), expected.len(), "{:?}", lines);
+            for (line, start) in lines.iter().zip(&expected) {
+                assert!(line.starts_with(start.as_str()), "{}", line);
+            }
+        };
+
         let mut tracker = Tracker::new();
-        process_file(&path, &mut tracker).expect("process_file loads it");
+        let mut err = vec![];
+        add_file(&path, &mut tracker, &mut err).expect("process_file loads it");
         assert_eq!(tracker.get_agent_names(), vec!["a"]);
-        let tracker = load(&vec![path.clone()], false).expect("load loads it");
+        check(err);
+
+        let mut err = vec![];
+        let tracker = load(&vec![path.clone()], false, &mut err).expect("load loads it");
         assert_eq!(tracker.get_agent_names(), vec!["a"]);
+        check(err);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn loading_a_file_with_no_problem_warns_nothing() {
+        let path = temp_file("load-clean", "kind: Agent\nname: a\n");
+        let mut tracker = Tracker::new();
+        let mut err = vec![];
+        add_file(&path, &mut tracker, &mut err).expect("process_file loads it");
+        load(&vec![path.clone()], false, &mut err).expect("load loads it");
+        assert_eq!(warnings(err), Vec::<String>::new());
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -411,7 +474,9 @@ mod tests {
         let mut tracker = Tracker::new();
         let e = process_file(&path, &mut tracker).expect_err("process_file stops");
         assert!(e.to_string().starts_with(&format!("{}:", path)), "{}", e);
-        let e = load(&vec![path.clone()], false).err().expect("load stops");
+        let e = load(&vec![path.clone()], false, &mut vec![])
+            .err()
+            .expect("load stops");
         assert!(e.to_string().starts_with(&format!("{}:", path)), "{}", e);
         std::fs::remove_file(&path).unwrap();
     }
@@ -427,7 +492,7 @@ mod tests {
         let first = dir.join("a.yaml");
         // Several times over: an unsorted walk starts at `a` one time in eight.
         for _ in 0..16 {
-            let e = load(&vec![dir.to_str().unwrap().to_string()], false)
+            let e = load(&vec![dir.to_str().unwrap().to_string()], false, &mut vec![])
                 .err()
                 .expect("load stops");
             assert!(

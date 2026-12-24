@@ -23,7 +23,7 @@ pub fn command(parameters: &Parameters) {
         Ok(todo) => todo,
         Err(e) => cli::abort(e),
     };
-    for file in todo.files {
+    for file in todo.sorted() {
         match cli::process_file(&file, &mut tracker) {
             Ok(_) => {}
             Err(e) => cli::abort(e),

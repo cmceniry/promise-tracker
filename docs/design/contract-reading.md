@@ -112,10 +112,21 @@ items and ignores the problems. The graph and the card summary are lenient
 readers of the same result, not a second way of calling the reader.
 
 **What each caller shows.** The result can hold a problem for every bad
-document. The CLI, the server and the editor show the first reading problem
-only, as they did before, so no output changes on this account. When there
-is no reading problem they show every `check_items` problem, as before.
-Showing more is a later choice.
+document. The CLI, the server and the editor show what `reported()` gives:
+the first reading problem only, as they did before, so no output changes on
+this account; or, when there is no reading problem, every `check_items`
+problem. Showing more is a later choice.
+
+In the CLI a reading problem is the error that stops a command. A
+`check_items` problem does not stop the reading, and is shown as follows:
+
+| Command | On stderr, per problem | Then |
+|---|---|---|
+| `validate` | `FILE: DETAIL` | counts it, and exits 1 |
+| `agents`, `behavior`, `check-unsatisfied`, `provides`, `providers`, `unused`, `simulate` | `warning: FILE: DETAIL` | loads the items and carries on |
+
+The warnings come in the order the files are read, which is sorted by path.
+They change neither stdout nor the exit code. `schema` reads no contract.
 
 ### 3. The problems a set of contracts has together
 

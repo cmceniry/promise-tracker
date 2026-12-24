@@ -45,7 +45,7 @@ fn validate(
                 .unwrap_or_else(|e| panic!("failed printing to stdout: {}", e));
         }
         // Only `check_items` problems are left: a reading problem is the error.
-        for problem in reading.problems.iter() {
+        for problem in reading.reported() {
             problems += 1;
             writeln!(err, "{}: {}", file, problem.detail)
                 .unwrap_or_else(|e| panic!("failed printing to stderr: {}", e));

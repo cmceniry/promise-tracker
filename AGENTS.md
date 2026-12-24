@@ -163,6 +163,8 @@ Commands: `agents`, `behavior`, `check-unsatisfied`, `provides` (alias
 `schema`. Display flags matching the UI toggles, where meaningful:
 `--unfold` (SuperAgent members as agents), `--fold-self`, `--bundle`;
 `check-unsatisfied --summary` lists unsatisfied wants with leaf causes.
+`validate` fails on a `check_items` problem; the other commands that read
+contracts write `warning: FILE: DETAIL` on stderr and carry on.
 `validate` also prints `Tracker::problems()`, the checks that need every
 file: membership cycles, dangling instance bases, non-ground wants, declared
 variables that can be anything, dependency loops, and goals not resolved in
