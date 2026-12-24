@@ -115,8 +115,9 @@ impl crate::Tracker {
     /// whether the answer is cut short: not
     /// kept, and that only because the cap left a group unresolved — some
     /// cut group has no reading that holds, and every group with no reading
-    /// that holds was cut or fails on a condition itself cut short — and
-    /// whether a candidate search for some group's values ran out of work.
+    /// that holds was cut or fails on a condition itself cut short —
+    /// whether a candidate search for some group's values ran out of work,
+    /// and whether some reading was passed over because the question had.
     /// Groups that read alike are ordered by what their readings came to.
     ///
     /// Once the question has run out of work (`Work::ran_out`) no further
@@ -127,9 +128,10 @@ impl crate::Tracker {
         &self,
         readings: &Readings,
         state: &mut DescentState,
-    ) -> (Vec<Vec<Resolution>>, Option<usize>, bool, bool) {
+    ) -> (Vec<Vec<Resolution>>, Option<usize>, bool, bool, bool) {
         let none = Bindings::new();
         let mut height = Some(0);
+        let mut passed_over = false;
         let searched_out = readings.groups.iter().any(|g| g.searched_out);
         // Each group's resolved readings, those that hold first; how many
         // hold; whether it was cut; and whether its failure, if it fails, is
@@ -152,6 +154,7 @@ impl crate::Tracker {
                 // condition left in it refused at once, so no reading is
                 // ever short of a condition.
                 if state.work.ran_out {
+                    passed_over = true;
                     break;
                 }
                 let reading = self.reading(readings, group, values, &mut state.memo);
@@ -210,7 +213,7 @@ impl crate::Tracker {
             for reading in &mut readings {
                 settle_offer(reading);
             }
-            return (readings, height, cut_short, searched_out);
+            return (readings, height, cut_short, searched_out, passed_over);
         }
         let count = readings.promise.get_condition_patterns().len();
         let assemble = |choice: &[usize]| -> Vec<Resolution> {
@@ -253,7 +256,7 @@ impl crate::Tracker {
                 conditions
             })
             .collect();
-        (combinations, height, cut_short, searched_out)
+        (combinations, height, cut_short, searched_out, passed_over)
     }
 
     /// Resolve the conditions of one reading, and say how far below the
@@ -853,7 +856,7 @@ fn for_each_choice(sizes: &[usize], mut each: impl FnMut(&[usize]) -> bool) {
 mod tests {
     use super::gathered_key;
     use crate::components::{Agent, Behavior, Pattern};
-    use crate::resolve::{DescentState, Gap, HoldsForAny};
+    use crate::resolve::{DescentState, Gap, HoldsForAny, Offer, Resolution};
     use crate::Tracker;
 
     #[test]
@@ -893,6 +896,79 @@ mod tests {
         let (v, _) = t.resolve_goal("v is covered", &mut state);
         assert_eq!(row(&v).get_behavior_name(), "{{who}} backs up");
         assert_eq!(row(&v).gap(), Some(&unfound));
+    }
+
+    #[test]
+    fn an_offer_says_when_readings_of_its_promise_were_passed_over() {
+        // The contract of issue #83. zlast's readings of `k` are `x = a` and,
+        // when `second b` is promised, `x = b`. With K, `x = a` runs the
+        // question out inside `second a`, which A keeps outright.
+        let conditional = |name: &str, conditions: &[&str]| {
+            Behavior::build(name)
+                .with_conditions(conditions.iter().map(|c| c.to_string()).collect())
+        };
+        let ask = |with_k: bool, with_b: bool| {
+            let mut t = Tracker::new();
+            let mut kept = vec![Behavior::build("second a")];
+            if with_b {
+                kept.push(Behavior::build("second b"));
+            }
+            t.add_agent(Agent::build("A").with_provides(kept));
+            t.add_agent(
+                Agent::build("B").with_provides(vec![conditional("second a", &["c0", "c1", "c3"])]),
+            );
+            t.add_agent(
+                Agent::build("C").with_provides(
+                    (0..70)
+                        .map(|i| conditional(&format!("c{}", i), &[&format!("c{}", i + 1)]))
+                        .collect(),
+                ),
+            );
+            if with_k {
+                t.add_agent(
+                    Agent::build("K").with_provides(vec![conditional("k", &["c0", "c1", "c2"])]),
+                );
+            }
+            t.add_agent(Agent::build("zlast").with_provides(vec![
+                conditional("k", &["first {{x}}", "second {{x}}"]).with_for_some(vec!["x".into()]),
+            ]));
+            let (k, ran_out) = t.resolved().goal_and_ran_out("k");
+            let said: Vec<(String, bool)> = k
+                .get_unsatisfying_offers()
+                .iter()
+                .map(|o| (o.get_agent_name().to_string(), o.has_readings_passed_over()))
+                .collect();
+            (said, ran_out)
+        };
+        let said = |offers: &[(&str, bool)]| -> Vec<(String, bool)> {
+            offers.iter().map(|(a, p)| (a.to_string(), *p)).collect()
+        };
+        // `x = b` is passed over. K's one reading was tried.
+        assert_eq!(
+            ask(true, true),
+            (said(&[("K", false), ("zlast", true)]), true)
+        );
+        // The question runs out on the last reading: all were tried.
+        assert_eq!(
+            ask(true, false),
+            (said(&[("K", false), ("zlast", false)]), true)
+        );
+        // It does not run out: one offer for each reading.
+        assert_eq!(
+            ask(false, true),
+            (said(&[("zlast", false), ("zlast", false)]), false)
+        );
+
+        // In-process only: not compared, printed or serialized.
+        let of = |o: Offer| Resolution::new("k").add_unsatisfying_offer(o);
+        let plain = of(Offer::new("a"));
+        let passed = of(Offer::new("a").with_readings_passed_over(true));
+        assert_eq!(plain, passed);
+        assert_eq!(format!("{:?}", plain), format!("{:?}", passed));
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            serde_json::to_string(&passed).unwrap()
+        );
     }
 }
 

@@ -4,7 +4,8 @@
 (the reason behind a gap) and #14 (the behavior an offer keeps) are
 implemented. #24 changed what stops a gathered row at the cycle guard;
 #28 added `WorkLimit` for a candidate search that ran out; #34 made the
-Trace say the reason
+Trace say the reason; #83 made an offer say that readings of its promise were
+passed over
 **Date**: 2026-11-28
 
 ## Goal
@@ -101,7 +102,8 @@ It would change the serialized `cut_short` and `over_work_limit`.
 
 ## In-process only
 
-The promise and the reason are treated like `bound`:
+The promise, the reason and whether an offer's promise had readings passed over
+(#83) are treated like `bound`:
 
 - **Not part of equality.** Two resolutions with the same name and offers
   are equal whatever reason or promise they carry. The tests that compare
@@ -113,9 +115,9 @@ The promise and the reason are treated like `bound`:
 - **Not serialized** (`#[serde(skip)]`). The serialized form is byte for
   byte what it was. Nothing outside the process reads either fact.
 
-Both depend only on what the memo keys an answer by (a goal's text; a
-gathered row's text and the parts filled in) and on the working agents, so
-the memo stores them with the answer. `Loop` and `TooDeep` sit only in
+The promise and the reason depend only on what the memo keys an answer by (a
+goal's text; a gathered row's text and the parts filled in) and on the working
+agents, so the memo stores them with the answer. `Loop` and `TooDeep` sit only in
 answers that are never stored.
 
 ## Where each cause in the unsatisfied report comes from
@@ -224,7 +226,8 @@ cases, and in both the Inventory now says what the chain views say:
 One case remains where it resolves the conditions itself: the question for
 the behavior ran out of work before it read the promise in full. The promise
 then has no offer there, or some offer of it rests on a condition the work
-limit stopped. Such an offer says how far resolution went, not whether the
+limit stopped, or its offers say that some of its readings were passed over
+(#83, below). Such an offer says how far resolution went, not whether the
 condition holds. The conditions are then judged exactly as they were before
 this change: each as a question of its own, or, for a promise that declares
 variables, together through `Resolved::conditions(promise)`, by the reading
@@ -250,10 +253,28 @@ condition does not say what set it, and any of them sends the promise apart.
 A behavior whose own name is too long to read has no offers at all, so its
 promises' conditions are judged apart as well.
 
-Known limit: a question can run out inside a condition that is kept all the
-same, and a kept goal is never marked. If the promise had further readings,
-they were passed over, and nothing on its offers says so. The promise is
-then judged by the readings it has, where resolved apart it might be held.
+A question can also run out inside a condition that is kept all the same, and
+a kept goal is never marked. If the promise had further readings, they are
+passed over, and no condition of its offers shows it. So the offers say it
+themselves (#83): when `resolve_readings` leaves a reading untried because the
+question has run out, every offer the promise makes for the goal says so
+(`Offer::has_readings_passed_over`, crate only, and in-process only like the
+promise). The Inventory then judges the promise apart. Nothing else needs to
+say it:
+
+- a promise passed over whole has no offer;
+- a gathered row whose names were not all tried is kept, or it is marked;
+- a condition that is kept holds, whatever was skipped inside it.
+
+A promise whose readings were all tried is judged by its own offers, though
+its question ran out later. An offer that says so is never among the settled
+answers, since the question has run out.
+
+A promise judged apart keeps what its own offers show to hold: they count
+among the readings, and the one where the most hold is taken. Apart, a
+condition that needs the behavior the promise keeps is no longer a loop. It is
+descended in full, and can use up the work before a condition the chain
+already showed as kept.
 
 **Marks.** `Marks` walks the offers, not the working agents: for each offer
 to a concrete goal, the offer's promise and `promise.match_goal(goal)` give

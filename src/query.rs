@@ -563,47 +563,45 @@ fn conditions(
         let offers: Vec<&Offer> = resolved.get_unsatisfying_offers().iter().filter(own).collect();
         // Did the goal's question read this promise in full? Not when the
         // question ran out of work before or while reading it: the promise
-        // then has no offer, or one resting on a condition marked over the
-        // work limit, and resolved apart, with an allowance of its own, it
-        // may get further. A candidate search that ran out, or a goal too
+        // then has no offer, or its offers say that some of its readings
+        // were passed over, or one rests on a condition marked over the
+        // work limit. Resolved apart, with an allowance of its own, it may
+        // get further. A candidate search that ran out, or a goal too
         // long to read, sets the same mark and is no reason to resolve
         // apart: it stops the same way there, and apart a sibling condition
-        // held only by way of `kept` would read as held. Known limit: a
-        // question that ran out inside a condition kept all the same leaves
-        // no mark to see here. With no question running out, only `kept`
-        // itself being too long to read leaves the promise with no offer.
+        // held only by way of `kept` would read as held. With no question
+        // running out, only `kept` itself being too long to read leaves the
+        // promise with no offer.
         let read_in_full = !offers.is_empty()
             && (!ran_out
-                || !offers
-                    .iter()
-                    .flat_map(|o| o.get_resolved_conditions())
-                    .any(|c| !c.is_satisfied() && c.is_over_work_limit()));
-        let readings: Vec<Vec<bool>> = if read_in_full {
-            offers
-                .iter()
-                .map(|o| {
-                    o.get_resolved_conditions()
-                        .iter()
-                        .map(|c| c.is_satisfied())
-                        .collect()
-                })
-                .collect()
-        } else if shown.get_for_some().is_empty() {
+                || !offers.iter().any(|o| {
+                    o.has_readings_passed_over()
+                        || o.get_resolved_conditions()
+                            .iter()
+                            .any(|c| !c.is_satisfied() && c.is_over_work_limit())
+                }));
+        let holds = |r: &[Resolution]| r.iter().map(|c| c.is_satisfied()).collect();
+        // What its offers show to hold does, however little was read. So
+        // these count even where the promise is resolved apart: apart, a
+        // condition that needs `kept` is no loop, and can use up the work.
+        let mut readings: Vec<Vec<bool>> = offers
+            .iter()
+            .map(|o| holds(o.get_resolved_conditions()))
+            .collect();
+        if !read_in_full && shown.get_for_some().is_empty() {
             // The one case where the conditions are resolved here, apart
             // from the goal: each as a question of its own, or, just
             // below, conditions that share a value as one question.
-            vec![conditions
-                .iter()
-                .map(|c| tracker.resolved().goal(c).is_satisfied())
-                .collect()]
-        } else {
-            tracker
-                .resolved()
-                .conditions(shown)
-                .iter()
-                .map(|r| r.iter().map(|c| c.is_satisfied()).collect())
-                .collect()
-        };
+            readings.push(
+                conditions
+                    .iter()
+                    .map(|c| tracker.resolved().goal(c).is_satisfied())
+                    .collect(),
+            );
+        } else if !read_in_full {
+            let apart = tracker.resolved().conditions(shown);
+            readings.extend(apart.iter().map(|r| holds(r)));
+        }
         let count = |r: &Vec<bool>| r.iter().filter(|held| **held).count();
         let mut best: Option<&Vec<bool>> = None;
         for reading in &readings {
@@ -2439,6 +2437,135 @@ provides:
             .unwrap();
         assert_eq!(zlast.conditions, vec![cond("zfed", true)]);
         assert!(zlast.held);
+    }
+
+    #[test]
+    fn a_promise_with_readings_the_work_ran_out_before_is_judged_on_its_own() {
+        // zlast's `k` holds with `x = b`. With K, the question runs out on
+        // the reading before, `x = a`: inside `second a`, which A keeps
+        // outright, so no condition of zlast's is marked.
+        let contract = |with_k: bool| {
+            let chain: Vec<Behavior> = (0..70)
+                .map(|i| bc(&format!("c{}", i), &[&format!("c{}", i + 1)]))
+                .collect();
+            let mut agents = vec![
+                agent("A", vec![b("second a"), b("second b"), b("first b")], &[]),
+                agent("B", vec![bc("second a", &["c0", "c1", "c3"])], &[]),
+                agent("C", chain, &[]),
+                agent(
+                    "zlast",
+                    vec![bfs("k", &["x"], &["first {{x}}", "second {{x}}"])],
+                    &[],
+                ),
+            ];
+            if with_k {
+                agents.push(agent("K", vec![bc("k", &["c0", "c1", "c2"])], &[]));
+            }
+            tracker(agents)
+        };
+        let t = contract(true);
+        let (k, ran_out) = t.resolved().goal_and_ran_out("k");
+        assert!(ran_out);
+        let offers: Vec<&Offer> = k
+            .get_unsatisfying_offers()
+            .iter()
+            .filter(|o| o.get_agent_name() == "zlast")
+            .collect();
+        assert_eq!(offers.len(), 1);
+        let conditions = offers[0].get_resolved_conditions();
+        assert_eq!(conditions[0].get_behavior_name(), "first a");
+        assert!(conditions.iter().all(|c| !c.is_over_work_limit()));
+
+        // The inventory says the same of zlast with K and without.
+        let conditions = vec![cond("first {{x}}", true), cond("second {{x}}", true)];
+        for with_k in [true, false] {
+            let t = contract(with_k);
+            let provides = agent_provides(&t, "zlast", PLAIN).unwrap().provides;
+            assert_eq!(provides[0].conditions, conditions, "K: {}", with_k);
+            assert!(provides[0].held);
+            let providers = behavior_use(&t, "k", PLAIN).unwrap().providers;
+            let zlast = providers
+                .iter()
+                .find(|r| r.agents == names(&["zlast"]))
+                .unwrap();
+            assert_eq!(zlast.conditions, conditions, "K: {}", with_k);
+            assert!(zlast.held);
+        }
+    }
+
+    #[test]
+    fn a_promise_judged_apart_keeps_what_its_own_offers_show() {
+        // zlast's `k` is read for `x = a` only, and its offer shows `p a`
+        // held. Resolved apart `q a` needs all of `k`, where in the chain it
+        // was a loop, and the work runs out before `p a`.
+        let chain: Vec<Behavior> = (0..70)
+            .map(|i| bc(&format!("c{}", i), &[&format!("c{}", i + 1)]))
+            .collect();
+        let t = tracker(vec![
+            agent("A", vec![b("p a"), b("p b")], &[]),
+            agent("B", vec![bc("p a", &["c0", "c1", "c3"])], &[]),
+            agent("C", chain, &[]),
+            agent("K", vec![bc("k", &["c0", "c1", "c2"])], &[]),
+            agent("Q", vec![bc("q a", &["k"])], &[]),
+            agent(
+                "zlast",
+                vec![bfs("k", &["x"], &["q {{x}}", "p {{x}}"])],
+                &[],
+            ),
+        ]);
+        let row = &agent_provides(&t, "zlast", PLAIN).unwrap().provides[0];
+        assert_eq!(
+            row.conditions,
+            vec![cond("q {{x}}", false), cond("p {{x}}", true)]
+        );
+        assert!(!row.held);
+    }
+
+    #[test]
+    fn a_promise_read_in_full_before_the_work_ran_out_is_judged_by_its_own_offers() {
+        // `k` is kept outright by z. A keeps it on `side`, which s keeps
+        // only by way of `k`; both its readings are tried before K's
+        // conditions use up the work.
+        let chain: Vec<Behavior> = (0..70)
+            .map(|i| bc(&format!("c{}", i), &[&format!("c{}", i + 1)]))
+            .collect();
+        let t = tracker(vec![
+            agent(
+                "A",
+                vec![bfs("k", &["x"], &["side", "on {{x}}", "up {{x}}"])],
+                &[],
+            ),
+            agent("B", vec![b("on a"), b("up a"), b("on b"), b("up b")], &[]),
+            agent("C", chain, &[]),
+            agent(
+                "K",
+                vec![bc("k", &["c0", "c1", "c2", "c3", "c4", "c5"])],
+                &[],
+            ),
+            agent("s", vec![bc("side", &["k"])], &[]),
+            agent("z", vec![b("k")], &[]),
+        ]);
+        let (k, ran_out) = t.resolved().goal_and_ran_out("k");
+        assert!(ran_out);
+        let own = k
+            .get_unsatisfying_offers()
+            .iter()
+            .filter(|o| o.get_agent_name() == "A");
+        assert_eq!(own.count(), 2);
+
+        // Asked on its own `side` is kept. The inventory says what A's own
+        // offers say.
+        assert!(t.resolved().goal("side").is_satisfied());
+        let row = &agent_provides(&t, "A", PLAIN).unwrap().provides[0];
+        assert_eq!(
+            row.conditions,
+            vec![
+                cond("side", false),
+                cond("on {{x}}", true),
+                cond("up {{x}}", true)
+            ]
+        );
+        assert!(!row.held);
     }
 
     /// `goal` is kept outright by `z`. `o` and `o2` keep it too, each on a

@@ -202,7 +202,7 @@ impl crate::Tracker {
                     // substituted into them — once for every reading, where
                     // a value one condition finds is shared with the others
                     let readings = self.readings(behavior, &bindings, &mut state.memo);
-                    let (combinations, below, cut_short, out) =
+                    let (combinations, below, cut_short, out, passed_over) =
                         self.resolve_readings(&readings, state);
                     height = deepest(height, below);
                     promise_cut_short |= cut_short;
@@ -213,14 +213,16 @@ impl crate::Tracker {
                             r = r.add_satisfying_offer(
                                 Offer::new_conditional(agent_name, resolved_conditions)
                                     .with_bound(bound.clone())
-                                    .made_by(promise.clone()),
+                                    .made_by(promise.clone())
+                                    .with_readings_passed_over(passed_over),
                             );
                         // otherwise, add this as an unsatisfied Offer
                         } else {
                             r = r.add_unsatisfying_offer(
                                 Offer::new_conditional(agent_name, resolved_conditions)
                                     .with_bound(bound.clone())
-                                    .made_by(promise.clone()),
+                                    .made_by(promise.clone())
+                                    .with_readings_passed_over(passed_over),
                             );
                         }
                     }

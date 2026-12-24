@@ -876,6 +876,10 @@ pub struct Offer {
     /// equality, of `Debug` or of the serialized form.
     #[serde(skip)]
     promise: Option<Arc<Behavior>>,
+    /// The promise that made this offer had readings never tried, because
+    /// the question had run out of work. In-process only, like `promise`.
+    #[serde(skip)]
+    readings_passed_over: bool,
 }
 
 impl Offer {
@@ -887,6 +891,7 @@ impl Offer {
             bound: vec![],
             matched: vec![],
             promise: None,
+            readings_passed_over: false,
         }
     }
 
@@ -898,6 +903,7 @@ impl Offer {
             bound: vec![],
             matched: vec![],
             promise: None,
+            readings_passed_over: false,
         }
     }
 
@@ -906,6 +912,21 @@ impl Offer {
     pub(super) fn made_by(mut self, promise: Arc<Behavior>) -> Offer {
         self.promise = Some(promise);
         self
+    }
+
+    /// This offer, saying whether its promise had readings passed over.
+    /// Only resolution knows.
+    pub(super) fn with_readings_passed_over(mut self, passed_over: bool) -> Offer {
+        self.readings_passed_over = passed_over;
+        self
+    }
+
+    /// Did the question run out of work ([`MAX_QUESTION_WORK`]) with some
+    /// reading of this offer's promise not tried? Every offer the promise
+    /// makes for the goal then says so. False for an offer built by hand or
+    /// read back from JSON.
+    pub(crate) fn has_readings_passed_over(&self) -> bool {
+        self.readings_passed_over
     }
 
     /// The promise that made this offer, as its agent declares it: before
@@ -1066,7 +1087,8 @@ impl Offer {
     }
 }
 
-/// As [`Resolution`]'s: without the display-only spans or the promise.
+/// As [`Resolution`]'s: without the display-only spans, the promise or
+/// whether readings were passed over.
 impl std::fmt::Debug for Offer {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("Offer")
@@ -1079,7 +1101,8 @@ impl std::fmt::Debug for Offer {
 
 /// Equal when the agent, the kept behavior and the conditions are, in any
 /// order. `bound` and `matched` are left out: they only say how to draw the
-/// behavior. So is the promise that made it.
+/// behavior. So are the promise that made it and whether it had readings
+/// passed over.
 impl PartialEq for Offer {
     fn eq(&self, other: &Self) -> bool {
         if self.agent_name != other.agent_name {

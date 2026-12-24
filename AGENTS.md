@@ -104,8 +104,9 @@ just dev-leptos       # Run frontend dev server
   work limit gets `CauseKind::WorkLimit` first, and a goal the limit stopped
   is not a cause), unused promises. A promise's conditions are judged by
   its own offers in the resolution of the behavior it keeps (resolved
-  apart only when that question ran out of work and the promise has no offer
-  or one resting on a condition so marked).
+  apart only when that question ran out of work and the promise has no offer,
+  one resting on a condition so marked, or offers saying that readings of it
+  were passed over, `Offer::has_readings_passed_over`).
   `QueryOptions::fold_alternatives` drops promises that are not held, for a
   behavior something else keeps, from a behavior's providers and an agent's
   provides; unsatisfied and unused ignore it
