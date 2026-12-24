@@ -137,13 +137,21 @@ body {
     font-weight: bold;
 }
 
-/* View Frame Styles */
+/*
+ * View Frame Styles. The buttons sit beside the heading while it keeps its
+ * 12rem, and on lines of their own below it in a panel too narrow for that.
+ */
 .view-frame-toolbar {
     display: flex;
-    justify-content: space-between;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem;
     margin-bottom: 0.5rem;
+}
+
+.view-frame-heading {
+    flex: 1 1 12rem;
+    min-width: 0;
 }
 
 .view-frame-title {
@@ -162,8 +170,8 @@ body {
 
 .view-frame-actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.25rem;
-    flex-shrink: 0;
 }
 
 /*

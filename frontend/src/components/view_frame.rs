@@ -70,7 +70,7 @@ pub fn ViewFrame(
     view! {
         <div class="view-frame" class:view-maximized=move || maximized.get()>
             <div class="view-frame-toolbar">
-                <div style="min-width: 0;">
+                <div class="view-frame-heading">
                     <div class="view-frame-title">{move || title.get()}</div>
                     <Show when=move || !subtitle.get().is_empty()>
                         <div class="view-frame-subtitle">{move || subtitle.get()}</div>
