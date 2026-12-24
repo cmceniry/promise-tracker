@@ -560,9 +560,9 @@ and `get_instance_names` all delete. `SuperAgent` becomes
 *Amended (#51).* Nesting and unfolding came after this was first written, and
 steps 1 to 7 are one function that `rebuild()` calls, `assemble`. `assembly.md`
 has the rule for what stands, what "copied" means, and what else the function
-is to return. Step 1 is still to come: until #53 and #54 there is no index, the
-code keeps templates by name only, and it takes the first agent of a base's
-name.
+is to return. The collectives and what each member names are indexed (#53). The
+rest of step 1 is still to come: until #54 the code looks a base up apart,
+keeps templates by name only, and takes the first agent of a base's name.
 
 The first version was a single pass with no topological sort, because
 collectives did not nest. They do now, and a collective is flattened by

@@ -234,6 +234,9 @@ pub enum SetProblem {
     /// Collectives that contain each other
     /// ([`Tracker::membership_cycles`](crate::Tracker::membership_cycles)).
     MembershipCycle(Vec<String>),
+    /// A collective's member that names no Agent and no SuperAgent loaded
+    /// ([`Tracker::unknown_members`](crate::Tracker::unknown_members)).
+    UnknownMember(UnknownMember),
     /// An Instance whose base names nothing loaded
     /// ([`Tracker::dangling_instance_bases`](crate::Tracker::dangling_instance_bases)).
     DanglingBase { instance: String, base: String },
@@ -253,6 +256,35 @@ pub enum SetProblem {
     /// a note ([`SetProblem::is_note`];
     /// [`Resolved::kept_not_in_full`](crate::resolve::Resolved::kept_not_in_full)).
     KeptNotInFull(String),
+}
+
+/// A collective's member that names no Agent and no SuperAgent
+/// ([`Tracker::unknown_members`](crate::Tracker::unknown_members)).
+/// `Display` is the sentence.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnknownMember {
+    pub collective: String,
+    pub member: String,
+    /// Whether an Instance is declared under the name.
+    pub is_instance: bool,
+}
+
+impl fmt::Display for UnknownMember {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "SuperAgent/{}: member `{}` ",
+            self.collective, self.member
+        )?;
+        if self.is_instance {
+            write!(
+                f,
+                "is an Instance; a SuperAgent takes in Agents and SuperAgents only"
+            )
+        } else {
+            write!(f, "names nothing loaded here")
+        }
+    }
 }
 
 /// The names of a loop joined by " -> ", coming back to the first.
@@ -278,6 +310,10 @@ impl SetProblem {
             SetProblem::MembershipCycle(_) => (
                 "Collectives contain each other",
                 "sets of collectives contain each other",
+            ),
+            SetProblem::UnknownMember(_) => (
+                "Member names no Agent or SuperAgent",
+                "members name no Agent or SuperAgent",
             ),
             SetProblem::DanglingBase { .. } => {
                 ("Instance base not found", "Instance bases not found")
@@ -315,6 +351,7 @@ impl fmt::Display for SetProblem {
                 cycle.first().map(String::as_str).unwrap_or(""),
                 closed_chain(cycle)
             ),
+            SetProblem::UnknownMember(u) => write!(f, "{}", u),
             SetProblem::DanglingBase { instance, base } => write!(
                 f,
                 "Instance/{}: base `{}` names nothing loaded here",
@@ -1071,7 +1108,7 @@ mod tests {
         tracker.problems().iter().map(|p| p.to_string()).collect()
     }
 
-    /// The sentences for the first four kinds of set problem, written out
+    /// The sentences for the first five kinds of set problem, written out
     /// here from each check's own accessor, apart from `SetProblem`.
     fn what_cli_validate_prints(t: &Tracker) -> Vec<String> {
         let mut out = vec![];
@@ -1084,6 +1121,12 @@ mod tests {
                 "SuperAgent/{}: collectives contain each other ({}); each makes a template of the next, so none of them stands as an agent",
                 cycle[0],
                 ring.join(" -> ")
+            ));
+        }
+        for unknown in t.unknown_members() {
+            out.push(format!(
+                "SuperAgent/{}: member `{}` names nothing loaded here",
+                unknown.collective, unknown.member
             ));
         }
         for (instance, base) in t.dangling_instance_bases() {
@@ -1117,6 +1160,10 @@ agents: [sa2]
 kind: SuperAgent
 name: sa2
 agents: [sa1]
+---
+kind: SuperAgent
+name: sa3
+agents: [gone]
 ---
 kind: Instance
 name: i
@@ -1152,14 +1199,15 @@ provides:
             found,
             vec![
                 "SuperAgent/sa1: collectives contain each other (sa1 -> sa2 -> sa1); each makes a template of the next, so none of them stands as an agent",
+                "SuperAgent/sa3: member `gone` names nothing loaded here",
                 "Instance/i: base `Agent/missing` names nothing loaded here",
                 "w wants `{{v}} is wanted`, which names no one behavior; bind it from an Instance or write it out",
                 "p provides `{{n}} is ready`: `x` can be anything: p's `{{n}} is ready` holds for any value and nothing names one",
                 "circular dependency: b1 -> b2 -> b1; these promises depend on themselves, so nothing can keep them",
             ]
         );
-        // The first four are what `cli validate` prints for them today.
-        assert_eq!(found[..4].to_vec(), what_cli_validate_prints(&t));
+        // The first five are what `cli validate` prints for them today.
+        assert_eq!(found[..5].to_vec(), what_cli_validate_prints(&t));
     }
 
     #[test]
@@ -1242,6 +1290,14 @@ wants:
                 SetProblem::MembershipCycle(s(&["sa1", "sa2"])),
             ),
             (
+                "kind: SuperAgent\nname: sa\nagents: [gone]\n",
+                SetProblem::UnknownMember(UnknownMember {
+                    collective: "sa".into(),
+                    member: "gone".into(),
+                    is_instance: false,
+                }),
+            ),
+            (
                 "kind: Instance\nname: i\nbase: missing\n",
                 SetProblem::DanglingBase {
                     instance: "i".into(),
@@ -1290,6 +1346,20 @@ wants:
     }
 
     #[test]
+    fn a_member_that_is_an_instance_is_told_so() {
+        let t = load(
+            "kind: SuperAgent\nname: s\nagents: [i]\n---\nkind: Agent\nname: a\n---\n\
+             kind: Instance\nname: i\nbase: a\n",
+        );
+        assert_eq!(
+            sentences(&t),
+            vec![
+                "SuperAgent/s: member `i` is an Instance; a SuperAgent takes in Agents and SuperAgents only"
+            ]
+        );
+    }
+
+    #[test]
     fn the_note_on_a_goal_that_is_kept_says_what_may_be_missing() {
         assert_eq!(
             SetProblem::KeptNotInFull("x".into()).to_string(),
@@ -1304,6 +1374,15 @@ wants:
                 SetProblem::MembershipCycle(vec![]),
                 "Collectives contain each other",
                 "3 sets of collectives contain each other",
+            ),
+            (
+                SetProblem::UnknownMember(UnknownMember {
+                    collective: "sa".into(),
+                    member: "gone".into(),
+                    is_instance: false,
+                }),
+                "Member names no Agent or SuperAgent",
+                "3 members name no Agent or SuperAgent",
             ),
             (
                 SetProblem::DependencyLoop(vec![]),
@@ -1353,7 +1432,7 @@ wants:
         }
     }
 
-    /// The list built straight from the seven checks, in the order of
+    /// The list built straight from the eight checks, in the order of
     /// decision 3.
     fn check_by_check(t: &crate::Tracker) -> Vec<SetProblem> {
         let mut all = vec![];
@@ -1361,6 +1440,11 @@ wants:
             t.membership_cycles()
                 .into_iter()
                 .map(SetProblem::MembershipCycle),
+        );
+        all.extend(
+            t.unknown_members()
+                .into_iter()
+                .map(SetProblem::UnknownMember),
         );
         all.extend(
             t.dangling_instance_bases()
@@ -1419,6 +1503,14 @@ kind: SuperAgent
 name: sa2
 agents: [sa1]
 ---
+kind: SuperAgent
+name: sa5
+agents: [gone]
+---
+kind: SuperAgent
+name: sa4
+agents: [gone]
+---
 kind: Instance
 name: i2
 base: gone
@@ -1468,9 +1560,10 @@ provides:
         );
         let found = t.problems();
         assert_eq!(found, check_by_check(&t));
-        assert_eq!(found.len(), 10, "{:?}", found);
+        assert_eq!(found.len(), 12, "{:?}", found);
         for is in [
             (|p| matches!(p, SetProblem::MembershipCycle(_))) as fn(&SetProblem) -> bool,
+            |p| matches!(p, SetProblem::UnknownMember(_)),
             |p| matches!(p, SetProblem::DanglingBase { .. }),
             |p| matches!(p, SetProblem::NonGroundWant { .. }),
             |p| matches!(p, SetProblem::UnnamableVariable(_)),

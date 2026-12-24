@@ -1,6 +1,6 @@
 # Assembling the working agents
 
-**Status**: Decided; #52 is implemented, issues #53 to #56 are to come
+**Status**: Decided; #52 and #53 are implemented, issues #54 to #56 are to come
 **Date**: 2026-12-24
 
 ## Goal
@@ -23,8 +23,8 @@ pub(crate) fn assemble(declared: &Declared, fold: bool) -> Assembly;
 ```
 
 `Declared` is the three lists of items, borrowed from `Tracker`. `Assembly`
-holds the working agents; the membership graph (#53) and the declarations as
-written (#55) are still to be added. The names may change; these do not:
+holds the working agents and the membership graph; the declarations as written
+(#55) are still to be added. The names may change; these do not:
 
 - Assembly reads only the items and the fold choice. It never sees the memo,
   and never resolves anything.
@@ -54,11 +54,13 @@ is kept for a working agent anyway.
 
 ### Membership facts come from the items alone
 
-The membership graph is built once from the items: each collective's members
-in declaration order, and for each whether it is a collective, an agent or
-nothing. `collective_members`, `folding_collectives` and `membership_cycles`
-read it, and so does assembly. The fold choice is not among its inputs, so
-their answers cannot depend on it.
+The membership graph (`Membership`) is built once from the items, and `Tracker`
+keeps it beside the working agents. It holds each collective's members in
+declaration order, and for each whether it is a collective, an agent or
+nothing. `collective_members`, `folding_collectives`, `membership_cycles` and
+`unknown_members` read it, and so does assembly. One walk goes down it, depth
+first, and gives the collectives, agents and loops it meets. The fold choice is
+not among the graph's inputs, so their answers cannot depend on it.
 
 ## A reference names one declared thing
 
@@ -99,8 +101,8 @@ stands with only its own provides and wants, as before.
 **A member** that names no agent and no collective contributes nothing, and:
 
 - it is not a member: `collective_members` leaves it out, and
-  `folding_collectives` gives nothing for it. Today both count it.
-- it is a problem, a new kind of `SetProblem`, once for each collective and
+  `folding_collectives` gives nothing for it.
+- it is a problem, `SetProblem::UnknownMember`, once for each collective and
   member. It comes right after the membership cycles in the list. It is not a
   note: something is wrong, and `validate` fails.
 
@@ -117,8 +119,8 @@ Dropped: *a note*, which means the simulation's answer can be trusted, and
 here a promise may be missing from it; and *staying silent*, which hides a
 misspelled member.
 
-#53 adds the check, and amends `contract-reading.md` decision 3, which lists
-seven kinds.
+The check is `Tracker::unknown_members` (#53). `contract-reading.md` decision 3
+has it among the kinds.
 
 ## What stands
 

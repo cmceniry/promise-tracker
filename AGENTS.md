@@ -48,8 +48,10 @@ just test-page        # Test what the page draws, in headless Chrome
 - `lib.rs` - Module declarations, the re-exports (`Tracker` among them) and
   the tests that go through `Tracker`
 - `assembly.rs` - Private: `assemble` makes the working agents from the
-  declared items (`Declared`) and the fold choice; `Declared` also answers the
-  membership questions (see `docs/design/assembly.md`)
+  declared items (`Declared`) and the fold choice, and with them the
+  `Membership` graph, which the tracker keeps: built once from the items, it
+  answers every question about who is in which collective, through one walk
+  (see `docs/design/assembly.md`)
 - `tracker.rs` - The `Tracker` struct: loading contracts, calling `assemble`,
   the accessors over the working agents and the whole-contract validation
   checks; `problems()` is the one list of those checks (`SetProblem`s, in a
@@ -135,9 +137,9 @@ just test-page        # Test what the page draws, in headless Chrome
   are skipped; a syntax error ends the reading; `check_items` runs once.
   `reported()` is what a caller shows. No filesystem access (see
   `docs/design/contract-reading.md`). `SetProblem` is a problem the loaded
-  contracts have together, of seven kinds (membership cycle, dangling base,
-  non-ground want, unnamable variable, dependency loop, work limit, and a
-  note, `is_note()`: kept but not looked at in full); its
+  contracts have together, of eight kinds (membership cycle, unknown
+  member, dangling base, non-ground want, unnamable variable, dependency loop,
+  work limit, and a note, `is_note()`: kept but not looked at in full); its
   `Display` is the sentence and `heading(n)` its kind's heading
 - `components/` - Domain models: `Agent`, `Behavior`, `SuperAgent`, `Item`
 
@@ -198,11 +200,11 @@ Commands: `agents`, `behavior`, `check-unsatisfied`, `provides` (alias
 `validate` fails on a `check_items` problem; the other commands that read
 contracts write `warning: FILE: DETAIL` on stderr and carry on.
 `validate` also prints `Tracker::problems()`, the checks that need every
-file: membership cycles, dangling instance bases, non-ground wants, declared
-variables that can be anything, dependency loops, and goals not resolved in
-full. A goal kept but not looked at in full is printed as `note: …` and does
-not fail the run. The CLI reads files through `contract::read` and only
-formats what it returns.
+file: membership cycles, members that name no Agent or SuperAgent, dangling
+instance bases, non-ground wants, declared variables that can be anything,
+dependency loops, and goals not resolved in full. A goal kept but not looked
+at in full is printed as `note: …` and does not fail the run. The CLI reads
+files through `contract::read` and only formats what it returns.
 `--mark-bound` on `provides` / `providers` / `unused` wraps substituted
 values in `<>` (see `docs/design/self-and-open-variables.md`).
 `--fold-alternatives` on `check-unsatisfied` / `simulate` / `providers` /

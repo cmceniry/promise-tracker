@@ -73,7 +73,7 @@ fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use promise_tracker::contract::{self, SetProblem};
+    use promise_tracker::contract::{self, SetProblem, UnknownMember};
 
     /// Contract files in a fresh dir under the temp dir, named for this
     /// process and `test`, in the order given.
@@ -152,6 +152,25 @@ provides:
         assert_eq!(found, Ok(1));
         assert_eq!(out, "Found: Agent/p\n");
         assert_eq!(err, format!("{}\n", loop_line()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_member_that_names_nothing_is_one_problem() {
+        let collective = "kind: SuperAgent\nname: s\nagents: [a, gone]\n";
+        let (dir, paths) = files(
+            "member",
+            &[("a.yaml", collective), ("b.yaml", "kind: Agent\nname: a\n")],
+        );
+        let unknown = SetProblem::UnknownMember(UnknownMember {
+            collective: "s".to_string(),
+            member: "gone".to_string(),
+            is_instance: false,
+        });
+        let (found, out, err) = run(&paths);
+        assert_eq!(found, Ok(1));
+        assert_eq!(out, "Found: SuperAgent/s\nFound: Agent/a\n");
+        assert_eq!(err, format!("{}\n", unknown));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1,4 +1,4 @@
-use crate::assembly::{assemble, Declared};
+use crate::assembly::{assemble, Declared, Membership};
 // For one test, until #56 removes these.
 #[cfg(test)]
 use crate::assembly::{by_name, Standing};
@@ -8,6 +8,7 @@ use crate::components::Instance;
 use crate::components::Item;
 use crate::components::SuperAgent;
 use crate::contract::SetProblem;
+use crate::contract::UnknownMember;
 use crate::resolve::SharedMemo;
 use crate::resolve::UnnamableVariable;
 use std::collections::BTreeMap;
@@ -28,6 +29,8 @@ pub struct Tracker {
     /// Each working agent's declarations (one per variant), by name. Kept in
     /// name order, the order resolution walks them in.
     working_agents: BTreeMap<String, Vec<Agent>>,
+    /// Who is in which collective, as the items say it.
+    membership: Membership,
     /// Whether a collective stands as one merged agent. See
     /// [`Tracker::set_fold_collectives`].
     fold_collectives: bool,
@@ -48,6 +51,7 @@ impl Tracker {
             available_superagents: vec![],
             available_instances: vec![],
             working_agents: BTreeMap::new(),
+            membership: Membership::default(),
             fold_collectives: true,
             memo: SharedMemo::default(),
         }
@@ -175,6 +179,7 @@ impl Tracker {
     pub fn rebuild(&mut self) {
         let assembly = assemble(&self.declared(), self.fold_collectives);
         self.working_agents = assembly.working_agents;
+        self.membership = assembly.membership;
         // What was settled is about the old working agents. A clone taken
         // before keeps the old memo with its old agents.
         self.memo = SharedMemo::default();
@@ -192,7 +197,8 @@ impl Tracker {
     /// For one test, until #56 removes this.
     #[cfg(test)]
     fn standing(&self) -> Vec<Standing> {
-        self.declared().standing(self.fold_collectives)
+        self.declared()
+            .standing(&self.membership, self.fold_collectives)
     }
 
     /// Working agents whose wants are still parameterized, as
@@ -231,7 +237,18 @@ impl Tracker {
     /// `["sa1", "sa2"]` is sa1 containing sa2 containing sa1. A collective that
     /// lists itself comes back as a loop of one.
     pub fn membership_cycles(&self) -> Vec<Vec<String>> {
-        self.declared().membership_cycles()
+        self.membership.cycles()
+    }
+
+    /// Members of a collective that name no Agent and no SuperAgent loaded
+    /// here. Such a name contributes nothing and is not a member
+    /// ([`Tracker::collective_members`] leaves it out). Sorted, each
+    /// collective and member once.
+    ///
+    /// Like [`Tracker::dangling_instance_bases`], this needs every document in
+    /// play to answer: a member may be declared in a different file.
+    pub fn unknown_members(&self) -> Vec<UnknownMember> {
+        self.membership.unknown_members()
     }
 
     /// Declared (`forSome`) variables that can be anything: the only answer
@@ -276,7 +293,7 @@ impl Tracker {
     /// the tracker rather than in the per-contract validation pass: a base may
     /// perfectly well be declared in a different file.
     pub fn dangling_instance_bases(&self) -> Vec<(String, String)> {
-        self.declared().dangling_instance_bases()
+        self.declared().dangling_instance_bases(&self.membership)
     }
 
     /// One list of the problems these contracts have together: every check
@@ -289,6 +306,11 @@ impl Tracker {
             self.membership_cycles()
                 .into_iter()
                 .map(SetProblem::MembershipCycle),
+        );
+        ret.extend(
+            self.unknown_members()
+                .into_iter()
+                .map(SetProblem::UnknownMember),
         );
         ret.extend(
             self.dangling_instance_bases()
@@ -398,10 +420,11 @@ impl Tracker {
     }
 
     /// The agents a collective is built from, flattened through any
-    /// collectives among them, in declaration order without repeats. None
+    /// collectives among them, in declaration order without repeats. A member
+    /// that names nothing is left out ([`Tracker::unknown_members`]). None
     /// when nothing declares a collective by that name.
     pub fn collective_members(&self, name: &str) -> Option<Vec<String>> {
-        self.declared().collective_members(name)
+        self.membership.collective_members(name)
     }
 
     /// The collectives that stand in for `member` when collectives are
@@ -410,7 +433,7 @@ impl Tracker {
     /// empty when nothing folds it. Answered the same whether or not the
     /// tracker is folded at the moment, so a view can ask before switching.
     pub fn folding_collectives(&self, member: &str) -> Vec<String> {
-        self.declared().folding_collectives(member)
+        self.membership.folding_collectives(member)
     }
 
     /// Every promise a working agent makes, conditions and all, in

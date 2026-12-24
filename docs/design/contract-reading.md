@@ -130,11 +130,12 @@ They change neither stdout nor the exit code. `schema` reads no contract.
 
 ### 3. The problems a set of contracts has together
 
-One list in the core holds seven kinds, in this order:
+One list in the core holds eight kinds, in this order:
 
 | Kind | Asked of | `cli validate` before |
 |---|---|---|
 | collectives that contain each other | `Tracker::membership_cycles` | reported |
+| a collective's member that names no Agent and no SuperAgent | `Tracker::unknown_members` | not reported |
 | an Instance base that names nothing | `Tracker::dangling_instance_bases` | reported |
 | a want that names no one behavior | `Tracker::non_ground_wants` | reported |
 | a `forSome` variable that can be anything | `Tracker::unnamable_variables` | reported |
@@ -142,7 +143,7 @@ One list in the core holds seven kinds, in this order:
 | a goal not resolved in full | `resolved().over_work_limit()` | reported |
 | a goal kept, but not looked at in full | `resolved().kept_not_in_full()` | not reported |
 
-The list is `Tracker::problems()`. It asks the seven checks in the order of
+The list is `Tracker::problems()`. It asks the eight checks in the order of
 the table, and keeps each check's own order. Each entry is a `SetProblem`,
 whose `Display` is the sentence and whose `heading(n)` is the heading for `n`
 problems of its kind:
@@ -151,6 +152,7 @@ problems of its kind:
 // src/contract.rs
 pub enum SetProblem {
     MembershipCycle(Vec<String>),
+    UnknownMember(UnknownMember),   // collective, member, is_instance
     DanglingBase { instance: String, base: String },
     NonGroundWant { agent: String, want: String },
     UnnamableVariable(UnnamableVariable),
@@ -176,8 +178,9 @@ the strip (decision 4) shows a block for whatever kinds the list holds. Only
 the two loop kinds are named by a caller, the strip, which writes their
 explanations and chains.
 
-Issue #4 lists four; the sixth was added by #23, the last by #32, and the
-fifth is decided here.
+Issue #4 lists four; the seventh was added by #23, the last by #32, the second
+by #53 (`assembly.md`, A reference that names nothing), and the sixth is
+decided here.
 
 **The last kind is a note** (`is_note()`, true for it alone). The goal is kept
 and the simulation's answer stands; only other ways it is kept, or loops, may
@@ -343,6 +346,7 @@ blocks do, in the order of `problems()`. The core gives every heading
 
 | Kind | One | More |
 |---|---|---|
+| `UnknownMember` | Member names no Agent or SuperAgent | N members name no Agent or SuperAgent |
 | `DanglingBase` | Instance base not found | N Instance bases not found |
 | `NonGroundWant` | Want names no one behavior | N wants name no one behavior |
 | `UnnamableVariable` | Variable can be anything | N variables can be anything |
