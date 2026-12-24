@@ -173,8 +173,11 @@
                     'font-weight': 'bold',
                     'text-background-opacity': 1,
                 }},
+                // Out of the top, not the side: a loop reaches a fixed way from
+                // the middle of its node, and one that stays inside the node is
+                // not drawn. Nodes grow wide with their names, never as tall.
                 { selector: 'edge:loop', style: {
-                    'loop-direction': '-45deg',
+                    'loop-direction': '0deg',
                     'loop-sweep': '60deg',
                 }},
                 { selector: '.dimmed', style: { 'opacity': 0.15 }},
