@@ -200,8 +200,8 @@ pub fn ContractCard(
                     </svg>
                 </div>
 
-                // Filename and diff status
-                <div style="margin-bottom: 0.5rem; margin-left: 32px; display: flex; align-items: center; gap: 0.5rem;">
+                // Filename and badges; what does not fit beside the name goes below it
+                <div style="margin-bottom: 0.5rem; margin-left: 32px; display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.5rem;">
                     <strong>
                         {move || {
                             let filename = contract_filename.get();
