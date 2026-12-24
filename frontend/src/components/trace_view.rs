@@ -6,6 +6,7 @@
 //! the card that reached it again shows a pointer back instead.
 
 use leptos::prelude::*;
+use promise_tracker::resolve::Gap;
 use promise_tracker::trace::{trail_with, wants, CardKind, CardLabels, Trail, TrailCard, WantSummary};
 use promise_tracker::Tracker;
 use serde::Serialize;
@@ -14,7 +15,7 @@ use wasm_bindgen::prelude::*;
 
 use super::display_options::ViewOptions;
 use super::view_frame::ViewFrame;
-use crate::utils::{escape_html, generated_at, html_document, search_key, slugify};
+use crate::utils::{escape_html, generated_at, html_document, reasons, search_key, slugify};
 
 // JS interop for the connector overlay in index.html
 #[wasm_bindgen]
@@ -97,11 +98,59 @@ fn card_status_class(card: &TrailCard) -> &'static str {
     }
 }
 
-/// The second line of a card: who is behind it.
+/// Why a behavior has no offers, in words.
+fn gap_reason(gap: &Gap) -> String {
+    match gap {
+        Gap::Unpromised => "nobody promises it".to_string(),
+        Gap::Loop => "loops back to itself".to_string(),
+        Gap::TooDeep => "not followed: the chain is too deep".to_string(),
+        Gap::WorkLimit => reasons::WORK_LIMIT.to_string(),
+        Gap::Unfound {
+            variables,
+            holds_for_any,
+        } => reasons::unfound(variables, holds_for_any),
+        Gap::Waiting => "waits on a condition beside it that no value was found for".to_string(),
+    }
+}
+
+/// Everything a missing card has to say for itself: each reason it carries,
+/// or, on a trail that carries none (one read back), only that it is not kept.
+fn missing_reason(gaps: &[Gap]) -> String {
+    if gaps.is_empty() {
+        return "nothing keeps it".to_string();
+    }
+    gaps.iter().map(gap_reason).collect::<Vec<_>>().join("; ")
+}
+
+/// What the inspector calls a card. The behavior of a missing card may well
+/// be promised, and even held on another card (where a loop comes back
+/// around, say); only this card has no offers. Its second line says why.
+fn card_kind_label(card: &TrailCard) -> &'static str {
+    match card.kind {
+        CardKind::Want => "Want",
+        CardKind::Missing => "No offers here",
+        CardKind::Offer if !card.promises.is_empty() && card.satisfied => "Promises, all held",
+        CardKind::Offer if !card.promises.is_empty() => "Promises, not all held",
+        CardKind::Offer if card.satisfied => "Promise, held",
+        CardKind::Offer => "Promise, not held",
+    }
+}
+
+/// What the inspector says of a card with no needs. Resolution may have
+/// stopped at a missing card, so what its behavior rests on is not known
+/// here, or is on another card.
+fn no_needs_line(card: &TrailCard) -> &'static str {
+    match card.kind {
+        CardKind::Missing => "nothing further is shown",
+        _ => "nothing: a leaf",
+    }
+}
+
+/// The second line of a card: who is behind it, or why nobody is.
 fn card_agent_line(card: &TrailCard) -> String {
     match (card.kind, card.agent.as_deref()) {
         (CardKind::Want, Some(agent)) => format!("wanted by {}", agent),
-        (CardKind::Missing, _) => "nobody promises it".to_string(),
+        (CardKind::Missing, _) => missing_reason(&card.gaps),
         (_, Some(agent)) => format!("by {}", agent),
         (_, None) => String::new(),
     }
@@ -772,16 +821,8 @@ pub fn TraceView(
                                 let Some(card) = t.cards.get(id).cloned() else {
                                     return view! { <div class="trail-inspector"></div> }.into_any();
                                 };
-                                let kind_label = match card.kind {
-                                    CardKind::Want => "Want",
-                                    CardKind::Missing => "Missing",
-                                    CardKind::Offer if !card.promises.is_empty() && card.satisfied => {
-                                        "Promises, all held"
-                                    }
-                                    CardKind::Offer if !card.promises.is_empty() => "Promises, not all held",
-                                    CardKind::Offer if card.satisfied => "Promise, held",
-                                    CardKind::Offer => "Promise, not held",
-                                };
+                                let kind_label = card_kind_label(&card);
+                                let no_needs = no_needs_line(&card);
                                 let (agent_comment, behavior_comment) = tracker
                                     .get_untracked()
                                     .map(|tr| {
@@ -833,7 +874,7 @@ pub fn TraceView(
                                             <div>
                                                 <div class="trail-inspector-label">"Rests on"</div>
                                                 {if conditions.is_empty() {
-                                                    view! { <div class="trail-muted">"nothing: a leaf"</div> }.into_any()
+                                                    view! { <div class="trail-muted">{no_needs}</div> }.into_any()
                                                 } else {
                                                     view! {
                                                         <ul class="trail-inspector-list">
@@ -974,6 +1015,65 @@ mod tests {
         assert_eq!(title(off), "Trace - Simulation A - a1 wants a1 reads r1");
         assert_eq!(title(on), "Trace - Simulation A - a1 wants <a1> reads r1");
         assert_eq!(trace_title("A", None), "Trace - Simulation A");
+    }
+
+    #[test]
+    fn a_missing_card_says_why_it_has_no_offers() {
+        use promise_tracker::HoldsForAny;
+        let missing = |gaps: Vec<Gap>| TrailCard {
+            id: 1,
+            depth: 1,
+            kind: CardKind::Missing,
+            behavior: "b".to_string(),
+            agent: None,
+            satisfied: false,
+            needs: vec![],
+            promises: vec![],
+            gaps,
+        };
+        let says = |gaps: Vec<Gap>| card_agent_line(&missing(gaps));
+        assert_eq!(says(vec![Gap::Unpromised]), "nobody promises it");
+        assert_eq!(says(vec![Gap::Loop]), "loops back to itself");
+        assert_eq!(
+            says(vec![Gap::TooDeep]),
+            "not followed: the chain is too deep"
+        );
+        assert_eq!(
+            says(vec![Gap::WorkLimit]),
+            "not resolved in full: resolution, or a search for values, stopped before it finished"
+        );
+        assert_eq!(
+            says(vec![Gap::Unfound {
+                variables: vec!["who".to_string()],
+                holds_for_any: vec![HoldsForAny {
+                    variable: "who".to_string(),
+                    agent: "bk".to_string(),
+                    promise: "{{x}} backs up".to_string(),
+                }],
+            }]),
+            "no value found for `who`; only bk's `{{x}} backs up` answers, for any value"
+        );
+        assert_eq!(
+            says(vec![Gap::Waiting]),
+            "waits on a condition beside it that no value was found for"
+        );
+        // A trail read back carries no reason.
+        assert_eq!(says(vec![]), "nothing keeps it");
+        // Reached more than one way.
+        assert_eq!(
+            says(vec![Gap::Loop, Gap::TooDeep]),
+            "loops back to itself; not followed: the chain is too deep"
+        );
+
+        // The inspector claims no more than the card does.
+        assert_eq!(
+            card_kind_label(&missing(vec![Gap::Loop])),
+            "No offers here"
+        );
+        assert_eq!(
+            no_needs_line(&missing(vec![Gap::Loop])),
+            "nothing further is shown"
+        );
     }
 
     #[test]

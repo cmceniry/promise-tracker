@@ -13,7 +13,7 @@
 
 use crate::components::{mark_spans, merge_spans};
 use crate::marks::Marks;
-use crate::resolve::{Offer, Resolution, Spans};
+use crate::resolve::{Gap, Offer, Resolution, Spans};
 use crate::Tracker;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -26,7 +26,8 @@ pub enum CardKind {
     Want,
     /// A promise: a behavior, and the agent making it.
     Offer,
-    /// A behavior nobody promises.
+    /// A behavior with no offers where the trail reached it, whatever the
+    /// reason ([`TrailCard::gaps`]). Someone may still promise it.
     Missing,
 }
 
@@ -52,7 +53,7 @@ pub struct TrailCard {
     pub kind: CardKind,
     pub behavior: String,
     /// The agent making the promise, or wanting it on the want card. None
-    /// when nobody promises the behavior.
+    /// on a missing card.
     pub agent: Option<String>,
     pub satisfied: bool,
     pub needs: Vec<Need>,
@@ -60,6 +61,13 @@ pub struct TrailCard {
     /// [`Trail::bundled`]. Empty on a card that stands for one promise.
     #[serde(default)]
     pub promises: Vec<BundledPromise>,
+    /// Why a missing card's behavior has no offers, as resolution gave it
+    /// ([`Resolution::gap`]). A card can be reached more than one way, so
+    /// each reason is listed once, in the order the trail reached them.
+    /// Empty on every other card. Not serialized, so also empty on a trail
+    /// read back.
+    #[serde(skip)]
+    pub gaps: Vec<Gap>,
 }
 
 /// One promise inside a bundled card.
@@ -337,6 +345,7 @@ impl Trail {
                 satisfied: first.satisfied,
                 needs,
                 promises: vec![],
+                gaps: first.gaps.clone(),
             };
             if members.len() > 1 {
                 card.promises = members
@@ -468,6 +477,7 @@ impl Trail {
                 satisfied: source.satisfied,
                 needs,
                 promises: source.promises.clone(),
+                gaps: source.gaps.clone(),
             });
         }
 
@@ -692,13 +702,14 @@ impl TrailBuilder {
             satisfied,
             needs: vec![],
             promises: vec![],
+            gaps: vec![],
         });
         self.placed.insert(key, id);
         (id, false)
     }
 
     /// Hang a resolution under a card: one need per offer, or one need on a
-    /// missing card when there are no offers.
+    /// missing card, which takes the reason, when there are no offers.
     fn hang(&mut self, under: usize, depth: usize, resolution: &Resolution) {
         let behavior = resolution.get_behavior_name();
         let holder = self.cards[under].agent.clone();
@@ -717,6 +728,12 @@ impl TrailBuilder {
 
         if offers.is_empty() {
             let (card, reference) = self.place(depth, CardKind::Missing, behavior, None, false);
+            if let Some(gap) = resolution.gap() {
+                let gaps = &mut self.cards[card].gaps;
+                if !gaps.contains(gap) {
+                    gaps.push(gap.clone());
+                }
+            }
             self.spans.needs[under].push(need_spans(behavior, resolution.get_bound()));
             self.cards[under].needs.push(Need {
                 behavior: behavior.to_string(),
@@ -1631,5 +1648,205 @@ provides: [{name: z is up}]
         // a want kept only through the alternative's other promise is whole
         let b2 = trail_with(&tracker, "x", "b2", true);
         assert_eq!(b2, trail(&tracker, "x", "b2"));
+    }
+
+    // --- Why a card is missing ---------------------------------------------
+
+    fn agent(name: &str, provides: &[(&str, &[&str])]) -> Agent {
+        Agent::build(name).with_provides(
+            provides
+                .iter()
+                .map(|(promise, conditions)| {
+                    Behavior::build(promise)
+                        .with_conditions(conditions.iter().map(|c| c.to_string()).collect())
+                })
+                .collect(),
+        )
+    }
+
+    /// The trail for `want`, wanted by an agent of its own beside `agents`.
+    fn trail_of(want: &str, agents: Vec<Agent>) -> Trail {
+        let mut tracker = Tracker::new();
+        tracker.add_agent(Agent::build("wanter").with_wants(vec![Behavior::build(want)]));
+        for a in agents {
+            tracker.add_agent(a);
+        }
+        trail(&tracker, "wanter", want)
+    }
+
+    #[test]
+    fn a_missing_card_says_nobody_promises_it_or_that_it_loops() {
+        let t = trail_of("b1", vec![]);
+        assert_eq!(card(&t, "b1", None).gaps, vec![Gap::Unpromised]);
+        assert!(t.cards[0].gaps.is_empty());
+
+        // b2 is promised, by a: the missing card is where it comes around.
+        let t = trail_of(
+            "b2",
+            vec![agent("a", &[("b2", &["b1"])]), agent("b", &[("b1", &["b2"])])],
+        );
+        assert_eq!(card(&t, "b2", None).gaps, vec![Gap::Loop]);
+        assert!(card(&t, "b2", Some("a")).gaps.is_empty());
+    }
+
+    #[test]
+    fn a_missing_card_says_the_chain_is_too_deep() {
+        let t = trail_of(
+            "a on",
+            vec![agent("grower", &[("{{x}} on", &["{{x}}x on", "{{x}} gone"])])],
+        );
+        let missing: Vec<&TrailCard> = t
+            .cards
+            .iter()
+            .filter(|c| c.kind == CardKind::Missing)
+            .collect();
+        for c in &missing {
+            let expected = if c.behavior.ends_with(" gone") {
+                Gap::Unpromised
+            } else {
+                Gap::TooDeep
+            };
+            assert_eq!(c.gaps, vec![expected], "{}", c.behavior);
+        }
+        assert_eq!(
+            missing.iter().filter(|c| c.gaps == [Gap::TooDeep]).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_missing_card_says_resolution_stopped_at_the_work_limit() {
+        let t = trail_of(
+            "a grows",
+            vec![agent("grower", &[("{{x}} grows", &["{{x}}x grows", "{{x}}y grows"])])],
+        );
+        assert!(t.cards.iter().any(|c| c.gaps == [Gap::WorkLimit]));
+        assert!(t
+            .cards
+            .iter()
+            .all(|c| c.gaps.is_empty() == (c.kind != CardKind::Missing)));
+    }
+
+    #[test]
+    fn a_missing_card_says_what_found_no_value_and_what_waits_on_it() {
+        let t = trail_of(
+            "w is covered",
+            vec![
+                Agent::build("w").with_provides(vec![Behavior::build("w is covered")
+                    .with_for_some(vec!["who".into()])
+                    .with_conditions(vec!["{{who}} backs up".into()])]),
+                agent("bk", &[("{{x}} backs up", &[])]),
+            ],
+        );
+        assert_eq!(
+            card(&t, "{{who}} backs up", None).gaps,
+            vec![Gap::Unfound {
+                variables: vec!["who".into()],
+                holds_for_any: vec![crate::HoldsForAny {
+                    variable: "who".into(),
+                    agent: "bk".into(),
+                    promise: "{{x}} backs up".into(),
+                }],
+            }]
+        );
+
+        // `1 is ok` names `a`; nothing names `b`, so `{{a}} is ok` waits on
+        // the conditions that hold it.
+        let t = trail_of(
+            "paired",
+            vec![
+                Agent::build("o").with_provides(vec![Behavior::build("paired")
+                    .with_for_some(vec!["a".into(), "b".into()])
+                    .with_conditions(vec![
+                        "{{a}} is ok".into(),
+                        "{{a}} pairs with {{b}}".into(),
+                        "{{b}} is fine".into(),
+                    ])]),
+                agent("k", &[("1 is ok", &[])]),
+            ],
+        );
+        assert_eq!(card(&t, "{{a}} is ok", None).gaps, vec![Gap::Waiting]);
+        assert_eq!(
+            card(&t, "{{b}} is fine", None).gaps,
+            vec![Gap::Unfound {
+                variables: vec!["b".into()],
+                holds_for_any: vec![],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_card_reached_two_ways_carries_each_reason_once_in_order() {
+        // `b1` needs itself: a loop where it is reached near the want, and
+        // too deep at the end of a chain that uses up the depth.
+        let last = crate::resolve::MAX_RESOLVE_DEPTH - 2;
+        let reasons = |top: &[&str]| -> Vec<Gap> {
+            let chain = (0..=last)
+                .map(|i| {
+                    let next = if i == last {
+                        "b1".to_string()
+                    } else {
+                        format!("d{}", i + 1)
+                    };
+                    Behavior::build(&format!("d{}", i)).with_conditions(vec![next])
+                })
+                .collect();
+            let t = trail_of(
+                "top",
+                vec![
+                    agent("t", &[("top", top)]),
+                    agent("b", &[("b1", &["b1"])]),
+                    Agent::build("chain").with_provides(chain),
+                ],
+            );
+            card(&t, "b1", None).gaps.clone()
+        };
+        assert_eq!(reasons(&["b1", "d0"]), vec![Gap::Loop, Gap::TooDeep]);
+        assert_eq!(reasons(&["d0", "b1"]), vec![Gap::TooDeep, Gap::Loop]);
+
+        // The same reason twice is one reason.
+        let t = trail_of(
+            "top",
+            vec![agent(
+                "t",
+                &[("top", &["m1", "m2"]), ("m1", &["gone"]), ("m2", &["gone"])],
+            )],
+        );
+        assert_eq!(card(&t, "gone", None).gaps, vec![Gap::Unpromised]);
+    }
+
+    #[test]
+    fn folding_and_bundling_keep_the_reasons() {
+        // h keeps top on its own m0; m0 rests on m1 and m2, both by a: one
+        // comes back around to top, the other needs what nobody promises.
+        let mut tracker = Tracker::new();
+        tracker.add_agent(Agent::build("w").with_wants(vec![Behavior::build("top")]));
+        tracker.add_agent(agent("h", &[("top", &["m0"]), ("m0", &["m1", "m2"])]));
+        tracker.add_agent(agent("a", &[("m1", &["top"]), ("m2", &["gone"])]));
+
+        for alternatives in [false, true] {
+            let full = trail_with(&tracker, "w", "top", alternatives);
+            let folded = full.clone().without_own_promises();
+            let bundled = full.clone().bundled();
+            let both = folded.clone().bundled();
+            assert!(folded.cards.len() < full.cards.len());
+            assert!(bundled.cards.len() < full.cards.len());
+            assert!(both.cards.len() < folded.cards.len());
+            for t in [&full, &folded, &bundled, &both] {
+                assert_eq!(card(t, "top", None).gaps, vec![Gap::Loop]);
+                assert_eq!(card(t, "gone", None).gaps, vec![Gap::Unpromised]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_reasons_are_not_serialized() {
+        let t = trail_of("b1", vec![]);
+        assert_eq!(
+            serde_json::to_string(card(&t, "b1", None)).unwrap(),
+            r#"{"id":1,"depth":1,"kind":"missing","behavior":"b1","agent":null,"satisfied":false,"needs":[],"promises":[]}"#
+        );
+        let back: Trail = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert!(card(&back, "b1", None).gaps.is_empty());
     }
 }

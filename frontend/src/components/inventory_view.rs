@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use wasm_bindgen::JsCast;
 
 use super::display_options::ViewOptions;
-use crate::utils::search_key;
+use crate::utils::{reasons, search_key};
 
 /// The four inner tabs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1059,28 +1059,11 @@ fn unsatisfied_list(panel: Panel, rows: Vec<UnsatisfiedRow>) -> AnyView {
                             "cut short: more readings than the cap of {}, not every one tried",
                             promise_tracker::MAX_CONDITION_READINGS
                         ),
-                        CauseKind::WorkLimit => String::from(
-                            "not resolved in full: resolution, or a search for values, stopped before it finished",
-                        ),
+                        CauseKind::WorkLimit => String::from(reasons::WORK_LIMIT),
                         CauseKind::Unfound {
                             variables,
                             holds_for_any,
-                        } => {
-                            let variables: Vec<String> =
-                                variables.iter().map(|v| format!("`{}`", v)).collect();
-                            let mut why = format!("no value found for {}", variables.join(", "));
-                            if !holds_for_any.is_empty() {
-                                let holders: Vec<String> = holds_for_any
-                                    .iter()
-                                    .map(|h| format!("{}'s `{}`", h.agent, h.promise))
-                                    .collect();
-                                why.push_str(&format!(
-                                    "; only {} answers, for any value",
-                                    holders.join(" and ")
-                                ));
-                            }
-                            why
-                        }
+                        } => reasons::unfound(variables, holds_for_any),
                     };
                     // The cause as whoever needs it has it: the promise it
                     // is a condition of, or the wanters themselves.

@@ -7,12 +7,12 @@
 //!   none of them stands as a working agent and everything they hold is simply
 //!   absent. The contract parses and every document loads.
 //! - A promise that depends on itself, however far around. The resolver's guard
-//!   returns an empty answer, which draws exactly like nobody having promised
-//!   the behavior at all.
+//!   returns an empty answer. The Trace and the Inventory's Unsatisfied tab
+//!   give the loop as the reason, for the want they show it under; the other
+//!   views draw it exactly like nobody having promised the behavior at all.
 //!
-//! The contract is valid either way, the views render either way, and the
-//! reason the simulation cannot answer is nowhere on the page. This is that
-//! reason.
+//! The contract is valid either way, the views render either way, and none of
+//! them says why the simulation as a whole cannot answer. This says why.
 //!
 //! The strip reads the one list of problems the loaded contracts have
 //! together, `Tracker::problems()`, and asks no check itself
@@ -265,8 +265,8 @@ pub fn CycleBanner(
                 </div>
                 <div style="margin-bottom: 0.25rem;">
                     "These promises depend on themselves, so nothing can keep them. \
-                     Resolution stops at the loop, and every behavior below it reads \
-                     as unpromised."
+                     Resolution stops where the loop comes back around, and keeps \
+                     nothing there."
                 </div>
                 <CycleList cycles=dependency_shown />
             </div>

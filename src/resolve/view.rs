@@ -85,10 +85,11 @@ impl<'a> Resolved<'a> {
     /// loop of goals that comes back around to itself.
     ///
     /// [`Resolved::goal`] keeps nothing from a promise that depends on
-    /// itself: the guard returns an empty resolution, which reads exactly like
-    /// nobody having promised the goal at all. That is the right answer — a
-    /// circular promise keeps nothing — but it is not the whole story, and this
-    /// is what tells the two apart for anything that wants to say so.
+    /// itself: the guard returns an empty resolution. That is the right
+    /// answer — a circular promise keeps nothing. For one goal,
+    /// [`Resolution::gap`] tells it apart from nobody having promised the
+    /// goal at all ([`crate::resolve::Gap::Loop`]). This lists the loops of
+    /// the whole contract, each with every goal it goes through.
     ///
     /// Each loop is listed once, rotated to its smallest rotation (with no
     /// name repeated, the one starting at its first name in sort order) so

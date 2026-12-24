@@ -3,7 +3,8 @@
 **Status**: Decided in issue #11. #12 (the promise behind an offer), #13
 (the reason behind a gap) and #14 (the behavior an offer keeps) are
 implemented. #24 changed what stops a gathered row at the cycle guard;
-#28 added `WorkLimit` for a candidate search that ran out
+#28 added `WorkLimit` for a candidate search that ran out; #34 made the
+Trace say the reason
 **Date**: 2026-11-28
 
 ## Goal
@@ -131,10 +132,44 @@ answers that are never stored.
 | no cause | `Gap::Waiting` (its sibling is the cause) and `Gap::WorkLimit` (not resolved in full; the want says so) |
 | no cause | no gap: a tree resolution did not make |
 
-`Loop` and `TooDeep` are both printed as a cycle, as before; telling them
-apart in print would be a new decision. What the report prints changed only
-in the corner cases listed under "The reason behind a gap, as
-implemented".
+`Loop` and `TooDeep` are both printed as a cycle, as before; #34 decided
+that the printers stay so. What the report prints changed only in the corner
+cases listed under "The reason behind a gap, as implemented".
+
+## Which views say the reason
+
+Decided in issue #34. The Trace says it, on the second line of a card with no
+offers (`CardKind::Missing`), in the exported page too:
+
+| `Gap` | The card says |
+|---|---|
+| `Unpromised` | nobody promises it |
+| `Loop` | loops back to itself |
+| `TooDeep` | not followed: the chain is too deep |
+| `WorkLimit` | not resolved in full: resolution, or a search for values, stopped before it finished |
+| `Unfound` | no value found for `x`; and, if any, who answers for any value |
+| `Waiting` | waits on a condition beside it that no value was found for |
+| none (a trail read back) | nothing keeps it |
+
+- The trail places a behavior once, so a card can be reached more than one
+  way, with a reason for each: a loop near the want, too deep at the end of a
+  long chain. `TrailCard::gaps` holds each reason once, in the order the
+  trail reached them, and the card joins them with "; ". Self folding and
+  bundling keep them. The trace works nothing out: it reads `gap()`.
+- `gaps` is not serialized. It is part of a card's equality, unlike the
+  reason on a `Resolution`: the view redraws only when the trail differs, and
+  an edit can change nothing but the reason.
+- The words for `WorkLimit` and `Unfound` are the ones the Inventory's
+  Unsatisfied tab uses, from one place (`frontend/src/utils/reasons.rs`).
+- The inspector calls such a card "No offers here", not "Missing": a behavior
+  on a loop or past the depth cap is promised, and where a loop comes back
+  around it may be held on another card. Under "Rests on" it says "nothing
+  further is shown", not that the card is a leaf.
+- The strip's explanation of a dependency loop no longer says the behaviors
+  below it read as unpromised, which the Trace does not.
+
+The Text view, the Sequence, the Overview and the CLI's printers do not
+change: they draw every goal with no offers alike.
 
 ## The behavior an offer keeps
 
