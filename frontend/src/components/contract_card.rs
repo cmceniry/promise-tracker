@@ -286,7 +286,7 @@ pub fn ContractCard(
                                             <strong>"Agents: "</strong>
                                             {agents_list.iter().map(|agent| {
                                                 view! {
-                                                    <span class="badge bg-primary me-1">{agent.clone()}</span>
+                                                    <span class="badge contract-name bg-primary me-1">{agent.clone()}</span>
                                                 }
                                             }).collect_view()}
                                         </div>
@@ -300,7 +300,7 @@ pub fn ContractCard(
                                             <strong>"Superagents: "</strong>
                                             {superagents_list.iter().map(|superagent| {
                                                 view! {
-                                                    <span class="badge bg-info me-1">{superagent.clone()}</span>
+                                                    <span class="badge contract-name bg-info me-1">{superagent.clone()}</span>
                                                 }
                                             }).collect_view()}
                                         </div>
@@ -314,7 +314,7 @@ pub fn ContractCard(
                                             <strong>"Instances: "</strong>
                                             {instances_list.iter().map(|instance| {
                                                 view! {
-                                                    <span class="badge bg-secondary me-1">{instance.clone()}</span>
+                                                    <span class="badge contract-name bg-secondary me-1">{instance.clone()}</span>
                                                 }
                                             }).collect_view()}
                                         </div>
@@ -330,9 +330,9 @@ pub fn ContractCard(
                 }}
 
                 // Simulation buttons and action buttons
-                <div style="margin-bottom: 0.5rem; margin-left: 32px; display: flex; align-items: center; justify-content: space-between;">
+                <div style="margin-bottom: 0.5rem; margin-left: 32px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; row-gap: 0.25rem;">
                     // Simulation toggle buttons
-                    <div style="display: flex; gap: 0.25rem;">
+                    <div style="display: flex; flex-wrap: wrap; gap: 0.25rem;">
                         {move || simulations.get().iter().map(|sim| {
                             let sim_clone = sim.clone();
                             let sim_for_class = sim.clone();
@@ -355,7 +355,7 @@ pub fn ContractCard(
                     </div>
 
                     // Action buttons (download and delete)
-                    <div style="display: flex; gap: 0.25rem; align-items: center;">
+                    <div style="display: flex; flex-wrap: wrap; gap: 0.25rem; align-items: center;">
                         // Push to server button (shown when local differs from server)
                         {
                             let id_for_push_inner = id_for_push.clone();

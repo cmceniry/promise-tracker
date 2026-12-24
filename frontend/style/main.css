@@ -35,6 +35,22 @@ body {
     transition: padding 0.3s ease-out;
 }
 
+/* A name too long for its line breaks rather than run past the card's edge */
+.contract-card-even .card-body,
+.contract-card-odd .card-body {
+    overflow-wrap: anywhere;
+}
+
+.contract-card-even .badge,
+.contract-card-odd .badge {
+    white-space: normal;
+}
+
+/* Keeps a name of several lines clear of the one above */
+.contract-name {
+    margin-top: 3px;
+}
+
 /* Drag handle styles */
 .drag-handle {
     color: #6c757d;
