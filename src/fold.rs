@@ -179,7 +179,12 @@ pub fn fold(graph: &PromiseGraphData, tracker: &Tracker, options: FoldOptions) -
         .nodes
         .iter()
         .map(|n| {
-            let members = if options.collectives && n.kind == PromiseNodeKind::Agent {
+            // An agent or an instance can share its name with a collective
+            // that is only a template, and is not that collective.
+            let members = if options.collectives
+                && n.kind == PromiseNodeKind::Agent
+                && tracker.collective_stands_folded(&n.id)
+            {
                 tracker.collective_members(&n.id).unwrap_or_default()
             } else {
                 vec![]
@@ -593,6 +598,31 @@ mod tests {
         assert!(g.nodes.iter().all(|n| n.id != "team"));
         assert_eq!(node(&g, "m1").kind, FoldedNodeKind::Agent);
         assert_eq!(edge(&g, "c", "m1").count(), 1);
+    }
+
+    #[test]
+    fn an_agent_is_not_marked_as_a_template_of_its_name() {
+        let drawn = |t: &Tracker| {
+            let g = fold(&promise_graph(t), t, FoldOptions::default());
+            let x = node(&g, "x");
+            (x.kind, x.members.clone())
+        };
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("m").with_provides(vec![Behavior::build("b1")]));
+        t.add_agent(Agent::build("x").with_provides(vec![Behavior::build("b2")]));
+        t.add_superagent(SuperAgent::new("x".into()).with_agent("m"));
+        t.add_agent(Agent::build("c").with_wants(vec![Behavior::build("b2")]));
+
+        // The collective stands, and the agent `x` is merged into it.
+        let collective = (FoldedNodeKind::Collective, vec!["m".to_string()]);
+        assert_eq!(drawn(&t), collective);
+
+        // Now it is folded into another, and only the agent `x` stands.
+        t.add_superagent(SuperAgent::new("top".into()).with_agent("x"));
+        for fold in [true, false] {
+            t.set_fold_collectives(fold);
+            assert_eq!(drawn(&t), (FoldedNodeKind::Agent, vec![]));
+        }
     }
 
     #[test]

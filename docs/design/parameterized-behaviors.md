@@ -540,7 +540,7 @@ and `get_instance_names` all delete. `SuperAgent` becomes
 
 ```
 1. index the declared agents and collectives, each kind by name, those that
-   share one merged; look up each member and each base once: a collective, an
+   share one merged; look up each member and each base: a collective, an
    agent, or nothing
 2. templates, folded   = { what a member names } ∪ { what an instance's base names }
               unfolded = { agents a copied collective reaches }
@@ -560,9 +560,7 @@ and `get_instance_names` all delete. `SuperAgent` becomes
 *Amended (#51).* Nesting and unfolding came after this was first written, and
 steps 1 to 7 are one function that `rebuild()` calls, `assemble`. `assembly.md`
 has the rule for what stands, what "copied" means, and what else the function
-is to return. The collectives and what each member names are indexed (#53). The
-rest of step 1 is still to come: until #54 the code looks a base up apart,
-keeps templates by name only, and takes the first agent of a base's name.
+is to return.
 
 The first version was a single pass with no topological sort, because
 collectives did not nest. They do now, and a collective is flattened by
@@ -700,8 +698,8 @@ holds this over random contracts. Two promises or conditions with the same text
 are one when folded only if resolution reads them alike (`Behavior::reads_as`):
 with a variable still in them, what `{{!self}}` filled in counts. The two can
 still differ where resolution stops at a limit (a chain folded away is not
-descended), where collectives contain one another (folded, nothing of them
-stands), and where an agent and a collective share a name.
+descended), and where collectives contain one another (folded, nothing of them
+stands).
 
 ### 8.2 SuperAgent tags: removed, not subsumed
 

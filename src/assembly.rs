@@ -39,28 +39,31 @@ pub(crate) fn assemble(declared: &Declared, fold: bool) -> Assembly {
     }
 }
 
-/// What a collective's member names.
+/// What a reference names: a collective's member, or an instance's base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Named {
-    /// A collective, even when an agent is declared under the name too.
     Collective,
     Agent,
-    /// No collective and no agent, so it is not a member. An Instance may be
-    /// declared under the name, but a collective takes in none.
+    /// Nothing the reference could mean. An Instance may be declared under
+    /// the name, but nothing is built from one.
     Nothing {
         is_instance: bool,
     },
 }
 
-/// Who is in which collective, built once from the declared items.
+/// Who is in which collective, and what a reference names. Built once from the
+/// declared items.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Membership {
     /// What each declared collective lists, over every document of its name:
     /// in declaration order, each name once.
     collectives: BTreeMap<String, Vec<(String, Named)>>,
-    /// The names that are templates when collectives are folded: whatever a
-    /// member or an instance's base names.
-    folded_templates: HashSet<String>,
+    /// The names of the declared agents, and of the instances.
+    agents: HashSet<String>,
+    instances: HashSet<String>,
+    /// The collectives a member or an instance's base names: templates, so
+    /// they do not stand when folded.
+    template_collectives: HashSet<String>,
 }
 
 /// What a walk down the membership graph has met.
@@ -83,53 +86,96 @@ struct Walk<'a> {
 
 impl Membership {
     fn of(declared: &Declared) -> Membership {
-        let agents: HashSet<&str> = (declared.agents.iter())
-            .map(|a| a.get_name().as_str())
-            .collect();
-        let instances: HashSet<&str> = (declared.instances.iter())
-            .map(|i| i.get_name().as_str())
-            .collect();
-        let mut listed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        // Every name first, for the members to be looked up among.
+        let mut ret = Membership {
+            collectives: (declared.superagents.iter())
+                .map(|sa| (sa.get_name().clone(), vec![]))
+                .collect(),
+            agents: (declared.agents.iter())
+                .map(|a| a.get_name().clone())
+                .collect(),
+            instances: (declared.instances.iter())
+                .map(|i| i.get_name().clone())
+                .collect(),
+            template_collectives: HashSet::new(),
+        };
+        let mut seen: HashSet<(&str, String)> = HashSet::new();
         for sa in declared.superagents {
-            let members = listed.entry(sa.get_name().clone()).or_default();
-            members.extend(sa.get_agent_names());
-        }
-
-        let mut folded_templates: HashSet<String> = (declared.instances.iter())
-            .map(|i| i.get_base().name().clone())
-            .collect();
-        folded_templates.extend(listed.values().flatten().cloned());
-
-        let named = |member: &str| {
-            if listed.contains_key(member) {
-                Named::Collective
-            } else if agents.contains(member) {
-                Named::Agent
-            } else {
-                Named::Nothing {
-                    is_instance: instances.contains(member),
+            for member in sa.get_agent_names() {
+                if seen.insert((sa.get_name(), member.clone())) {
+                    let named = ret.named(&member, None);
+                    let members = ret.collectives.entry(sa.get_name().clone());
+                    members.or_default().push((member, named));
                 }
             }
-        };
-        let collectives = (listed.iter())
-            .map(|(name, members)| {
-                let mut seen: HashSet<&str> = HashSet::new();
-                let members = (members.iter())
-                    .filter(|m| seen.insert(m.as_str()))
-                    .map(|m| (m.clone(), named(m)))
-                    .collect();
-                (name.clone(), members)
-            })
-            .collect();
-        Membership {
-            collectives,
-            folded_templates,
+        }
+        let members = ret.members(Named::Collective);
+        let bases = ret.bases(declared.instances, Named::Collective);
+        ret.template_collectives = members.chain(bases).map(str::to_string).collect();
+        ret
+    }
+
+    /// What a reference to `name` names: the one lookup of a member (which
+    /// has no `kind`) or a base. With no kind, a collective comes first.
+    fn named(&self, name: &str, kind: Option<BaseKind>) -> Named {
+        let is_collective = self.collectives.contains_key(name);
+        let is_agent = self.agents.contains(name);
+        match kind {
+            Some(BaseKind::SuperAgent) | None if is_collective => Named::Collective,
+            Some(BaseKind::Agent) | None if is_agent => Named::Agent,
+            _ => Named::Nothing {
+                is_instance: self.instances.contains(name),
+            },
         }
     }
 
-    /// Does anything declare a collective by this name?
-    fn is_collective(&self, name: &str) -> bool {
-        self.collectives.contains_key(name)
+    /// What an instance's base names.
+    fn base_of(&self, instance: &Instance) -> Named {
+        let base = instance.get_base();
+        self.named(base.name(), base.kind())
+    }
+
+    /// The members, of any collective, that name something of this kind.
+    fn members(&self, kind: Named) -> impl Iterator<Item = &str> {
+        (self.collectives.values().flatten())
+            .filter(move |(_, named)| *named == kind)
+            .map(|(member, _)| member.as_str())
+    }
+
+    /// The bases of these instances that name something of this kind.
+    fn bases<'a>(
+        &'a self,
+        instances: &'a [Instance],
+        kind: Named,
+    ) -> impl Iterator<Item = &'a str> {
+        (instances.iter())
+            .filter(move |i| self.base_of(i) == kind)
+            .map(|i| i.get_base().name().as_str())
+    }
+
+    /// The agents that are templates, so do not stand.
+    ///
+    /// Folded, whatever a member or a base names is one. Unfolded, only what
+    /// nothing but a copy reaches; see [`crate::Tracker::set_fold_collectives`].
+    fn template_agents<'a>(&'a self, instances: &'a [Instance], fold: bool) -> HashSet<&'a str> {
+        let mut templates: HashSet<&str> = self.bases(instances, Named::Agent).collect();
+        if fold {
+            templates.extend(self.members(Named::Agent));
+            return templates;
+        }
+        // First the collectives that exist only to be copied: instance bases,
+        // and what is nested inside them.
+        let copied = self.reached_from(self.bases(instances, Named::Collective));
+        templates.extend(copied.agents);
+        // Then everything any other collective reaches stands, copied or
+        // not, since folded it would stand inside that collective.
+        let others = (self.collectives.keys())
+            .map(String::as_str)
+            .filter(|name| !copied.done.contains(name));
+        for agent in self.reached_from(others).agents {
+            templates.remove(agent);
+        }
+        templates
     }
 
     /// What these collectives reach, through any nesting, depth first in
@@ -221,16 +267,20 @@ impl Membership {
 
     /// A collective's agents; see [`crate::Tracker::collective_members`].
     pub(crate) fn collective_members(&self, name: &str) -> Option<Vec<String>> {
-        if !self.is_collective(name) {
-            return None;
-        }
-        let reached = self.reached_from([name]).agents;
-        Some(reached.into_iter().map(str::to_string).collect())
+        self.collectives.contains_key(name).then(|| {
+            let reached = self.reached_from([name]).agents;
+            reached.into_iter().map(str::to_string).collect()
+        })
     }
 
     /// The collectives that stand when folded, by name.
     fn standing_folded(&self) -> impl Iterator<Item = &String> {
-        (self.collectives.keys()).filter(|name| !self.folded_templates.contains(*name))
+        (self.collectives.keys()).filter(|name| self.stands_folded(name))
+    }
+
+    /// Is there a collective of this name that stands when folded?
+    pub(crate) fn stands_folded(&self, name: &str) -> bool {
+        self.collectives.contains_key(name) && !self.template_collectives.contains(name)
     }
 
     /// The collectives folding `member` in; see
@@ -304,38 +354,37 @@ impl Declared<'_> {
     /// Everything that stands as a working agent, whole: a collective with
     /// its members merged in, and nothing reduced yet.
     pub(crate) fn standing(&self, membership: &Membership, fold: bool) -> Vec<Standing> {
-        // An agent folded into a collective, and anything an instance is built
-        // from, are templates: they describe something rather than being it, so
-        // they do not stand as working agents of their own.
-        let unfolded_templates: HashSet<String>;
-        let templates = if fold {
-            &membership.folded_templates
-        } else {
-            unfolded_templates = self.unfolded_templates(membership);
-            &unfolded_templates
-        };
-
-        // Unfolded, no collective stands, and an instance merges its own base
-        // in `find_base`.
         let mut standing: Vec<Standing> = vec![];
+        // Unfolded, no collective stands. An instance of one still copies it
+        // whole.
         if fold {
             for name in membership.standing_folded() {
-                if let Some(whole) = self.flatten_collective(name, membership) {
-                    standing.push(Standing {
-                        whole,
-                        collective: true,
-                    });
-                }
+                standing.push(Standing {
+                    whole: self.flatten_collective(name, membership),
+                    collective: true,
+                });
             }
         }
         for instance in self.instances {
+            let name = instance.get_base().name();
+            let named = membership.base_of(instance);
+            let base = match named {
+                Named::Collective => self.flatten_collective(name, membership),
+                Named::Agent => self.agent(name),
+                // The instance still carries what it declares itself, and
+                // `dangling_instance_bases` reports the base.
+                Named::Nothing { .. } => Agent::new(name.clone()),
+            };
             standing.push(Standing {
-                whole: instance.materialize(&self.find_base(instance, membership)),
-                collective: self.collective_base(instance, membership).is_some(),
+                whole: instance.materialize(&base),
+                collective: named == Named::Collective,
             });
         }
+        // A template describes something rather than being it, so it does not
+        // stand as a working agent of its own.
+        let templates = membership.template_agents(self.instances, fold);
         for a in self.agents {
-            if !templates.contains(a.get_name()) {
+            if !templates.contains(a.get_name().as_str()) {
                 standing.push(Standing {
                     whole: a.bind_self(),
                     collective: false,
@@ -345,101 +394,36 @@ impl Declared<'_> {
         standing
     }
 
-    /// The templates when no collective is folded: only what nothing but a
-    /// copy reaches; see `set_fold_collectives`.
-    fn unfolded_templates(&self, membership: &Membership) -> HashSet<String> {
-        // First the collectives that exist only to be copied: instance bases,
-        // and what is nested inside them.
-        let bases = (self.instances.iter()).filter_map(|i| self.collective_base(i, membership));
-        let copied = membership.reached_from(bases);
-        let mut templates: HashSet<String> = (self.instances.iter())
-            .map(|i| i.get_base().name().clone())
-            .collect();
-        templates.extend(copied.agents.iter().map(|a| a.to_string()));
-        // Then everything any other collective reaches stands, copied or
-        // not, since folded it would stand inside that collective.
-        let others = (membership.collectives.keys())
-            .map(String::as_str)
-            .filter(|name| !copied.done.contains(name));
-        for agent in membership.reached_from(others).agents {
-            templates.remove(agent);
-        }
-        templates
+    /// The agent of a name as written, `{{!self}}` and all: every document
+    /// that declares it merged, in declaration order.
+    fn agent(&self, name: &str) -> Agent {
+        let documents = self.agents.iter().filter(|a| a.get_name() == name);
+        let merged = documents.cloned().reduce(|mut agent, next| {
+            agent.merge(&next);
+            agent
+        });
+        merged.unwrap_or_else(|| Agent::new(name.to_string()))
     }
 
     /// One collective folded into a single agent, every agent it reaches
     /// merged in, in the order the walk meets them. Its conditions are as its
     /// members wrote them: reducing it is left to `assemble`, once everything
     /// it is to stand among is known.
-    ///
-    /// Returns `None` when nothing declares a collective by that name.
-    fn flatten_collective(&self, name: &str, membership: &Membership) -> Option<Agent> {
-        if !membership.is_collective(name) {
-            return None;
-        }
+    fn flatten_collective(&self, name: &str, membership: &Membership) -> Agent {
         let mut stub = Agent::new(name.to_string());
         for member in membership.reached_from([name]).agents {
-            for agent in self.agents.iter().filter(|a| a.get_name() == member) {
-                // `{{!self}}` is the member, not the collective it is folded
-                // into, so the text reads the same unfolded.
-                stub.merge(&agent.bind_self());
-            }
+            // `{{!self}}` is the member, not the collective it is folded into,
+            // so the text reads the same unfolded.
+            stub.merge(&self.agent(member).bind_self());
         }
-        Some(stub)
-    }
-
-    /// The collective an instance is built on, when its base names one: a
-    /// base qualified as a SuperAgent, or an unqualified base that a
-    /// collective is declared under (the lookup [`Declared::find_base`] makes).
-    fn collective_base<'a>(
-        &self,
-        instance: &'a Instance,
-        membership: &Membership,
-    ) -> Option<&'a str> {
-        let base = instance.get_base();
-        let name = base.name();
-        let declared = membership.is_collective(name);
-        match base.kind() {
-            Some(BaseKind::SuperAgent) | None if declared => Some(name.as_str()),
-            _ => None,
-        }
-    }
-
-    /// What an instance is built from.
-    ///
-    /// A base that names nothing yields an empty agent, so the instance still
-    /// carries whatever it declares itself and the rest of the contract keeps
-    /// loading; [`crate::Tracker::dangling_instance_bases`] is what reports it.
-    fn find_base(&self, instance: &Instance, membership: &Membership) -> Agent {
-        let base = instance.get_base();
-        let name = base.name();
-        let collective = || self.flatten_collective(name, membership);
-        let plain = || self.agents.iter().find(|a| a.get_name() == name).cloned();
-        match base.kind() {
-            Some(BaseKind::SuperAgent) => collective(),
-            Some(BaseKind::Agent) => plain(),
-            // Unqualified: a collective first, then a plain agent.
-            None => collective().or_else(plain),
-        }
-        .unwrap_or_else(|| Agent::new(name.clone()))
+        stub
     }
 
     /// Instances whose base names nothing; see
     /// [`crate::Tracker::dangling_instance_bases`].
     pub(crate) fn dangling_instance_bases(&self, membership: &Membership) -> Vec<(String, String)> {
-        let mut ret: Vec<(String, String)> = self
-            .instances
-            .iter()
-            .filter(|i| {
-                let name = i.get_base().name();
-                let is_collective = membership.is_collective(name);
-                let is_agent = self.agents.iter().any(|a| a.get_name() == name);
-                match i.get_base().kind() {
-                    Some(BaseKind::SuperAgent) => !is_collective,
-                    Some(BaseKind::Agent) => !is_agent,
-                    None => !is_collective && !is_agent,
-                }
-            })
+        let mut ret: Vec<(String, String)> = (self.instances.iter())
+            .filter(|i| matches!(membership.base_of(i), Named::Nothing { .. }))
             .map(|i| (i.get_name().clone(), i.get_base().to_string()))
             .collect();
         ret.sort();
@@ -544,6 +528,103 @@ mod tests {
         }
         t.set_fold_collectives(true);
         assert_eq!(promised(&t, "s"), ups(&["a"]));
+    }
+
+    /// An agent `x` promising `x up`, and a collective `x` of `m`.
+    fn agent_and_collective_x() -> Tracker {
+        contracts(&["x", "m"], &[("x", &["m"])])
+    }
+
+    #[test]
+    fn a_base_of_kind_agent_leaves_the_collective_of_its_name_standing() {
+        let mut t = agent_and_collective_x();
+        t.add_instance(Instance::new("i", "Agent/x"));
+        for fold in [true, false] {
+            t.set_fold_collectives(fold);
+            assert_eq!(promised(&t, "i"), ups(&["x"]));
+            let stands = if fold { "x" } else { "m" };
+            assert_eq!(t.get_working_agent_names(), ["i", stands]);
+            assert_eq!(promised(&t, stands), ups(&["m"]));
+            assert_eq!(t.folding_collectives("m"), ["x"]);
+            assert!(t.problems().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_reference_to_a_collective_leaves_the_agent_of_its_name_standing() {
+        for base in ["SuperAgent/x", "x"] {
+            let mut t = agent_and_collective_x();
+            t.add_instance(Instance::new("i", base));
+            for fold in [true, false] {
+                t.set_fold_collectives(fold);
+                assert_eq!(t.get_working_agent_names(), ["i", "x"]);
+                assert_eq!(promised(&t, "i"), ups(&["m"]));
+                assert_eq!(promised(&t, "x"), ups(&["x"]));
+                assert!(t.folding_collectives("m").is_empty());
+            }
+        }
+
+        let mut t = agent_and_collective_x();
+        t.add_superagent(collective("s", &["x"]));
+        for (fold, stands) in [(true, "s"), (false, "m")] {
+            t.set_fold_collectives(fold);
+            assert_eq!(t.get_working_agent_names(), [stands, "x"]);
+            assert_eq!(promised(&t, stands), ups(&["m"]));
+            assert_eq!(promised(&t, "x"), ups(&["x"]));
+            assert_eq!(t.folding_collectives("m"), ["s"]);
+        }
+    }
+
+    #[test]
+    fn a_base_that_asks_for_the_other_kind_names_nothing() {
+        let mut only_agent = contracts(&["x"], &[]);
+        only_agent.add_instance(Instance::new("i", "SuperAgent/x"));
+        let mut only_collective = contracts(&["m"], &[("x", &["m"])]);
+        only_collective.add_instance(Instance::new("i", "Agent/x"));
+
+        for fold in [true, false] {
+            for (t, base, stands, promise) in [
+                (&mut only_agent, "SuperAgent/x", "x", "x"),
+                (
+                    &mut only_collective,
+                    "Agent/x",
+                    if fold { "x" } else { "m" },
+                    "m",
+                ),
+            ] {
+                t.set_fold_collectives(fold);
+                assert_eq!(t.dangling_instance_bases(), [("i".into(), base.into())]);
+                assert_eq!(t.get_working_agent_names(), ["i", stands]);
+                assert_eq!(promised(t, "i"), [""; 0]);
+                assert_eq!(promised(t, stands), ups(&[promise]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_base_agent_in_two_documents_is_copied_from_both() {
+        let document = |own: &str, want: &str| {
+            Agent::build("b")
+                .with_provides(vec![
+                    Behavior::build("{{!self}} in {{env}}"),
+                    Behavior::build(own),
+                ])
+                .with_wants(vec![Behavior::build(want)])
+        };
+        for base in ["b", "Agent/b"] {
+            let mut t = Tracker::new();
+            t.add_agent(document("{{env}} one", "{{env}} disk"));
+            t.add_agent(document("{{env}} two", "{{!self}} key"));
+            t.add_instance(Instance::new("i", base).with_binding("env", "prod"));
+            assert_eq!(t.get_working_agent_names(), ["i"]);
+            // In the order declared, and what both documents promise once.
+            let promises = t.working_agent("i").unwrap()[0].provides();
+            let names: Vec<&String> = promises.iter().map(|p| p.get_name()).collect();
+            assert_eq!(names, ["i in prod", "prod one", "prod two"]);
+            let mut wants: Vec<String> = t.get_agent_wants("i".into()).into_iter().collect();
+            wants.sort();
+            assert_eq!(wants, ["i key", "prod disk"]);
+        }
     }
 
     #[test]

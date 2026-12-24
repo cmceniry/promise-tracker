@@ -50,7 +50,8 @@ just test-page        # Test what the page draws, in headless Chrome
 - `assembly.rs` - Private: `assemble` makes the working agents from the
   declared items (`Declared`) and the fold choice, and with them the
   `Membership` graph, which the tracker keeps: built once from the items, it
-  answers every question about who is in which collective, through one walk
+  answers every question about who is in which collective, through one walk,
+  and what a member or an instance's base names, through one lookup (`named`)
   (see `docs/design/assembly.md`)
 - `tracker.rs` - The `Tracker` struct: loading contracts, calling `assemble`,
   the accessors over the working agents and the whole-contract validation

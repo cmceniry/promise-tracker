@@ -436,6 +436,13 @@ impl Tracker {
         self.membership.folding_collectives(member)
     }
 
+    /// Does the collective of this name stand when collectives are folded?
+    /// Not when it is a template, or when none is declared. An agent or an
+    /// instance of the name may stand either way.
+    pub(crate) fn collective_stands_folded(&self, name: &str) -> bool {
+        self.membership.stands_folded(name)
+    }
+
     /// Every promise a working agent makes, conditions and all, in
     /// declaration order without repeats. None when no such working agent.
     pub fn get_agent_promises(&self, agent_name: &str) -> Option<Vec<Behavior>> {
@@ -677,7 +684,8 @@ mod tests {
     fn test_neither_folding_nor_reducing_changes_what_is_kept() {
         // Random small contracts: agents in collectives, nested ones, copies
         // with a binding, and agents outside them, promising the same few
-        // names in several ways, with loops.
+        // names in several ways, with loops. About half have an agent `s0`
+        // or `s1`, the names collectives have.
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut below = |n: u64| {
             seed ^= seed << 13;
@@ -709,6 +717,14 @@ mod tests {
                     .collect();
                 items.push(Item::Agent(
                     Agent::build(&format!("a{agent}")).with_provides(provides),
+                ));
+            }
+            if below(2) == 0 {
+                let conditions = (0..below(2)).map(|_| format!("b{}", below(7))).collect();
+                let promise = Behavior::build(&format!("b{}", below(7)));
+                items.push(Item::Agent(
+                    Agent::build(&format!("s{}", below(2)))
+                        .with_provides(vec![promise.with_conditions(conditions)]),
                 ));
             }
             for sa in 0..1 + below(3) {

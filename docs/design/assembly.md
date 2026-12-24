@@ -1,6 +1,6 @@
 # Assembling the working agents
 
-**Status**: Decided; #52 and #53 are implemented, issues #54 to #56 are to come
+**Status**: Decided; #52 to #54 are implemented, issues #55 and #56 are to come
 **Date**: 2026-12-24
 
 ## Goal
@@ -64,8 +64,8 @@ not among the graph's inputs, so their answers cannot depend on it.
 
 ## A reference names one declared thing
 
-A SuperAgent's member and an Instance's base are references. Each is looked
-up once, in one place, and names a collective, an agent, or nothing:
+A SuperAgent's member and an Instance's base are references. One lookup says
+what each names, a collective, an agent, or nothing:
 
 | Reference | Names |
 |---|---|
@@ -74,24 +74,29 @@ up once, in one place, and names a collective, an agent, or nothing:
 | `base: Agent/x` | the agent `x` |
 
 Agents declared in several documents under one name are one agent, merged, and
-so are collectives. That goes for a base too: `base: Agent/b` copies every document that
-declares the agent `b`, merged before the bindings are filled in. (Today it
-copies the first only, though a collective holding `b` takes them all.)
+so are collectives. That goes for a base too: `base: Agent/b` copies every
+document that declares the agent `b`, merged in the order declared, before the
+bindings are filled in. (Before #54 it copied the first only, though a
+collective holding `b` took them all.)
+
+The lookup is `Membership::named`. The kind asked for is matched there and
+nowhere else.
 
 **A template is a thing, not a name.** What a reference names becomes a
-template; something of the other kind with the same name does not. Today
-templates are kept by name alone. With an agent `x`, a collective `x` and
-`base: Agent/x`, the folded collective `x` does not stand, and what its
-members promise is gone, with nothing said. Kept by kind and name, the
-collective stands, and `folding_collectives` names it.
+template; something of the other kind with the same name does not. With an
+agent `x`, a collective `x` and `base: Agent/x`, the folded collective `x`
+stands, and `folding_collectives` names it. Before #54 templates were kept by
+name alone: that collective did not stand, and what its members promise was
+gone, with nothing said.
 
-This also ends one of the exceptions `parameterized-behaviors.md` §8.1 lists,
-"where an agent and a collective share a name". Tried on a copy of 25c6a02
-with shared names added to the contracts of
-`test_neither_folding_nor_reducing_changes_what_is_kept`: the code as it was
-failed, the kind-aware rule passed, and every existing core and CLI test
-passed unedited. #54 makes the change, adds shared names to that test, and
-takes the exception out of §8.1.
+This also ended one of the exceptions `parameterized-behaviors.md` §8.1 listed,
+"where an agent and a collective share a name".
+`test_neither_folding_nor_reducing_changes_what_is_kept` has such names in
+many of its contracts.
+
+So an agent `x` can stand while the collective `x` is only a template, as an
+Instance `x` built on the collective `x` does. The Overview draws a node as a
+collective only if the collective of its name stands when folded.
 
 ### A reference that names nothing
 
