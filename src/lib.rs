@@ -1089,11 +1089,11 @@ provides:
 
         // Folding the loop into one working agent is where it used to
         // disappear: reduction dropped the condition that came back around and
-        // left the collective promising web outright. What the collective can
-        // say is that each half needs itself.
+        // left the collective promising web outright. Both halves stay as
+        // written, so it is the one loop it is unfolded.
         assert_eq!(
             t.resolved().loops(),
-            vec![vec!["db".to_string()], vec!["web".to_string()]]
+            vec![vec!["db".to_string(), "web".to_string()]]
         );
         assert!(!t.resolved().goal("web").is_satisfied());
     }
@@ -1135,6 +1135,48 @@ provides:
             t.resolved().loops(),
             vec![vec!["b1".to_string(), "b2".to_string()]]
         );
+    }
+
+    #[test]
+    fn test_a_loop_inside_a_collective_keeps_nothing_that_rests_on_it() {
+        // `b1` is not on the loop, only above it. Folded or not, nothing
+        // keeps it, and the loop is the reason given.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("b1").with_conditions(vec![String::from("c")]),
+            Behavior::build("c").with_conditions(vec![String::from("d")]),
+            Behavior::build("d").with_conditions(vec![String::from("c")]),
+        ]));
+        t.add_agent(Agent::build("w").with_wants(vec![Behavior::build("b1")]));
+        t.add_superagent(SuperAgent::new(String::from("sa")).with_agent("a"));
+        for fold in [true, false] {
+            t.set_fold_collectives(fold);
+            assert!(!t.resolved().goal("b1").is_satisfied());
+            assert_eq!(t.resolved().loops(), [["c", "d"]]);
+            let rows = query::unsatisfied(&t, query::QueryOptions::default());
+            assert_eq!(rows.len(), 1);
+            let kinds = rows[0].causes.iter().map(|c| c.kind.clone());
+            assert_eq!(kinds.collect::<Vec<_>>(), [query::CauseKind::Cycle]);
+        }
+
+        // Someone else in the collective promises `d` outright, declared
+        // after or before: the loop is still there, and everything is kept in
+        // spite of it.
+        for other in ["z", "0"] {
+            let mut t = t.clone();
+            t.add_agent(Agent::build(other).with_provides(vec![Behavior::build("d")]));
+            let members = if other == "z" { ["a", other] } else { [other, "a"] };
+            t.add_superagent(
+                SuperAgent::new(String::from("sb"))
+                    .with_agent(members[0])
+                    .with_agent(members[1]),
+            );
+            for fold in [true, false] {
+                t.set_fold_collectives(fold);
+                assert!(t.resolved().goal("b1").is_satisfied());
+                assert_eq!(t.resolved().loops(), [["c", "d"]]);
+            }
+        }
     }
 
     #[test]

@@ -498,9 +498,9 @@ Every contract found slow has one of these shapes:
 
 Before #31, 13 of the first 622 contracts took over a second, 8 of them over 10,
 and the next passed 2 GB. The fourth shape was behind 12 of the 13. After it, none
-of 4000 takes over 4 seconds on a quiet machine, everything resolution is asked of a whole
-contract counted. The 15 that take over one each have goals over the work
-limit. The two slowest spend it in candidate searches, many of them, each
+of 4000 takes over 5 seconds on a quiet machine, everything resolution is asked
+of a whole contract counted (measured again at #94). The 10 that take over one
+each have goals over the work limit. The two slowest spend it in candidate searches, many of them, each
 within its allowance.
 
 *The large answer.* A resolution reads as a tree, so where each of 24 goals

@@ -269,8 +269,9 @@ impl Agent {
         }
     }
 
-    /// Replace every condition the agent already meets itself with whatever
-    /// meeting it depends on from outside.
+    /// Replace the conditions the agent already meets itself with whatever
+    /// meeting them depends on from outside, where one promise meets each and
+    /// that settles (`reduce_one`).
     pub fn reduce(&mut self) {
         let originals = self.provides.clone();
         let mut reduced: Vec<Behavior> = originals
@@ -331,12 +332,13 @@ const MAX_REDUCE_STEPS: usize = 1_000;
 /// declared on the outer promise too, renamed (`kc` to `kc_2`, ...) where
 /// the outer promise already uses the name.
 ///
-/// A promise that does not settle, within `MAX_REDUCE_STEPS` expansions and
-/// without a condition too long to read (`MAX_GOAL_LEN`), is returned as
-/// written. The agent still makes every promise its conditions are met by, so
-/// resolution goes through them one by one, under its own limits. Half
-/// expanded, it would have up to a thousand conditions, each longer than the
-/// last, and every one of them would be resolved (#31).
+/// A promise that does not settle is returned as written: one that rests on
+/// a loop inside (#94), and one that takes over `MAX_REDUCE_STEPS` expansions
+/// or comes to a condition too long to read (`MAX_GOAL_LEN`). The agent still
+/// makes every promise its conditions are met by, so resolution goes through
+/// them one by one, under its own limits, and meets the loop itself. Half
+/// expanded, a promise that grows would have up to a thousand conditions, each
+/// longer than the last, and every one of them would be resolved (#31).
 fn reduce_one(behavior: &Behavior, provides: &[Behavior]) -> Behavior {
     let own = behavior.get_name().clone();
     let mut for_some: Vec<String> = behavior.get_for_some().to_vec();
@@ -345,29 +347,45 @@ fn reduce_one(behavior: &Behavior, provides: &[Behavior]) -> Behavior {
     // Conditions already dealt with, so that a chain reconverging on one is
     // expanded once rather than once per path into it.
     let mut seen: HashSet<String> = HashSet::new();
-    let mut queue: Vec<Pattern> = behavior.get_condition_patterns().to_vec();
+    // Those being expanded, on the way down to the one at hand.
+    let mut open: HashSet<String> = HashSet::new();
+    // Taken from the end, so depth first: what one condition needs in turn
+    // is all dealt with before `Close` is reached.
+    enum Step {
+        Look(Pattern),
+        Close(String),
+    }
+    let mut queue: Vec<Step> = (behavior.get_condition_patterns().iter().cloned())
+        .map(Step::Look)
+        .collect();
     let mut external: BTreeSet<Pattern> = BTreeSet::new();
     let mut steps = 0;
 
-    while let Some(condition) = queue.pop() {
+    while let Some(step) = queue.pop() {
+        let condition = match step {
+            Step::Look(condition) => condition,
+            Step::Close(name) => {
+                open.remove(&name);
+                continue;
+            }
+        };
         steps += 1;
         if steps > MAX_REDUCE_STEPS || condition.source().len() > MAX_GOAL_LEN {
             return behavior.clone();
         }
-        // A condition that comes back around to the promise carrying it is not
-        // met from inside — it is what makes the promise unkeepable. Keeping it
-        // is what leaves the loop visible to resolution; dropping it would
-        // reduce a circular promise to an unconditional one, and the collective
-        // holding the loop would report the behavior as satisfied.
-        if condition.source() == &own {
-            external.insert(condition);
-            continue;
+        // It comes back around, to the promise carrying it or to a condition
+        // on the way here. Dropping it would hide the loop, and the
+        // collective would report as kept what nothing keeps.
+        if condition.source() == &own || open.contains(condition.source()) {
+            return behavior.clone();
         }
         if !seen.insert(condition.source().clone()) {
             continue;
         }
         match internally_met(&condition, provides) {
             Some((inner, declared)) => {
+                open.insert(condition.source().clone());
+                queue.push(Step::Close(condition.source().clone()));
                 let mut renaming: BTreeMap<String, String> = BTreeMap::new();
                 let in_use = in_use.get_or_insert_with(|| {
                     behavior
@@ -391,11 +409,13 @@ fn reduce_one(behavior: &Behavior, provides: &[Behavior]) -> Behavior {
                         renaming.insert(variable, name);
                     }
                 }
-                if renaming.is_empty() {
-                    queue.extend(inner);
-                } else {
-                    queue.extend(inner.into_iter().map(|c| c.rename_vars(&renaming)));
-                }
+                queue.extend(inner.into_iter().map(|c| {
+                    Step::Look(if renaming.is_empty() {
+                        c
+                    } else {
+                        c.rename_vars(&renaming)
+                    })
+                }));
             }
             None => {
                 external.insert(condition);
@@ -409,7 +429,7 @@ fn reduce_one(behavior: &Behavior, provides: &[Behavior]) -> Behavior {
         .with_for_some(for_some)
 }
 
-/// If one of `provides` already covers `condition`, what that promise depends
+/// If one of `provides`, and only one, covers `condition`, what that promise depends
 /// on in turn, with the condition's own values substituted through, and the
 /// variables it declares for those conditions to find.
 ///
@@ -423,20 +443,24 @@ fn internally_met(
     if !condition.is_ground() {
         return None;
     }
-    // Where several promises could cover it, the first declared wins.
-    for candidate in provides {
-        if let Some(bindings) = candidate.match_goal(condition.source()) {
-            return Some((
-                candidate
-                    .get_condition_patterns()
-                    .iter()
-                    .map(|c| c.substitute(&bindings))
-                    .collect(),
-                candidate.get_for_some().to_vec(),
-            ));
-        }
+    // Where several promises could cover it, following one would leave out
+    // what the others need, and the loops they are on. Resolution tries them
+    // all, so it is left to that.
+    let mut covering = provides
+        .iter()
+        .filter_map(|p| Some((p, p.match_goal(condition.source())?)));
+    let (inner, bindings) = covering.next()?;
+    if covering.next().is_some() {
+        return None;
     }
-    None
+    Some((
+        inner
+            .get_condition_patterns()
+            .iter()
+            .map(|c| c.substitute(&bindings))
+            .collect(),
+        inner.get_for_some().to_vec(),
+    ))
 }
 
 #[cfg(test)]
@@ -736,10 +760,11 @@ provides:
         )
         .unwrap();
         a.reduce();
+        // `b3` keeps b1, and so does `b4`.
         assert_eq!(
             a.provides,
             vec!(
-                Behavior::build("b1").with_conditions(vec!(String::from("b3"))),
+                Behavior::build("b1").with_conditions(vec!(String::from("b2"))),
                 Behavior::build("b2").with_conditions(vec!(String::from("b3"))),
                 Behavior::build("b2").with_conditions(vec!(String::from("b4"))),
             )
@@ -937,8 +962,8 @@ provides:
     #[test]
     fn test_reduce_keeps_a_loop_that_closes_through_another_promise() {
         // The shape a collective folds two agents into: b1 needs b2, b2 needs
-        // b1. Expanding b1's condition arrives back at b1, so what is left is
-        // b1 conditioned on itself rather than b1 promised outright.
+        // b1. Expanding b1's condition arrives back at b1, so both stay as
+        // written rather than b1 being promised outright.
         let mut a: Agent = serde_yaml::from_str(
             "name: sa
 provides:
@@ -955,9 +980,54 @@ provides:
         assert_eq!(
             a.provides,
             vec![
-                Behavior::build("b1").with_conditions(vec![String::from("b1")]),
-                Behavior::build("b2").with_conditions(vec![String::from("b2")]),
+                Behavior::build("b1").with_conditions(vec![String::from("b2")]),
+                Behavior::build("b2").with_conditions(vec![String::from("b1")]),
             ]
+        );
+    }
+
+    #[test]
+    fn test_reduce_leaves_a_promise_above_a_loop_as_written() {
+        let provides = |promises: &[(&str, &[&str])]| -> Vec<Behavior> {
+            let mut ret: Vec<Behavior> = (promises.iter())
+                .map(|(name, conditions)| {
+                    Behavior::build(name)
+                        .with_conditions(conditions.iter().map(|c| c.to_string()).collect())
+                })
+                .collect();
+            ret.sort();
+            ret
+        };
+        let as_written: [&[(&str, &[&str])]; 4] = [
+            &[("b", &["c"]), ("c", &["c"])],
+            // Further round, beside what is needed from outside.
+            &[("b", &["c"]), ("c", &["d", "out"]), ("d", &["c"])],
+            // Reached by two ways.
+            &[("b", &["e", "c"]), ("e", &["c"]), ("c", &["c"])],
+            // Through the promise's own pattern.
+            &[("{{x}} up", &["a up"])],
+        ];
+        for promises in as_written {
+            let mut a = Agent::build("sa").with_provides(provides(promises));
+            a.reduce();
+            assert_eq!(a.provides, provides(promises));
+        }
+    }
+
+    #[test]
+    fn test_reduce_leaves_a_condition_several_promises_meet() {
+        // `c` can be kept two ways, one needing `out` and one nothing, so
+        // `b` is not said to need `out`. `d` has one way and is folded in.
+        let mut a = Agent::build("sa").with_provides(vec![
+            Behavior::build("b").with_conditions(vec!["c".into(), "d".into()]),
+            Behavior::build("c").with_conditions(vec!["out".into()]),
+            Behavior::build("c"),
+            Behavior::build("d").with_conditions(vec!["far".into()]),
+        ]);
+        a.reduce();
+        assert_eq!(
+            a.provides[0],
+            Behavior::build("b").with_conditions(vec!["c".into(), "far".into()])
         );
     }
 

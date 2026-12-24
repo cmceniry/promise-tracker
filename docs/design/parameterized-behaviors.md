@@ -649,6 +649,18 @@ on the flattened agent as-is. Document it; test it. The eventual fix is one-side
 matching where the internal provider's pattern must be at least as general as
 the condition, and it should wait for a case that needs it.
 
+**A loop stays visible (#94).** A promise whose expansion comes back around, to
+itself or to a condition on the way, is left as written, as one that never
+settles is (Restriction B, the caps). Resolution then meets the loop as it does unfolded.
+Dropping the condition would report as kept what nothing keeps. A condition
+reached again by a way that is no loop is dealt with once.
+
+**Several ways to meet a condition (#94).** Only a condition that exactly one
+promise in the collective meets is expanded. `reduce()` used to follow the first
+of several, which could report as broken what a second one keeps, and could miss
+a loop the second one is on. Now the condition stays, and resolution tries every
+promise that meets it, as unfolded.
+
 ### 8.2 SuperAgent tags: removed, not subsumed
 
 An earlier draft of this design proposed keeping `providesTag`/`conditionsTag`

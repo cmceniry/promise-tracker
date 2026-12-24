@@ -235,12 +235,12 @@ impl Pattern {
     /// `a = x`, `b = y-z`. A repeated variable must bind consistently, and a
     /// binding is never empty.
     pub fn match_ground(&self, name: &str) -> Option<Bindings> {
-        let mut bindings = Bindings::new();
-        if match_from(&self.segments, name, &mut bindings) {
-            Some(bindings)
-        } else {
-            None
-        }
+        let mut bindings = BTreeMap::new();
+        match_from(&self.segments, name, &mut bindings).then(|| {
+            (bindings.into_iter())
+                .map(|(variable, value)| (variable.to_string(), value.to_string()))
+                .collect()
+        })
     }
 
     /// Match this pattern against another one, each side's variables taking
@@ -507,8 +507,14 @@ pub fn merge_spans(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, us
 }
 
 /// Match `segs` against `input`, shortest binding first, backtracking when a
-/// choice fails further along.
-fn match_from(segs: &[Segment], input: &str, bindings: &mut Bindings) -> bool {
+/// choice fails further along. The bindings are slices of the name: a long one
+/// can be split in thousands of places, and copying at each costs far more
+/// than the matching.
+fn match_from<'a>(
+    segs: &'a [Segment],
+    input: &'a str,
+    bindings: &mut BTreeMap<&'a str, &'a str>,
+) -> bool {
     let Some((first, tail)) = segs.split_first() else {
         return input.is_empty();
     };
@@ -520,8 +526,8 @@ fn match_from(segs: &[Segment], input: &str, bindings: &mut Bindings) -> bool {
         },
         Segment::Var(name) => {
             // A repeat has to take the value already chosen for it.
-            if let Some(bound) = bindings.get(name).cloned() {
-                return match input.strip_prefix(bound.as_str()) {
+            if let Some(bound) = bindings.get(name.as_str()).copied() {
+                return match input.strip_prefix(bound) {
                     Some(remainder) => match_from(tail, remainder, bindings),
                     None => false,
                 };
@@ -533,7 +539,7 @@ fn match_from(segs: &[Segment], input: &str, bindings: &mut Bindings) -> bool {
                     if input.is_empty() {
                         return false;
                     }
-                    bindings.insert(name.clone(), input.to_string());
+                    bindings.insert(name, input);
                     true
                 }
                 // Variables are never adjacent, so what follows is a literal.
@@ -546,11 +552,11 @@ fn match_from(segs: &[Segment], input: &str, bindings: &mut Bindings) -> bool {
                             break;
                         };
                         let split = from + offset;
-                        bindings.insert(name.clone(), input[..split].to_string());
+                        bindings.insert(name, &input[..split]);
                         if match_from(tail, &input[split..], bindings) {
                             return true;
                         }
-                        bindings.remove(name);
+                        bindings.remove(name.as_str());
                         from = next_boundary(input, split + 1);
                     }
                     false
