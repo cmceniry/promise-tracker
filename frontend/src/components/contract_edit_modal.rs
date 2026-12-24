@@ -96,8 +96,9 @@ pub fn ContractEditModal(
                     set_edited_content.set(c.content.clone());
                     set_original_server_path.set(c.server_path.clone());
 
-                    // Reset errors
-                    set_validation_error.set(None);
+                    // The error of the text shown, if it has one; none of the
+                    // others yet
+                    set_validation_error.set((!c.err.is_empty()).then(|| c.err.clone()));
                     set_filename_error.set(None);
                     set_push_error.set(None);
 
@@ -121,11 +122,8 @@ pub fn ContractEditModal(
                     }
 
                     // Following: the content is the server copy (or its last
-                    // good version); show its error, skip the diff fetch.
+                    // good version), so there is no diff to fetch.
                     if c.follow != FollowState::Off {
-                        if !c.err.is_empty() {
-                            set_validation_error.set(Some(c.err.clone()));
-                        }
                         return;
                     }
 
