@@ -204,6 +204,44 @@ pub fn DisplayOptions(
     }
 }
 
+/// What the tests of every view share: one contract, and the switches as each
+/// of those tests sets them.
+#[cfg(test)]
+pub(super) mod shared_tests {
+    use super::*;
+    use promise_tracker::contract;
+
+    pub(crate) const ALL_ON: ViewOptions = ViewOptions {
+        collectives: true,
+        bundle: true,
+        fold_self: true,
+        fold_alternatives: true,
+        mark_bound: true,
+    };
+    pub(crate) const SELF_AND_ALTERNATIVES: ViewOptions = ViewOptions {
+        collectives: false,
+        bundle: false,
+        mark_bound: false,
+        ..ALL_ON
+    };
+    pub(crate) const SELF_AND_BUNDLE: ViewOptions = ViewOptions {
+        bundle: true,
+        fold_alternatives: false,
+        ..SELF_AND_ALTERNATIVES
+    };
+
+    /// The display options' contract, as the page builds it for `o`.
+    pub(crate) fn tracker(o: ViewOptions) -> Tracker {
+        let text = include_str!("../../../src/test_contracts/display_options.yaml");
+        let reading = contract::read(text);
+        assert!(reading.problems.is_empty(), "the test contract should read");
+        let mut tracker = Tracker::new();
+        tracker.set_fold_collectives(o.collectives);
+        tracker.add_items(reading.items);
+        tracker
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

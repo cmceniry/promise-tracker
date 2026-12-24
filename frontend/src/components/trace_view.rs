@@ -316,6 +316,22 @@ fn trace_title(sim: &str, want: Option<(&str, &str)>) -> String {
     }
 }
 
+/// The walked trail with the folds that apply to it: self promises first,
+/// then bundling. Unneeded alternatives are gone before the walk, and labels
+/// are read off what this returns.
+fn folded_trail(t: Trail, o: ViewOptions) -> Trail {
+    let t = if o.fold_self {
+        t.without_own_promises()
+    } else {
+        t
+    };
+    if o.bundle {
+        t.bundled()
+    } else {
+        t
+    }
+}
+
 /// TraceView component - the want list, the trail, and an inspector for the
 /// selected card.
 #[component]
@@ -362,13 +378,7 @@ pub fn TraceView(
 
     let current_trail = Memo::new(move |_| {
         let t = full_trail.get()?;
-        let o = options.get();
-        let t = if o.fold_self {
-            t.without_own_promises()
-        } else {
-            t
-        };
-        Some(if o.bundle { t.bundled() } else { t })
+        Some(folded_trail(t, options.get()))
     });
 
     // Only this one option decides the labels; a memo of its own so that
@@ -982,6 +992,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::display_options::shared_tests::{
+        tracker, ALL_ON, SELF_AND_ALTERNATIVES, SELF_AND_BUNDLE,
+    };
 
     fn want(agent: &str, behavior: &str) -> WantSummary {
         WantSummary {
@@ -1130,5 +1143,67 @@ mod tests {
         assert_eq!(behaviors("{a1}"), vec!["<A1> reads R1", "cache"]);
         // Nothing left once stripped: keeps everything, like a blank query
         assert_eq!(filter_wants(&groups, " <>{} ").len(), 3);
+    }
+
+    /// ann's page, a line per card, put together as the view does it.
+    fn page_cards(o: ViewOptions) -> String {
+        let t = tracker(o);
+        let trail = folded_trail(trail_with(&t, "ann", "ann page", o.fold_alternatives), o);
+        let labels = trail.labels_when(o.mark_bound);
+        let card = |card: &TrailCard| {
+            let said = labels_for(&labels, card);
+            let mut line = format!(
+                "{} | {} | {} | {}",
+                column_heading(card.depth),
+                card_behavior_line(card, &said.behavior),
+                card_agent_line(card),
+                card_kind_label(card)
+            );
+            for (need, label) in card.needs.iter().zip(&said.needs) {
+                let own = if need.own { "own " } else { "" };
+                line.push_str(&format!("\n    needs {}{}", own, label));
+            }
+            line
+        };
+        trail.cards.iter().map(card).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn the_folds_together_and_every_switch_at_once() {
+        assert_eq!(
+            page_cards(SELF_AND_ALTERNATIVES),
+            "\
+            Want | ann page | wanted by ann | Want\n\
+            \x20   needs ann page\n\
+            Promised by | ann page | by web | Promise, held\n\
+            \x20   needs ann table\n\
+            \x20   needs web disk\n\
+            \x20   needs file disk\n\
+            Which needs | ann table | by db | Promise, held\n\
+            Which needs | file disk | by db | Promise, held\n\
+            Which needs | web disk | by db | Promise, held"
+        );
+        assert_eq!(
+            page_cards(SELF_AND_BUNDLE),
+            "\
+            Want | ann page | wanted by ann | Want\n\
+            \x20   needs ann page\n\
+            Promised by | ann page | by web | Promise, held\n\
+            \x20   needs ann table, web disk, file disk\n\
+            \x20   needs templates\n\
+            Which needs | ann table, file disk, web disk \u{d7}3 | by db | Promises, all held\n\
+            Which needs | templates | by mirror | Promise, not held\n\
+            \x20   needs tape\n\
+            Which needs | tape | nobody promises it | No offers here"
+        );
+        assert_eq!(
+            page_cards(ALL_ON),
+            "\
+            Want | <ann> page | wanted by ann | Want\n\
+            \x20   needs <ann> page\n\
+            Promised by | <ann> page | by web | Promise, held\n\
+            \x20   needs <ann> table, <web> disk, file disk\n\
+            Which needs | <ann> table, file disk, <web> disk \u{d7}3 | by data | Promises, all held"
+        );
     }
 }

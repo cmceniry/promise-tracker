@@ -1849,4 +1849,46 @@ provides: [{name: z is up}]
         let back: Trail = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
         assert!(card(&back, "b1", None).gaps.is_empty());
     }
+
+    /// What two options show together, on the display options' contract.
+    #[test]
+    fn own_promises_fold_with_alternatives_and_with_bundling() {
+        let tracker = crate::test_contracts::load(crate::test_contracts::DISPLAY_OPTIONS);
+        let shown = |t: Trail| -> String {
+            let card = |c: &TrailCard| {
+                let needs: Vec<&str> = c.needs.iter().map(|n| n.behavior.as_str()).collect();
+                let agent = c.agent.as_deref().unwrap_or("nobody");
+                format!(
+                    "{} {}: {} <- {}",
+                    c.depth,
+                    agent,
+                    c.behavior,
+                    needs.join(" + ")
+                )
+            };
+            t.cards.iter().map(card).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(
+            shown(trail_with(&tracker, "ann", "ann page", true).without_own_promises()),
+            "\
+            0 ann: ann page <- ann page\n\
+            1 web: ann page <- ann table + web disk + file disk\n\
+            2 data: ann table <- \n\
+            2 data: file disk <- \n\
+            2 data: web disk <- "
+        );
+        assert_eq!(
+            shown(
+                trail(&tracker, "ann", "ann page")
+                    .without_own_promises()
+                    .bundled()
+            ),
+            "\
+            0 ann: ann page <- ann page\n\
+            1 web: ann page <- ann table, web disk, file disk + templates\n\
+            2 data: ann table, file disk, web disk <- \n\
+            2 mirror: templates <- tape\n\
+            3 nobody: tape <- "
+        );
+    }
 }

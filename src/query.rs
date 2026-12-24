@@ -2850,4 +2850,58 @@ wants:
             }
         }
     }
+
+    /// What two options show together, on the display options' contract.
+    #[test]
+    fn self_folding_with_alternatives_and_with_bundling() {
+        let t = crate::test_contracts::load(crate::test_contracts::DISPLAY_OPTIONS);
+        let shown = |options: QueryOptions| -> String {
+            let provides = |agent: &str| {
+                let p = agent_provides(&t, agent, options).unwrap();
+                let rows = p.provides.into_iter().map(|r| r.behavior);
+                let rows: Vec<String> = rows
+                    .chain(p.patterns.into_iter().map(|r| r.pattern))
+                    .collect();
+                format!("{} provides {}", agent, rows.join(", "))
+            };
+            let providers = |behavior: &str| {
+                let rows = behavior_use(&t, behavior, options).unwrap().providers;
+                let rows: Vec<String> = rows.into_iter().map(|r| r.agents.join("+")).collect();
+                format!("{} by {}", behavior, rows.join(", "))
+            };
+            let lines = [
+                provides("web"),
+                provides("mirror"),
+                providers("templates"),
+                providers("status"),
+            ];
+            lines.join("\n")
+        };
+        let fold_self = QueryOptions {
+            fold_self: true,
+            ..QueryOptions::default()
+        };
+        assert_eq!(
+            shown(QueryOptions {
+                fold_alternatives: true,
+                ..fold_self
+            }),
+            "\
+            web provides {{who}} page\n\
+            mirror provides mirror copy, status\n\
+            templates by \n\
+            status by data, mirror"
+        );
+        assert_eq!(
+            shown(QueryOptions {
+                bundle: true,
+                ..fold_self
+            }),
+            "\
+            web provides {{who}} page\n\
+            mirror provides mirror copy, status, templates\n\
+            templates by \n\
+            status by data+mirror"
+        );
+    }
 }

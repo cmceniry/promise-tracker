@@ -10,6 +10,14 @@ mod simulate;
 mod unused;
 mod validate;
 
+/// The contract the tests of the display flags load, shared with the core's
+/// and the frontend's.
+#[cfg(test)]
+const DISPLAY_OPTIONS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../src/test_contracts/display_options.yaml"
+);
+
 #[derive(Parser)]
 #[command(arg_required_else_help(true))]
 struct Cli {

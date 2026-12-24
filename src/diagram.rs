@@ -869,4 +869,53 @@ mod tests {
         assert_eq!(result.matches("->> a3").count(), 1, "{}", result);
         assert_no_empty_rect(&result);
     }
+
+    /// What two options show together, on the display options' contract.
+    #[test]
+    fn test_self_promises_fold_with_alternatives_and_with_bundle() {
+        let tracker = crate::test_contracts::load(crate::test_contracts::DISPLAY_OPTIONS);
+        let page = tracker.resolved().want("ann", "ann page");
+        let shown = |resolution: &Resolution, bundle: bool| {
+            let options = DiagramOptions {
+                show_self_promises: false,
+                bundle,
+                mark_bound: false,
+            };
+            diagram_with("ann", "ann page", resolution, options)
+        };
+        assert_eq!(
+            shown(&page.clone().without_unneeded_alternatives(), false),
+            "\
+            sequenceDiagram\n\
+            \x20   rect rgb(0,255,0)\n\
+            \x20       ann ->> web: ann page\n\
+            \x20       rect rgb(0,255,0)\n\
+            \x20           web ->> data: ann table\n\
+            \x20       end\n\
+            \x20           rect rgb(0,255,0)\n\
+            \x20               web ->> data: file disk\n\
+            \x20           end\n\
+            \x20       rect rgb(0,255,0)\n\
+            \x20           web ->> data: web disk\n\
+            \x20       end\n\
+            \x20   end"
+        );
+        assert_eq!(
+            shown(&page, true),
+            "\
+            sequenceDiagram\n\
+            \x20   rect rgb(0,255,0)\n\
+            \x20       ann ->> web: ann page\n\
+            \x20       rect rgb(0,255,0)\n\
+            \x20           web ->> data: ann table, file disk, web disk \u{d7}3\n\
+            \x20       end\n\
+            \x20       rect rgb(255,0,0)\n\
+            \x20           web ->> mirror: templates\n\
+            \x20           rect rgb(255,0,0)\n\
+            \x20               mirror -X mirror: tape\n\
+            \x20           end\n\
+            \x20       end\n\
+            \x20   end"
+        );
+    }
 }

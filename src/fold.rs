@@ -714,4 +714,51 @@ mod tests {
             .unwrap()
             .contains("\"label\":null"));
     }
+
+    /// What two options show together, on the display options' contract.
+    #[test]
+    fn own_promises_fold_with_alternatives_and_with_bundle() {
+        let t = crate::test_contracts::load(crate::test_contracts::DISPLAY_OPTIONS);
+        let shown = |fold_alternatives: bool, bundle: bool| -> String {
+            let options = FoldOptions {
+                bundle,
+                ..FoldOptions::default()
+            };
+            let raw = crate::promise_graph::promise_graph_with(&t, fold_alternatives);
+            let g = fold(&raw, &t, options);
+            let nodes = g.nodes.iter().map(|n| format!("{} +{} own", n.id, n.own));
+            let edges = g
+                .edges
+                .iter()
+                .map(|e| format!("{} -> {}: {}", e.source, e.target, e.label));
+            nodes.chain(edges).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(
+            shown(true, false),
+            "\
+            ann +0 own\n\
+            data +0 own\n\
+            missing:tape +0 own\n\
+            web +1 own\n\
+            ann -> missing:tape: tape\n\
+            ann -> web: ann page\n\
+            web -> data: ann table\n\
+            web -> data: file disk\n\
+            web -> data: web disk"
+        );
+        assert_eq!(
+            shown(false, true),
+            "\
+            ann +0 own\n\
+            data +0 own\n\
+            mirror +0 own\n\
+            missing:tape +0 own\n\
+            web +1 own\n\
+            ann -> missing:tape: tape\n\
+            ann -> web: ann page\n\
+            mirror -> missing:tape: tape\n\
+            web -> data: \u{d7}3\n\
+            web -> mirror: templates"
+        );
+    }
 }

@@ -58,6 +58,17 @@ fn build_tracker_from_contracts(
     tracker
 }
 
+/// The overview's folding rules, read off the display options. Scratch groups
+/// are the reader's drawing, not an option, and ride along.
+fn overview_fold(o: ViewOptions, groups: Vec<GroupSpec>) -> FoldOptions {
+    FoldOptions {
+        collectives: o.collectives,
+        bundle: o.bundle,
+        own_inside: o.fold_self,
+        groups,
+    }
+}
+
 /// Main visualization container with tabs for overview and detailed view.
 #[component]
 pub fn ContractGrapher(
@@ -100,17 +111,7 @@ pub fn ContractGrapher(
     });
     let on_groups_change = Callback::new(move |next: Vec<GroupSpec>| set_groups.set(next));
 
-    // The overview's folding rules, read off the display options. Scratch
-    // groups are the reader's drawing, not an option, and ride along.
-    let effective_fold = Signal::derive(move || {
-        let o = view_options.get();
-        FoldOptions {
-            collectives: o.collectives,
-            bundle: o.bundle,
-            own_inside: o.fold_self,
-            groups: groups.get(),
-        }
-    });
+    let effective_fold = Signal::derive(move || overview_fold(view_options.get(), groups.get()));
 
     // A SuperAgent card made from an overview selection. Members are checked
     // against what that simulation declares, since that is what drew them;
@@ -705,5 +706,96 @@ pub fn ContractGrapher(
                 </Show>
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::display_options::shared_tests::{
+        tracker, ALL_ON, SELF_AND_ALTERNATIVES, SELF_AND_BUNDLE,
+    };
+    use promise_tracker::fold::{fold, mark};
+    use promise_tracker::marks::Marks;
+    use promise_tracker::promise_graph::promise_graph_with;
+
+    /// The overview's nodes and lines, a line each, put together as its view
+    /// does it. ann stands in an open scratch group.
+    fn overview(o: ViewOptions) -> String {
+        let t = tracker(o);
+        let groups = vec![GroupSpec {
+            name: "readers".to_string(),
+            members: vec!["ann".to_string()],
+            folded: false,
+        }];
+        let raw = promise_graph_with(&t, o.fold_alternatives);
+        let mut graph = fold(&raw, &t, overview_fold(o, groups));
+        if o.mark_bound {
+            graph = mark(graph, &Marks::new(&t));
+        }
+        let nodes = graph.nodes.iter().map(|n| {
+            let group = n.group.as_deref().unwrap_or("no group");
+            format!(
+                "{:?} {} {:?}, {}, {} own, {} incoming",
+                n.kind, n.label, n.members, group, n.own, n.incoming
+            )
+        });
+        let edges = graph.edges.iter().map(|e| {
+            let promises = e.promises.iter().map(|p| {
+                let label = p.label.as_ref().unwrap_or(&p.behavior);
+                format!("{}{}", label, if p.satisfied { "" } else { " \u{2717}" })
+            });
+            let promises = promises.collect::<Vec<_>>().join(", ");
+            format!("{} -> {}: {} [{}]", e.source, e.target, e.label, promises)
+        });
+        let unsatisfied = graph.unsatisfied.iter();
+        let unsatisfied = unsatisfied.map(|u| format!("unsatisfied: {} {}", u.agent, u.behavior));
+        let lines: Vec<String> = nodes.chain(edges).chain(unsatisfied).collect();
+        lines.join("\n")
+    }
+
+    #[test]
+    fn the_folds_together_and_every_switch_at_once() {
+        assert_eq!(
+            overview(SELF_AND_ALTERNATIVES),
+            "\
+            Agent ann [], group:readers, 0 own, 0 incoming\n\
+            Agent db [], no group, 0 own, 3 incoming\n\
+            Missing missing: tape [], no group, 0 own, 1 incoming\n\
+            Agent web [], no group, 1 own, 1 incoming\n\
+            ann -> missing:tape: tape [tape \u{2717}]\n\
+            ann -> web: ann page [ann page]\n\
+            web -> db: ann table [ann table]\n\
+            web -> db: file disk [file disk]\n\
+            web -> db: web disk [web disk]\n\
+            unsatisfied: ann tape"
+        );
+        assert_eq!(
+            overview(SELF_AND_BUNDLE),
+            "\
+            Agent ann [], group:readers, 0 own, 0 incoming\n\
+            Agent db [], no group, 0 own, 3 incoming\n\
+            Agent mirror [], no group, 0 own, 1 incoming\n\
+            Missing missing: tape [], no group, 0 own, 2 incoming\n\
+            Agent web [], no group, 1 own, 1 incoming\n\
+            ann -> missing:tape: tape [tape \u{2717}]\n\
+            ann -> web: ann page [ann page]\n\
+            mirror -> missing:tape: tape [tape \u{2717}]\n\
+            web -> db: \u{d7}3 [ann table, file disk, web disk]\n\
+            web -> mirror: templates [templates \u{2717}]\n\
+            unsatisfied: ann tape"
+        );
+        assert_eq!(
+            overview(ALL_ON),
+            "\
+            Agent ann [], group:readers, 0 own, 0 incoming\n\
+            Collective data [\"db\"], no group, 0 own, 3 incoming\n\
+            Missing missing: tape [], no group, 0 own, 1 incoming\n\
+            Agent web [], no group, 1 own, 1 incoming\n\
+            ann -> missing:tape: tape [tape \u{2717}]\n\
+            ann -> web: <ann> page [<ann> page]\n\
+            web -> data: \u{d7}3 [<ann> table, file disk, <web> disk]\n\
+            unsatisfied: ann tape"
+        );
     }
 }

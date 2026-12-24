@@ -38,12 +38,8 @@ pub struct Parameters {
 
 pub fn command(parameters: &Parameters) {
     let tracker = cli::load_tracker(&parameters.files, parameters.unfold);
-    let options = QueryOptions {
-        fold_self: parameters.fold_self,
-        bundle: false,
-        fold_alternatives: parameters.fold_alternatives,
-    };
-    let Some(provides) = query::agent_provides(&tracker, &parameters.agent, options) else {
+    let Some(provides) = query::agent_provides(&tracker, &parameters.agent, options(parameters))
+    else {
         println!("Agent {} not found", parameters.agent);
         process::exit(1);
     };
@@ -51,6 +47,15 @@ pub fn command(parameters: &Parameters) {
     let marks = parameters.mark_bound.then(|| Marks::new(&tracker));
     for line in lines(provides, marks.as_ref(), parameters.conditions) {
         println!("{}", line);
+    }
+}
+
+/// The flags that shape the list.
+fn options(parameters: &Parameters) -> QueryOptions {
+    QueryOptions {
+        fold_self: parameters.fold_self,
+        bundle: false,
+        fold_alternatives: parameters.fold_alternatives,
     }
 }
 
@@ -230,5 +235,70 @@ provides:
         // doing, and does not mark the provider's own list.
         assert_eq!(printed(&t, "\u{e9}1", true, false), vec!["\u{e9}1 is up"]);
         assert_eq!(printed(&t, "\u{e9}1", false, false), vec!["\u{e9}1 is up"]);
+    }
+
+    /// What the command prints for `flags`, on the display options' contract.
+    fn with_flags(flags: &[&str]) -> Vec<String> {
+        let args = ["provides", "-f", crate::DISPLAY_OPTIONS].into_iter();
+        let parameters = Parameters::parse_from(args.chain(flags.iter().copied()));
+        let tracker = cli::load_tracker(&parameters.files, parameters.unfold);
+        let marks = parameters.mark_bound.then(|| Marks::new(&tracker));
+        let provides = query::agent_provides(&tracker, &parameters.agent, options(&parameters));
+        lines(provides.unwrap(), marks.as_ref(), parameters.conditions)
+    }
+
+    #[test]
+    fn each_flag_says_what_is_listed() {
+        let mirror = |flags: &[&str]| with_flags(&[flags, &["-c", "mirror"]].concat()).join("\n");
+        let web = |flags: &[&str]| with_flags(&[flags, &["-c", "web"]].concat()).join("\n");
+        assert_eq!(
+            mirror(&[]),
+            "\
+            mirror copy\n\
+            status\n\
+            templates\tif tape (broken)"
+        );
+        assert_eq!(
+            mirror(&["--fold-alternatives"]),
+            "\
+            mirror copy\n\
+            status"
+        );
+        assert_eq!(
+            web(&[]),
+            "\
+            templates\tif file disk (held)\n\
+            {{who}} page\t(pattern) if {{who}} table, templates, web disk"
+        );
+        assert_eq!(
+            web(&["--fold-self"]),
+            "\
+            {{who}} page\t(pattern) if {{who}} table, templates, web disk"
+        );
+        let all = [
+            "--unfold",
+            "--fold-self",
+            "--fold-alternatives",
+            "--mark-bound",
+        ];
+        assert_eq!(
+            web(&all),
+            "\
+            {{who}} page\t(pattern) if {{who}} table, templates, <web> disk"
+        );
+        assert_eq!(
+            mirror(&all),
+            "\
+            <mirror> copy\n\
+            status"
+        );
+        assert_eq!(
+            with_flags(&[&all[..], &["-c", "db"]].concat()).join("\n"),
+            "\
+            file disk\n\
+            status\n\
+            web disk\n\
+            {{name}} table\t(pattern)"
+        );
     }
 }

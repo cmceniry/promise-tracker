@@ -1281,4 +1281,47 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn the_folds_together_and_every_switch_at_once() {
+        use crate::components::display_options::shared_tests as shared;
+        let shown = |o: ViewOptions| -> String {
+            let page = shared::tracker(o).resolved().want("ann", "ann page");
+            outline(&view_rows("ann", &page, o))
+        };
+        assert_eq!(
+            shown(shared::SELF_AND_ALTERNATIVES),
+            "\
+            ann --> ann page\n\
+            \x20   OPTION: web\n\
+            \x20       ann table\n\
+            \x20           OPTION: db\n\
+            \x20       file disk\n\
+            \x20           OPTION: db\n\
+            \x20       web disk\n\
+            \x20           OPTION: db\n\
+            "
+        );
+        assert_eq!(
+            shown(shared::SELF_AND_BUNDLE),
+            "\
+            ann --> ann page\n\
+            \x20   OPTION: web\n\
+            \x20       OPTION: db \u{2014} ann table, web disk \u{d7}2\n\
+            \x20       templates\n\
+            \x20           file disk\n\
+            \x20               OPTION: db\n\
+            \x20           POSSIBLE: mirror\n\
+            \x20               tape UNSATISFIED\n\
+            "
+        );
+        assert_eq!(
+            shown(shared::ALL_ON),
+            "\
+            ann --> <ann> page\n\
+            \x20   OPTION: web\n\
+            \x20       OPTION: data \u{2014} <ann> table, file disk, <web> disk \u{d7}3\n\
+            "
+        );
+    }
 }

@@ -30,9 +30,49 @@ pub fn command(parameters: &Parameters) {
         }
     }
     cli::require_concrete(&parameters.behavior);
+    println!("{}", line(&tracker, parameters));
+}
+
+/// What the command prints: the behavior's resolution.
+fn line(tracker: &Tracker, parameters: &Parameters) -> String {
     let mut resolution = tracker.resolved().goal(&parameters.behavior);
     if parameters.fold_alternatives {
         resolution = resolution.without_unneeded_alternatives();
     }
-    println!("{:?}", resolution);
+    format!("{:?}", resolution)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unneeded_alternatives_are_printed_unless_folded() {
+        let printed = |flags: &[&str]| -> String {
+            let args = ["simulate", "-f", crate::DISPLAY_OPTIONS].into_iter();
+            let args = args.chain(flags.iter().copied());
+            let parameters = Parameters::parse_from(args.chain(["templates"]));
+            line(&cli::load_tracker(&parameters.files, false), &parameters)
+        };
+        assert_eq!(
+            printed(&[]),
+            "\
+            Resolution { behavior_name: \"templates\", satisfying_offers: [Offer { \
+            agent_name: \"web\", resolved_conditions: [Resolution { behavior_name: \"file \
+            disk\", satisfying_offers: [Offer { agent_name: \"data\", resolved_conditions: \
+            [], behavior: None }], unsatisfying_offers: [] }], behavior: None }], \
+            unsatisfying_offers: [Offer { agent_name: \"mirror\", resolved_conditions: \
+            [Resolution { behavior_name: \"tape\", satisfying_offers: [], \
+            unsatisfying_offers: [] }], behavior: None }] }"
+        );
+        assert_eq!(
+            printed(&["--fold-alternatives"]),
+            "\
+            Resolution { behavior_name: \"templates\", satisfying_offers: [Offer { \
+            agent_name: \"web\", resolved_conditions: [Resolution { behavior_name: \"file \
+            disk\", satisfying_offers: [Offer { agent_name: \"data\", resolved_conditions: \
+            [], behavior: None }], unsatisfying_offers: [] }], behavior: None }], \
+            unsatisfying_offers: [] }"
+        );
+    }
 }

@@ -202,6 +202,16 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", n, if n == 1 { one } else { many })
 }
 
+/// The options that shape the lists: only Self, Bundle and Unneeded
+/// alternatives do. SuperAgent folding is already in the tracker.
+fn query_options(o: ViewOptions) -> QueryOptions {
+    QueryOptions {
+        fold_self: o.fold_self,
+        bundle: o.bundle,
+        fold_alternatives: o.fold_alternatives,
+    }
+}
+
 /// InventoryView component - one simulation's inventory, under the four
 /// inner tabs.
 #[component]
@@ -215,17 +225,9 @@ pub fn InventoryView(
     /// Opens the Trace tab on a want, as (agent, behavior)
     on_trace: Callback<(String, String)>,
 ) -> impl IntoView {
-    // Only Self, Bundle and Unneeded alternatives shape the lists; SuperAgent folding is already in
-    // the tracker. Memoized so the SuperAgents switch alone recomputes
-    // nothing until the tracker is rebuilt.
-    let qopts = Memo::new(move |_| {
-        let o = options.get();
-        QueryOptions {
-            fold_self: o.fold_self,
-            bundle: o.bundle,
-            fold_alternatives: o.fold_alternatives,
-        }
-    });
+    // Memoized so the SuperAgents switch alone recomputes nothing until the
+    // tracker is rebuilt.
+    let qopts = Memo::new(move |_| query_options(options.get()));
 
     let agent_names = Memo::new(move |_| {
         tracker.with(|t| {
@@ -1184,6 +1186,9 @@ fn unused_list(panel: Panel, groups: Vec<UnusedBehavior>) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::display_options::shared_tests::{
+        tracker, ALL_ON, SELF_AND_ALTERNATIVES, SELF_AND_BUNDLE,
+    };
 
     fn folding(member: &str) -> Vec<String> {
         match member {
@@ -1227,5 +1232,167 @@ mod tests {
     #[test]
     fn nothing_selected_stays_unselected() {
         assert_eq!(follow_fold(None, None, true, folding), (None, None));
+    }
+
+    /// The four tabs' lists, a line per row, for every agent and behavior.
+    fn lists(o: ViewOptions) -> String {
+        let t = tracker(o);
+        let q = query_options(o);
+        let marks = o.mark_bound.then(|| Marks::new(&t));
+        let promised = |agents: &[String], name: &str| match &marks {
+            Some(m) => m.made_by(agents, name, name),
+            None => name.to_string(),
+        };
+        let needed = |agents: &[String], promise: &str, name: &str| match &marks {
+            Some(m) => m.condition_by(agents, promise, name),
+            None => name.to_string(),
+        };
+        let conditions = |agents: &[String], promise: &str, all: &[ConditionStatus]| -> String {
+            all.iter()
+                .map(|c| {
+                    let held = if c.held { "\u{2713}" } else { "\u{2717}" };
+                    format!(" if {} {}", needed(agents, promise, &c.behavior), held)
+                })
+                .collect()
+        };
+
+        let mut out: Vec<String> = vec![];
+        for agent in t.get_working_agent_names() {
+            let p = query::agent_provides(&t, agent, q).unwrap();
+            let by = [agent.clone()];
+            for r in &p.provides {
+                let rests_on = conditions(&by, &r.behavior, &r.conditions);
+                out.push(format!(
+                    "{} provides {}{}",
+                    agent,
+                    promised(&by, &r.behavior),
+                    rests_on
+                ));
+            }
+            for r in &p.patterns {
+                let rests_on: String = r
+                    .conditions
+                    .iter()
+                    .map(|c| format!(" if {}", needed(&by, &r.pattern, c)))
+                    .collect();
+                out.push(format!(
+                    "{} provides {}{}",
+                    agent,
+                    promised(&by, &r.pattern),
+                    rests_on
+                ));
+            }
+        }
+        let mut behaviors: Vec<String> = t.get_working_behaviors().into_iter().collect();
+        behaviors.sort();
+        for behavior in &behaviors {
+            let found = query::behavior_use(&t, behavior, q).unwrap();
+            let name = marks.as_ref().map_or(behavior.clone(), |m| m.any(behavior));
+            let held = if found.satisfied { "held" } else { "not held" };
+            let mut line = format!("{}, {}", name, held);
+            for r in &found.providers {
+                let rests_on = conditions(&r.agents, behavior, &r.conditions);
+                line.push_str(&format!("; by {}{}", r.agents.join("+"), rests_on));
+            }
+            for r in &found.consumers {
+                let how = match &r.kind {
+                    ConsumerKind::Want => "wanted".to_string(),
+                    ConsumerKind::Condition { provide } => {
+                        format!("needed for {}", promised(&r.agents, provide))
+                    }
+                };
+                line.push_str(&format!("; {} by {}", how, r.agents.join("+")));
+            }
+            out.push(line);
+        }
+        for r in query::unsatisfied(&t, q) {
+            let causes = r
+                .causes
+                .iter()
+                .map(|c| format!("; {:?} {}", c.kind, c.behavior));
+            let causes: String = causes.collect();
+            out.push(format!(
+                "unsatisfied: {} wants {}{}",
+                r.agents.join("+"),
+                r.behavior,
+                causes
+            ));
+        }
+        for g in query::unused(&t, q) {
+            for p in &g.providers {
+                let name = promised(&p.agents, &g.behavior);
+                out.push(format!("unused: {} by {}", name, p.agents.join("+")));
+            }
+        }
+        out.join("\n")
+    }
+
+    #[test]
+    fn the_folds_together_and_every_switch_at_once() {
+        assert_eq!(
+            lists(SELF_AND_ALTERNATIVES),
+            "\
+            db provides file disk\n\
+            db provides status\n\
+            db provides web disk\n\
+            db provides {{name}} table\n\
+            mirror provides mirror copy\n\
+            mirror provides status\n\
+            web provides {{who}} page if {{who}} table if templates if web disk\n\
+            ann page, held; by web if ann table \u{2713} if templates \u{2713} if web disk \u{2713}; wanted by ann\n\
+            file disk, held; by db; needed for templates by web\n\
+            mirror copy, held; by mirror\n\
+            status, held; by db; by mirror\n\
+            tape, not held; wanted by ann; needed for templates by mirror\n\
+            templates, held\n\
+            web disk, held; by db; needed for {{who}} page by web\n\
+            unsatisfied: ann wants tape; Unprovided tape\n\
+            unused: mirror copy by mirror\n\
+            unused: status by db\n\
+            unused: status by mirror"
+        );
+        assert_eq!(
+            lists(SELF_AND_BUNDLE),
+            "\
+            db provides file disk\n\
+            db provides status\n\
+            db provides web disk\n\
+            db provides {{name}} table\n\
+            mirror provides mirror copy\n\
+            mirror provides status\n\
+            mirror provides templates if tape \u{2717}\n\
+            web provides {{who}} page if {{who}} table if templates if web disk\n\
+            ann page, held; by web if ann table \u{2713} if templates \u{2713} if web disk \u{2713}; wanted by ann\n\
+            file disk, held; by db; needed for templates by web\n\
+            mirror copy, held; by mirror\n\
+            status, held; by db+mirror\n\
+            tape, not held; wanted by ann; needed for templates by mirror\n\
+            templates, held\n\
+            web disk, held; by db; needed for {{who}} page by web\n\
+            unsatisfied: ann wants tape; Unprovided tape\n\
+            unused: mirror copy by mirror\n\
+            unused: status by db+mirror"
+        );
+        assert_eq!(
+            lists(ALL_ON),
+            "\
+            data provides file disk\n\
+            data provides status\n\
+            data provides web disk\n\
+            data provides {{name}} table\n\
+            mirror provides <mirror> copy\n\
+            mirror provides status\n\
+            web provides {{who}} page if {{who}} table if templates if <web> disk\n\
+            <ann> page, held; by web if <ann> table \u{2713} if templates \u{2713} if <web> disk \u{2713}; wanted by ann\n\
+            file disk, held; by data; needed for templates by web\n\
+            <mirror> copy, held; by mirror\n\
+            status, held; by data+mirror\n\
+            tape, not held; wanted by ann; needed for templates by mirror\n\
+            templates, held\n\
+            <web> disk, held; by data; needed for {{who}} page by web\n\
+            unsatisfied: ann wants tape; Unprovided tape\n\
+            unused: <mirror> copy by mirror\n\
+            unused: status by data+mirror"
+        );
     }
 }

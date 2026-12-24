@@ -159,6 +159,28 @@ fn sequence_export_html(title: &str, subtitle: &str, svg: &str) -> String {
     html_document(title, subtitle, "", svg)
 }
 
+/// The Mermaid source for one want, with the view options applied.
+fn want_diagram(pt: &Tracker, component: &str, behavior: &str, o: ViewOptions) -> String {
+    // Resolved as the component wants it, so that marking can show what
+    // its own declaration filled in.
+    let mut resolution = pt.resolved().want(component, behavior);
+    // Unneeded alternatives go first, on the tree; the diagram's own
+    // options apply to what is left.
+    if o.fold_alternatives {
+        resolution = resolution.without_unneeded_alternatives();
+    }
+    diagram_with(
+        component,
+        behavior,
+        &resolution,
+        DiagramOptions {
+            show_self_promises: !o.fold_self,
+            bundle: o.bundle,
+            mark_bound: o.mark_bound,
+        },
+    )
+}
+
 /// Sequence diagram component showing promise resolution flow.
 ///
 /// Generates a Mermaid sequence diagram DSL from the tracker's resolution data
@@ -215,25 +237,7 @@ pub fn ContractGraph(
         }
 
         // Generate the actual diagram
-        // Resolved as the component wants it, so that marking can show what
-        // its own declaration filled in.
-        let o = options.get();
-        let mut resolution = pt.resolved().want(&component, &behavior);
-        // Unneeded alternatives go first, on the tree; the diagram's own
-        // options apply to what is left.
-        if o.fold_alternatives {
-            resolution = resolution.without_unneeded_alternatives();
-        }
-        diagram_with(
-            &component,
-            &behavior,
-            &resolution,
-            DiagramOptions {
-                show_self_promises: !o.fold_self,
-                bundle: o.bundle,
-                mark_bound: o.mark_bound,
-            },
-        )
+        want_diagram(&pt, &component, &behavior, options.get())
     });
 
     let source_signal = Signal::derive(move || diagram_source.get());
@@ -288,4 +292,62 @@ pub fn ContractGraph(
 /// Generate a placeholder sequence diagram with a message.
 fn placeholder_diagram(message: &str) -> String {
     format!("sequenceDiagram\n    Note over System: {}", message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::display_options::shared_tests::{
+        tracker, ALL_ON, SELF_AND_ALTERNATIVES, SELF_AND_BUNDLE,
+    };
+
+    #[test]
+    fn the_folds_together_and_every_switch_at_once() {
+        let shown = |o: ViewOptions| want_diagram(&tracker(o), "ann", "ann page", o);
+        assert_eq!(
+            shown(SELF_AND_ALTERNATIVES),
+            "\
+            sequenceDiagram\n\
+            \x20   rect rgb(0,255,0)\n\
+            \x20       ann ->> web: ann page\n\
+            \x20       rect rgb(0,255,0)\n\
+            \x20           web ->> db: ann table\n\
+            \x20       end\n\
+            \x20           rect rgb(0,255,0)\n\
+            \x20               web ->> db: file disk\n\
+            \x20           end\n\
+            \x20       rect rgb(0,255,0)\n\
+            \x20           web ->> db: web disk\n\
+            \x20       end\n\
+            \x20   end"
+        );
+        assert_eq!(
+            shown(SELF_AND_BUNDLE),
+            "\
+            sequenceDiagram\n\
+            \x20   rect rgb(0,255,0)\n\
+            \x20       ann ->> web: ann page\n\
+            \x20       rect rgb(0,255,0)\n\
+            \x20           web ->> db: ann table, file disk, web disk \u{d7}3\n\
+            \x20       end\n\
+            \x20       rect rgb(255,0,0)\n\
+            \x20           web ->> mirror: templates\n\
+            \x20           rect rgb(255,0,0)\n\
+            \x20               mirror -X mirror: tape\n\
+            \x20           end\n\
+            \x20       end\n\
+            \x20   end"
+        );
+        assert_eq!(
+            shown(ALL_ON),
+            "\
+            sequenceDiagram\n\
+            \x20   rect rgb(0,255,0)\n\
+            \x20       ann ->> web: #lt;ann#gt; page\n\
+            \x20       rect rgb(0,255,0)\n\
+            \x20           web ->> data: #lt;ann#gt; table, file disk, #lt;web#gt; disk \u{d7}3\n\
+            \x20       end\n\
+            \x20   end"
+        );
+    }
 }

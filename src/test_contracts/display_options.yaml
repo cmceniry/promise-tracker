@@ -1,0 +1,47 @@
+# What each display option shows, for the tests of the core, the CLI and the
+# frontend. Nothing but tests reads it.
+#
+# - a self promise: web keeps `templates` for its own page
+# - an unneeded alternative: mirror offers `templates` too, and cannot keep it
+# - parallel promises: data's to web
+# - bound values: `ann` in what web keeps for ann, and each `{{!self}}`
+# - a SuperAgent with a member: data, with db
+kind: Agent
+name: ann
+wants:
+  - name: "{{!self}} page"
+  - name: tape
+---
+kind: Agent
+name: web
+provides:
+  - name: "{{who}} page"
+    conditions:
+      - "{{who}} table"
+      - templates
+      - "{{!self}} disk"
+  - name: templates
+    conditions:
+      - file disk
+---
+kind: Agent
+name: mirror
+provides:
+  - name: templates
+    conditions:
+      - tape
+  - name: status
+  - name: "{{!self}} copy"
+---
+kind: Agent
+name: db
+provides:
+  - name: "{{name}} table"
+  - name: web disk
+  - name: file disk
+  - name: status
+---
+kind: SuperAgent
+name: data
+agents:
+  - db

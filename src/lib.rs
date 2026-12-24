@@ -40,6 +40,10 @@ pub(crate) mod test_contracts {
         t
     }
 
+    /// What each display option shows. The CLI's and the frontend's tests load
+    /// the same file.
+    pub(crate) const DISPLAY_OPTIONS: &str = include_str!("test_contracts/display_options.yaml");
+
     /// Issue #23's first contract. `{{x}}` needing `{{x}}x` answers every
     /// goal, so every goal reaches the depth cap and nothing is ever stored.
     pub(crate) const EVER_LONGER_NAMES: &str = r#"kind: Agent
