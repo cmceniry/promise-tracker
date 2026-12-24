@@ -60,8 +60,8 @@ just dev-leptos       # Run frontend dev server
   groups of readings, `search.rs` the candidate search. `tracker.resolved()`
   (`view.rs`) is the one way to ask: `goal(name)`, `want(agent, want)`,
   `wants()`, `loops()`, `over_work_limit()`, and for the crate only
-  `conditions` and `unnamable`; `Tracker` has no resolving methods of
-  its own.
+  `goal_and_ran_out`, `conditions` and `unnamable`; `Tracker` has no
+  resolving methods of its own.
   The memo (settled goals, search answers, loops) belongs to the tracker,
   is shared by clones and dropped by `rebuild`; each stored answer keeps its
   height so the depth cap gives the same answer whatever was asked first.
@@ -96,8 +96,8 @@ just dev-leptos       # Run frontend dev server
   work limit gets `CauseKind::WorkLimit` first, and a goal the limit stopped
   is not a cause), unused promises. A promise's conditions are judged by
   its own offers in the resolution of the behavior it keeps (resolved
-  apart only when it was not read in full: that question, or a candidate
-  search it relied on, ran out of work).
+  apart only when that question ran out of work and the promise has no offer
+  or one resting on a condition so marked).
   `QueryOptions::fold_alternatives` drops promises that are not held, for a
   behavior something else keeps, from a behavior's providers and an agent's
   provides; unsatisfied and unused ignore it

@@ -553,7 +553,7 @@ fn conditions(
     if conditions.is_empty() {
         return vec![];
     }
-    let resolved = tracker.resolved().goal(kept);
+    let (resolved, ran_out) = tracker.resolved().goal_and_ran_out(kept);
     let own = |o: &&Offer| {
         o.get_agent_name() == agent && o.promise().is_some_and(|p| p.is_same_declaration(promise))
     };
@@ -562,20 +562,20 @@ fn conditions(
     } else {
         let offers: Vec<&Offer> = resolved.get_unsatisfying_offers().iter().filter(own).collect();
         // Did the goal's question read this promise in full? Not when the
-        // question ran out of work while reading it: the promise then has
-        // no offer, or one resting on a condition marked over the work
-        // limit, and resolved apart, with an allowance of its own, it may
-        // get further. A candidate search that ran out is no reason to
-        // resolve apart: it runs out the same way there. A condition it
-        // marked sends the promise apart all the same, to the same answer;
-        // and where it marked only the goal (a shared group's search ran
-        // out after another condition found values), the offers are already
-        // what any resolution of the promise gives.
-        let read_in_full = !offers.is_empty()
-            && !offers
-                .iter()
-                .flat_map(|o| o.get_resolved_conditions())
-                .any(|c| !c.is_satisfied() && c.is_over_work_limit());
+        // question ran out of work before or while reading it: the promise
+        // then has no offer, or one resting on a condition marked over the
+        // work limit, and resolved apart, with an allowance of its own, it
+        // may get further. A candidate search that ran out sets the same
+        // mark and is no reason to resolve apart: it runs out the same way
+        // there, and apart a sibling condition held only by way of `kept`
+        // would read as held. Known limit: a question that ran out inside a
+        // condition kept all the same leaves no mark to see here.
+        let read_in_full = !ran_out
+            || (!offers.is_empty()
+                && !offers
+                    .iter()
+                    .flat_map(|o| o.get_resolved_conditions())
+                    .any(|c| !c.is_satisfied() && c.is_over_work_limit()));
         let readings: Vec<Vec<bool>> = if read_in_full {
             offers
                 .iter()
@@ -2371,7 +2371,8 @@ provides:
         let mut t = crate::test_contracts::load(crate::test_contracts::EVER_LONGER_NAMES);
         t.add_agent(agent("zlast", vec![bc("c on", &["zfed"])], &[]));
         t.add_agent(agent("zz", vec![b("zfed")], &[]));
-        let c_on = t.resolved().goal("c on");
+        let (c_on, ran_out) = t.resolved().goal_and_ran_out("c on");
+        assert!(ran_out);
         assert!(c_on.is_over_work_limit());
         assert!(!c_on
             .get_satisfying_offers()
@@ -2410,7 +2411,8 @@ provides:
             agent("zlast", vec![bc("k", &["zfed"])], &[]),
             agent("zz", vec![b("zfed")], &[]),
         ]);
-        let k = t.resolved().goal("k");
+        let (k, ran_out) = t.resolved().goal_and_ran_out("k");
+        assert!(ran_out);
         let offer = k
             .get_unsatisfying_offers()
             .iter()
@@ -2434,6 +2436,78 @@ provides:
             .unwrap();
         assert_eq!(zlast.conditions, vec![cond("zfed", true)]);
         assert!(zlast.held);
+    }
+
+    /// `goal` is kept outright by `z`. `o` and `o2` keep it too, each on a
+    /// condition whose candidate search runs out of nodes (`o`'s own row,
+    /// and `mid`, which rests on such a row) and on `side`, which `s` keeps
+    /// only by way of `goal`. No question runs out of work.
+    fn beside_a_search_out_of_work() -> Tracker {
+        let yaml = crate::test_contracts::SEARCH_OUT_OF_NODES.replace(
+            r#"conditions: ["1 p {{a}}"]"#,
+            r#"conditions: ["1 p {{a}}", "side"]
+  - name: mid
+    forSome: [a]
+    conditions: ["1 p {{a}}"]"#,
+        );
+        let mut t = crate::test_contracts::load(&yaml);
+        t.add_agent(agent("o2", vec![bc("goal", &["mid", "side"])], &[]));
+        t.add_agent(agent("s", vec![bc("side", &["goal"])], &[]));
+        t.add_agent(agent("z", vec![b("goal")], &[]));
+        t
+    }
+
+    #[test]
+    fn a_promise_a_search_ran_out_on_is_judged_by_its_own_offer() {
+        // The chain: both offers were read in full. The first condition is
+        // marked, by a search, and `side` is on a loop, though `side` asked
+        // on its own is kept.
+        let t = beside_a_search_out_of_work();
+        let (goal, ran_out) = t.resolved().goal_and_ran_out("goal");
+        assert!(goal.is_satisfied());
+        assert!(!ran_out);
+        for (maker, first) in [("o", "1 p {{a}}"), ("o2", "mid")] {
+            let offers: Vec<&Offer> = goal
+                .get_unsatisfying_offers()
+                .iter()
+                .filter(|o| o.get_agent_name() == maker)
+                .collect();
+            assert_eq!(offers.len(), 1);
+            let conditions = offers[0].get_resolved_conditions();
+            assert_eq!(conditions[0].get_behavior_name(), first);
+            assert!(!conditions[0].is_satisfied());
+            assert!(conditions[0].is_over_work_limit());
+            assert_eq!(conditions[1].get_behavior_name(), "side");
+            assert!(!conditions[1].is_satisfied());
+        }
+        // `mid`, marked by its search, is stored by now, and the question
+        // does not run out warm either.
+        assert!(t.memo().holds("mid"));
+        assert!(!t.resolved().goal_and_ran_out("goal").1);
+        assert!(t.resolved().goal("side").is_satisfied());
+
+        // The inventory says the same, cold and after other questions.
+        let warm = beside_a_search_out_of_work();
+        for name in ["1 p 2", "side", "mid", "goal"] {
+            warm.resolved().goal(name);
+        }
+        warm.resolved().over_work_limit();
+        for t in [&beside_a_search_out_of_work(), &warm] {
+            let providers = behavior_use(t, "goal", PLAIN).unwrap().providers;
+            for (maker, first) in [("o", "1 p {{a}}"), ("o2", "mid")] {
+                let conditions = vec![cond(first, false), cond("side", false)];
+                let provides = agent_provides(t, maker, PLAIN).unwrap().provides;
+                let row = provides.iter().find(|r| r.behavior == "goal").unwrap();
+                assert_eq!(row.conditions, conditions, "{}", maker);
+                assert!(!row.held);
+                let row = providers
+                    .iter()
+                    .find(|r| r.agents == names(&[maker]))
+                    .unwrap();
+                assert_eq!(row.conditions, conditions, "{}", maker);
+                assert!(!row.held);
+            }
+        }
     }
 
     #[test]

@@ -63,13 +63,15 @@ in the same order, read straight off the working agents with no lock. A
 reader that needs only who wants what (the inventory's consumers) reads that,
 so asking about one behavior does not resolve every want.
 
-Two more are for the crate only (`pub(crate)`), because nothing outside
-`src/` asks them: `conditions(promise)`, a promise's conditions resolved
-together, and `unnamable(declarations)`, which of the declared variables of
-the promises given (each under the agent that declared it) can be anything,
-the candidate search run on each condition using one, all under one lock.
+Three more are for the crate only (`pub(crate)`), because nothing outside
+`src/` asks them: `goal_and_ran_out(name)`, the answer of `goal(name)` and
+whether its question ran out of work, which the answer does not carry;
+`conditions(promise)`, a promise's conditions resolved together; and
+`unnamable(declarations)`, which of the declared variables of the promises
+given (each under the agent that declared it) can be anything, the candidate
+search run on each condition using one, all under one lock.
 `Tracker::unnamable_variables` gathers the declarations, which needs its
-private fields, and asks this. A third, `propose(goal)`, the candidate
+private fields, and asks this. A fourth, `propose(goal)`, the candidate
 search's proposals for a name given as text, only the tests use and only
 test builds have. Nothing outside `src/resolve/` calls the search.
 

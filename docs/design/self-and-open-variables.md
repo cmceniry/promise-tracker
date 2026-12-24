@@ -627,7 +627,8 @@ command.
   the most hold. Only where that resolution's question ran out of work before
   reading the promise in full does it resolve them itself, as it did
   before: each on its own, or with `Resolved::conditions(promise)` where
-  the promise declares variables. See `self-explaining-resolution.md`.
+  the promise declares variables. A candidate search that ran out is not a
+  reason to, unless the question ran out as well. See `self-explaining-resolution.md`.
 
 Loops through a variable, as `Resolved::loops` sees them:
 

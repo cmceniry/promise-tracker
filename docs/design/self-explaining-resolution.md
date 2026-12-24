@@ -203,6 +203,21 @@ question can run out and still keep its goal, and then nothing is marked
 over the limit (`resolved-view.md`), so `validate` passing does not by
 itself mean the path was not taken.
 
+A candidate search that ran out is not a reason (#33). It sets the same mark
+with no question running out, and it runs out the same way wherever it is
+asked from. So resolving the conditions apart gets no further with it, and
+loses what the chain knows of the others: a sibling held only by way of the
+behavior the promise keeps would read as held. The Inventory therefore asks
+whether the question ran out (`Resolved::goal_and_ran_out`), and does not
+take it from the mark alone. Once the question has run out, the mark on a
+condition does not say which of the two set it, and either sends the promise
+apart.
+
+Known limit: a question can run out inside a condition that is kept all the
+same, and a kept goal is never marked. If the promise had further readings,
+they were passed over, and nothing on its offers says so. The promise is
+then judged by the readings it has, where resolved apart it might be held.
+
 **Marks.** `Marks` walks the offers, not the working agents: for each offer
 to a concrete goal, the offer's promise and `promise.match_goal(goal)` give
 what was recorded before, the promise's name as kept and its conditions
@@ -282,9 +297,10 @@ descends into nothing and so cannot run out, and is never marked.
 What the memo stores keeps its reason: it depends only on the memo's key
 (a goal's text; a gathered row's text and the parts filled in) and the
 working agents. `Loop` and `TooDeep` sit only in answers cut short, which
-are never stored, and so does `WorkLimit` (a question that ran out stores
-nothing above the refusal). `as_reached_by`, `without_unneeded_alternatives`,
-`want()` and `wants()` keep it.
+are never stored. `WorkLimit` can be stored when a candidate search set it,
+and never when a question did: a question that ran out stores nothing above
+the refusal (`resolved-view.md`). `as_reached_by`,
+`without_unneeded_alternatives`, `want()` and `wants()` keep it.
 
 **What changed in the unsatisfied report.** Before, `src/query.rs` asked
 `has_provider` and ran the candidate search again by condition name. The

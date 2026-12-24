@@ -54,8 +54,19 @@ impl<'a> Resolved<'a> {
     /// - satisfied conditions will result in an Offer
     /// - unsatisfied conditions will result in an Resolution
     pub fn goal(&self, name: &str) -> Resolution {
-        self.tracker
-            .with_state(|state| self.tracker.resolve_goal(name, state).0)
+        self.goal_and_ran_out(name).0
+    }
+
+    /// [`Resolved::goal`], and whether its question ran out of work
+    /// ([`crate::MAX_QUESTION_WORK`]), so that some promise may not have
+    /// been read in full. The answer's marks do not say that: a goal that
+    /// is kept has none, and a candidate search that ran out sets the same
+    /// one. Like the answer, it does not depend on what was asked before.
+    pub(crate) fn goal_and_ran_out(&self, name: &str) -> (Resolution, bool) {
+        self.tracker.with_state(|state| {
+            let (resolved, _) = self.tracker.resolve_goal(name, state);
+            (resolved, state.ran_out)
+        })
     }
 
     /// [`Resolved::goal`] for a want as `agent` declares it, so that the
