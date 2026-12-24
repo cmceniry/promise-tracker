@@ -571,6 +571,12 @@ impl Tracker {
                 .into_iter()
                 .map(SetProblem::OverWorkLimit),
         );
+        ret.extend(
+            resolved
+                .kept_not_in_full()
+                .into_iter()
+                .map(SetProblem::KeptNotInFull),
+        );
         ret
     }
 

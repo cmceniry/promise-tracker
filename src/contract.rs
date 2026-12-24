@@ -249,6 +249,10 @@ pub enum SetProblem {
     /// A goal not resolved in full: the work ran out, or a goal was too long
     /// to read ([`Resolved::over_work_limit`](crate::resolve::Resolved::over_work_limit)).
     OverWorkLimit(String),
+    /// A goal that is kept, though a limit stopped something under it. It is
+    /// a note ([`SetProblem::is_note`];
+    /// [`Resolved::kept_not_in_full`](crate::resolve::Resolved::kept_not_in_full)).
+    KeptNotInFull(String),
 }
 
 /// The names of a loop joined by " -> ", coming back to the first.
@@ -261,6 +265,12 @@ fn closed_chain(names: &[String]) -> String {
 }
 
 impl SetProblem {
+    /// Is this only a note: something to know, with nothing wrong and the
+    /// simulation's answer to be trusted? It does not fail `validate`.
+    pub fn is_note(&self) -> bool {
+        matches!(self, SetProblem::KeptNotInFull(_))
+    }
+
     /// The heading for `n` problems of this one's kind (`n` is at least one).
     /// No wildcard: a new kind does not compile without a heading.
     pub fn heading(&self, n: usize) -> String {
@@ -282,6 +292,10 @@ impl SetProblem {
             SetProblem::OverWorkLimit(_) => (
                 "Behavior not resolved in full",
                 "behaviors not resolved in full",
+            ),
+            SetProblem::KeptNotInFull(_) => (
+                "Behavior kept, but not looked at in full",
+                "behaviors kept, but not looked at in full",
             ),
         };
         if n == 1 {
@@ -322,6 +336,11 @@ impl fmt::Display for SetProblem {
             SetProblem::OverWorkLimit(goal) => write!(
                 f,
                 "`{}` is not resolved in full: its promises lead back to themselves, or on to ever longer names; resolution, or a search for values it needed, stopped before it finished",
+                goal
+            ),
+            SetProblem::KeptNotInFull(goal) => write!(
+                f,
+                "`{}` is kept, but not everything about it was looked at: resolution, or a search for values it needed, stopped at a limit; there may be other ways it is kept, or circular dependencies, that are not shown",
                 goal
             ),
         }
@@ -1231,10 +1250,25 @@ wants:
                 "kind: Agent\nname: g\nprovides:\n  - name: \"{{x}}\"\n    conditions: [\"{{x}}x\", \"{{x}}y\"]\nwants:\n  - name: a\n",
                 SetProblem::OverWorkLimit("a".into()),
             ),
+            (
+                "kind: Agent\nname: g\nprovides:\n  - name: \"{{x}}\"\n    conditions: [\"{{x}}x\", \"{{x}}y\"]\n---\nkind: Agent\nname: z\nprovides:\n  - name: a\n",
+                SetProblem::KeptNotInFull("a".into()),
+            ),
         ];
+        // The last alone is a note.
+        let notes: Vec<usize> = (0..cases.len()).filter(|i| cases[*i].1.is_note()).collect();
+        assert_eq!(notes, vec![cases.len() - 1]);
         for (text, expected) in cases {
             assert_eq!(load(text).problems(), vec![expected], "{}", text);
         }
+    }
+
+    #[test]
+    fn the_note_on_a_goal_that_is_kept_says_what_may_be_missing() {
+        assert_eq!(
+            SetProblem::KeptNotInFull("x".into()).to_string(),
+            "`x` is kept, but not everything about it was looked at: resolution, or a search for values it needed, stopped at a limit; there may be other ways it is kept, or circular dependencies, that are not shown"
+        );
     }
 
     #[test]
@@ -1281,6 +1315,11 @@ wants:
                 "Behavior not resolved in full",
                 "3 behaviors not resolved in full",
             ),
+            (
+                SetProblem::KeptNotInFull("a".into()),
+                "Behavior kept, but not looked at in full",
+                "3 behaviors kept, but not looked at in full",
+            ),
         ];
         for (problem, one, three) in cases {
             assert_eq!(problem.heading(1), one);
@@ -1288,7 +1327,7 @@ wants:
         }
     }
 
-    /// The list built straight from the six checks, in the order of
+    /// The list built straight from the seven checks, in the order of
     /// decision 3.
     fn check_by_check(t: &crate::Tracker) -> Vec<SetProblem> {
         let mut all = vec![];
@@ -1323,6 +1362,12 @@ wants:
                 .over_work_limit()
                 .into_iter()
                 .map(SetProblem::OverWorkLimit),
+        );
+        all.extend(
+            t.resolved()
+                .kept_not_in_full()
+                .into_iter()
+                .map(SetProblem::KeptNotInFull),
         );
         all
     }

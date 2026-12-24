@@ -39,7 +39,7 @@ working agents as written and the view, and nothing else.
 
 ## The interface
 
-`tracker.resolved()` hands out the view. Five questions are public:
+`tracker.resolved()` hands out the view. Six questions are public:
 
 | Question | Answer |
 |---|---|
@@ -48,6 +48,7 @@ working agents as written and the view, and nothing else.
 | `wants()` | every want of every working agent, each resolved once, in one stated order |
 | `loops()` | the circular dependencies resolution meets, each once (all of them unless a root ran out of work; see The work limit) |
 | `over_work_limit()` | every goal that was not resolved in full (see The work limit), sorted, each once |
+| `kept_not_in_full()` | every goal that is kept, though a limit stopped something under it (see The work limit), sorted, each once |
 
 `wants()` has one entry per working agent and distinct want text, by agent
 name, then by want text. An entry holds the agent, the want's text, its
@@ -201,8 +202,8 @@ work.
 ### What is counted
 
 One question is one goal asked from an empty stack: `goal(name)`, each want
-of `wants()`, each root of `loops()` and of `over_work_limit()`. Each has an
-allowance of its own. `conditions(promise)` is one question, with one
+of `wants()`, each root of `loops()`, and of `over_work_limit()` and
+`kept_not_in_full()`. Each has an allowance of its own. `conditions(promise)` is one question, with one
 allowance for all the promise's conditions.
 
 A question may start descents until `MAX_QUESTION_WORK` (256) of them have
@@ -261,18 +262,35 @@ is refused both times.
   is left out of equality and `Debug`, and serialized only when set.
 - A question that ran out is not stored among the settled answers, so asking
   it again costs the same 256. "An answer cut short is never stored" holds
-  as before. `wants()`, `loops()` and `over_work_limit()` keep their
-  finished lists, as before.
+  as before. `wants()`, `loops()`, `over_work_limit()` and
+  `kept_not_in_full()` keep their finished lists.
 
 `over_work_limit()` lists every working behavior and every want whose
 resolution is marked. `validate` reports each as a problem and fails. The
 unsatisfied report gives `CauseKind::WorkLimit` first for such a want, and
 does not name a goal that was refused as a cause: it was never descended.
 
-A root that ran out but is kept is not marked, so `over_work_limit()` does
-not list it and `validate` passes it. Its answer is right; the alternatives
-shown for it, and the loops met from it, may be fewer than there are, and
-nothing says so.
+A root that is kept is never marked, so `over_work_limit()` does not list it.
+`kept_not_in_full()` does (#32), when something on the way to its answer was
+not looked at because of a limit: the question ran out, a goal was too long to
+read, or a candidate search it relied on ran out. That it is kept is right; the
+alternatives shown for it, and the loops met from it, may be fewer than there
+are. `validate` prints a note for each and does not fail for it; the editor's
+strip shows them in a block of a calmer colour. The depth cap and the cap on
+readings do not count here.
+
+- A resolution remembers that a limit stopped something under it, kept or
+  not. It takes this from its conditions, from the names a gathered row
+  gathers, and from its own searches, and is stored with it, so the list is the
+  same cold or warm. It is in-process only: no part of equality, of `Debug` or
+  of the serialized form.
+- Both lists are built in one pass and kept in the memo together. No goal is
+  in both.
+- A root can be in neither list though a limit stopped something under it: one
+  that is not kept for a reason of its own, where the question itself did not
+  run out. An example is a root needing one behavior nobody promises and
+  another that is kept, though a goal under it was too long to read. That such
+  a root is not kept is certain, so it is not marked.
 
 ### A goal too long to read (#29)
 
@@ -448,7 +466,8 @@ It does not bound the partial readings' own values. Each of up to 4096 holds
 its own, so a promise with 30 shared variables that take values of nearly
 4,000 bytes can still pass 400 MB and take minutes.
 
-`validate` asks `over_work_limit()`, which resolves every root, so
+`validate` asks `over_work_limit()` and `kept_not_in_full()`, which resolve
+every root, so
 `validate` now takes as long on such a contract as `check-unsatisfied`
 does. Before #23 it resolved nothing.
 
@@ -476,9 +495,10 @@ that text appears in it twice.
 
 Each root has its own work allowance (see The work limit), and a root that
 runs out stops there. So `loops()` gives the loops met before the limit, not
-necessarily all of them. `over_work_limit()` names the roots that ran out
-and are not kept. A root that ran out but is kept is not named, so an empty
-`over_work_limit()` does not by itself mean the loops are all of them.
+necessarily all of them. `over_work_limit()` names the roots so stopped that
+are marked for it, and `kept_not_in_full()` those that are kept. A root not
+kept for a reason of its own is in neither (see What a goal that ran out looks
+like), so two empty lists do not quite mean the loops are all of them.
 
 The loops met are kept per question, not across questions. A goal that is
 not one of those roots can sit on a loop the roots never reach, and resolving
@@ -500,3 +520,4 @@ what was asked before. Only the finished report is stored.
 | #29 | a goal too long to read is refused by the descent too |
 | #30 | one guard for the three walks |
 | #82 | a condition too long to read is never built |
+| #32 | `kept_not_in_full()` |

@@ -59,9 +59,9 @@ just dev-leptos       # Run frontend dev server
   (`resolve_goal`, cycles), `readings.rs` a promise's conditions read as
   groups of readings, `search.rs` the candidate search. `tracker.resolved()`
   (`view.rs`) is the one way to ask: `goal(name)`, `want(agent, want)`,
-  `wants()`, `loops()`, `over_work_limit()`, and for the crate only
-  `goal_and_ran_out`, `conditions` and `unnamable`; `Tracker` has no
-  resolving methods of its own.
+  `wants()`, `loops()`, `over_work_limit()`, `kept_not_in_full()`, and for
+  the crate only `goal_and_ran_out`, `conditions` and `unnamable`; `Tracker`
+  has no resolving methods of its own.
   The memo (settled goals, search answers, loops) belongs to the tracker,
   is shared by clones and dropped by `rebuild`; each stored answer keeps its
   height so the depth cap gives the same answer whatever was asked first.
@@ -85,8 +85,10 @@ just dev-leptos       # Run frontend dev server
   The checks on the way into a goal, a gathered row or a search node (out of
   work, too long, loop, depth cap, memo) are in one function, `guard`
   (`descent.rs`); a new check goes there.
-  `over_work_limit()` lists the marked behaviors and wants; `loops()`
-  gives the loops met before the limit (see `docs/design/resolved-view.md`)
+  `over_work_limit()` lists the marked behaviors and wants, and
+  `kept_not_in_full()` the kept ones with something under them a limit
+  stopped (an in-process flag on `Resolution`); `loops()` gives the loops met
+  before the limit (see `docs/design/resolved-view.md`)
   `Resolution::without_unneeded_alternatives` is the one rule behind the
   "Fold: Unneeded alternatives" display option (`--fold-alternatives`): at
   every depth, a behavior that is kept loses its offers that are not kept,
@@ -123,8 +125,9 @@ just dev-leptos       # Run frontend dev server
   are skipped; a syntax error ends the reading; `check_items` runs once.
   `reported()` is what a caller shows. No filesystem access (see
   `docs/design/contract-reading.md`). `SetProblem` is a problem the loaded
-  contracts have together, of six kinds (membership cycle, dangling base,
-  non-ground want, unnamable variable, dependency loop, work limit); its
+  contracts have together, of seven kinds (membership cycle, dangling base,
+  non-ground want, unnamable variable, dependency loop, work limit, and a
+  note, `is_note()`: kept but not looked at in full); its
   `Display` is the sentence and `heading(n)` its kind's heading
 - `components/` - Domain models: `Agent`, `Behavior`, `SuperAgent`, `Item`
 
@@ -165,7 +168,8 @@ just dev-leptos       # Run frontend dev server
   cards are read again on load
 - `cycle_banner.rs`: the strip above each view reads `Tracker::problems()`:
   the two loop blocks, then a block for each other kind in the list, under
-  the core's heading (a new kind needs no edit here)
+  the core's heading (a new kind needs no edit here); a note's block is in a
+  calmer colour
 
 ### CLI (`cli/`)
 Commands: `agents`, `behavior`, `check-unsatisfied`, `provides` (alias
@@ -178,8 +182,9 @@ contracts write `warning: FILE: DETAIL` on stderr and carry on.
 `validate` also prints `Tracker::problems()`, the checks that need every
 file: membership cycles, dangling instance bases, non-ground wants, declared
 variables that can be anything, dependency loops, and goals not resolved in
-full. The CLI reads files through `contract::read` and only formats what it
-returns.
+full. A goal kept but not looked at in full is printed as `note: …` and does
+not fail the run. The CLI reads files through `contract::read` and only
+formats what it returns.
 `--mark-bound` on `provides` / `providers` / `unused` wraps substituted
 values in `<>` (see `docs/design/self-and-open-variables.md`).
 `--fold-alternatives` on `check-unsatisfied` / `simulate` / `providers` /

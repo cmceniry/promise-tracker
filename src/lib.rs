@@ -4024,7 +4024,10 @@ bindings:
         let row = &goal.get_unsatisfying_offers()[0].get_resolved_conditions()[0];
         assert!(row.is_over_work_limit());
         assert!(t.resolved().over_work_limit().is_empty());
-        assert!(t.problems().is_empty());
+        assert_eq!(
+            t.problems(),
+            vec![crate::contract::SetProblem::KeptNotInFull("goal".into())]
+        );
     }
 
     #[test]
@@ -4158,5 +4161,207 @@ provides:
                 .resolved()
                 .loops()
         );
+    }
+
+    /// What `kept_not_in_full()` names for `yaml`: asked first of all, and
+    /// again after every root and want was asked for itself, in both
+    /// orders. None of them is in `over_work_limit()`.
+    fn kept_not_in_full(yaml: &str) -> Vec<String> {
+        let load = || crate::test_contracts::load(yaml);
+        let cold = load().resolved().kept_not_in_full();
+        for backward in [false, true] {
+            let t = load();
+            let wants = t.resolved().written_wants();
+            let mut roots: Vec<String> = t.get_working_behaviors().into_iter().collect();
+            roots.extend(wants.iter().map(|w| w.want.to_string()));
+            roots.sort();
+            if backward {
+                roots.reverse();
+            }
+            for root in &roots {
+                t.resolved().goal(root);
+            }
+            t.resolved().wants();
+            t.resolved().loops();
+            assert_eq!(t.resolved().kept_not_in_full(), cold, "{}", backward);
+            // kept once asked
+            assert_eq!(t.resolved().kept_not_in_full(), cold);
+            for goal in &cold {
+                let r = t.resolved().goal(goal);
+                assert!(r.is_satisfied(), "{}", goal);
+                assert!(!r.is_over_work_limit(), "{}", goal);
+                assert!(!t.resolved().over_work_limit().contains(goal), "{}", goal);
+            }
+        }
+        cold
+    }
+
+    /// An agent that provides each of `names` outright.
+    fn outright(agent: &str, names: &[&str]) -> String {
+        let mut yaml = format!("---\nkind: Agent\nname: {}\nprovides:\n", agent);
+        for name in names {
+            yaml += &format!("  - name: \"{}\"\n", name);
+        }
+        yaml
+    }
+
+    #[test]
+    fn test_a_goal_kept_whose_question_ran_out_is_named() {
+        // `x on` leads on to ever longer names, and `z` keeps it outright.
+        // `top` is kept through it. The want `x on` is also a working
+        // behavior, and is named once. `both` runs out on its first
+        // condition, so its second is passed over and `o` makes no offer:
+        // nothing in the answer shows what was stopped.
+        let yaml = "kind: Agent
+name: g
+provides:
+  - name: \"{{n}} on\"
+    conditions: [\"{{n}}x on\", \"{{n}}y on\"]
+---
+kind: Agent
+name: o
+provides:
+  - name: top
+    conditions: [\"x on\"]
+  - name: both
+    forSome: [v]
+    conditions: [\"a on\", \"{{v}} is set\"]
+  - name: plain
+    conditions: [base]
+wants:
+  - name: top
+  - name: x on
+  - name: y on
+"
+        .to_string()
+            + &outright("z", &["x on", "base", "both"]);
+        assert_eq!(kept_not_in_full(&yaml), vec!["both", "top", "x on"]);
+        let t = crate::test_contracts::load(&yaml);
+        assert!(t
+            .resolved()
+            .goal("both")
+            .get_unsatisfying_offers()
+            .is_empty());
+        assert!(t.resolved().over_work_limit().contains(&"y on".to_string()));
+    }
+
+    #[test]
+    fn test_a_goal_kept_that_relied_on_a_search_that_ran_out_is_named() {
+        let search = crate::test_contracts::SEARCH_OUT_OF_NODES;
+        let row = r#"conditions: ["1 p {{a}}"]"#;
+        assert!(search.contains(row));
+        let with = |conditions: &str, others: &[&str]| {
+            let yaml = search.replace(row, conditions);
+            // `above` rests on `goal`, whose answer is stored.
+            format!(
+                "{}---\nkind: Agent\nname: r\nprovides:\n  - name: above\n    conditions: [goal]\n{}",
+                yaml,
+                outright("z", others)
+            )
+        };
+        let named = vec!["above", "goal"];
+
+        // The row's search ran out, and nothing in the row holds: `z` keeps
+        // the goal.
+        let yaml = with(row, &["goal"]);
+        assert_eq!(kept_not_in_full(&yaml), named);
+        let t = crate::test_contracts::load(&yaml);
+        t.resolved().goal("above");
+        assert!(t.memo().holds("goal") && t.memo().holds("above"));
+
+        // Two conditions share the variable: the group's search ran out.
+        let shared = r#"conditions: ["1 p {{a}}", "{{a}} is up"]"#;
+        assert_eq!(kept_not_in_full(&with(shared, &["goal"])), named);
+
+        // Named in full by the same search that ran out, by a variable
+        // nothing declares: the condition is left holding it.
+        let undeclared = with(row, &["goal", "1 p 5"]).replace("    forSome: [a]\n", "");
+        let t = crate::test_contracts::load(&undeclared);
+        let found = t.resolved().propose("1 p {{a}}");
+        assert!(found.names("a") && found.over_work_limit);
+        let goal = t.resolved().goal("goal");
+        let left = &goal.get_unsatisfying_offers()[0].get_resolved_conditions()[0];
+        assert!(!left.is_over_work_limit());
+        let kept = kept_not_in_full(&undeclared);
+        assert!(kept.contains(&"goal".to_string()), "{:?}", kept);
+        assert!(kept.contains(&"above".to_string()), "{:?}", kept);
+    }
+
+    #[test]
+    fn test_a_goal_kept_through_the_values_of_a_search_that_ran_out_is_named() {
+        // The search for `u p {{a}}` names 5, from `z`, and meets a goal too
+        // long to read under `ag`'s promise. With 5 filled in that goal is
+        // short enough: it is read, and nobody promises it. So everything
+        // the answer holds was resolved in full. The search was not.
+        for conditions in [r#""u p {{a}}""#, r#""u p {{a}}", "{{a}} is up""#] {
+            let yaml = format!(
+                "kind: Agent\nname: ag\nprovides:\n  - name: \"u p {{{{v}}}}\"\n    conditions: [\"{{{{v}}}} {}\"]\n\
+                 ---\nkind: Agent\nname: o\nprovides:\n  - name: goal\n    forSome: [a]\n    conditions: [{}]\n{}",
+                "x".repeat(4090),
+                conditions,
+                outright("z", &["u p 5", "5 is up"])
+            );
+            let t = crate::test_contracts::load(&yaml);
+            assert!(t.resolved().propose("u p {{a}}").over_work_limit);
+            let (goal, ran_out) = t.resolved().goal_and_ran_out("goal");
+            assert!(goal.is_satisfied() && !ran_out);
+            assert!(!serde_json::to_string(&goal)
+                .unwrap()
+                .contains("over_work_limit"));
+            assert_eq!(kept_not_in_full(&yaml), vec!["goal"], "{}", conditions);
+        }
+    }
+
+    #[test]
+    fn test_a_goal_kept_above_a_name_too_long_is_named() {
+        // The name too long is under `b is set`, which `z` keeps, so
+        // no offer of `a`'s has a marked condition. `r` comes to `b is set`
+        // by a gathered row.
+        let yaml = format!(
+            "kind: Agent\nname: g\nprovides:\n  - name: a\n    conditions: [b is set]\n  - name: b is set\n    conditions: [\"{}\"]\n\
+             \u{20} - name: r\n    forSome: [v]\n    conditions: [\"{{{{v}}}} is set\"]\n{}",
+            "x".repeat(5000),
+            outright("z", &["b is set", "c"])
+        );
+        assert_eq!(kept_not_in_full(&yaml), vec!["a", "b is set", "r"]);
+        let a = crate::test_contracts::load(&yaml).resolved().goal("a");
+        assert!(!a.get_satisfying_offers()[0].get_resolved_conditions()[0].is_over_work_limit());
+    }
+
+    #[test]
+    fn test_a_contract_resolved_in_full_names_no_goal_kept() {
+        // A loop beside an offer that keeps the goal, and a chain to the
+        // depth cap beside another: neither is one of these limits.
+        let yaml = "kind: Agent
+name: a
+provides:
+  - name: b1
+    conditions: [b2]
+  - name: b2
+    conditions: [b1]
+  - name: \"{{x}} grows\"
+    conditions: [\"{{x}}x grows\"]
+wants:
+  - name: a grows
+"
+        .to_string()
+            + &outright("z", &["b1", "a grows"]);
+        assert_eq!(kept_not_in_full(&yaml), Vec::<String>::new());
+        assert_eq!(
+            crate::test_contracts::load(&yaml).resolved().loops().len(),
+            1
+        );
+
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/kubernetes");
+        let mut kubernetes = Tracker::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|x| x == "yaml") {
+                let text = std::fs::read_to_string(path).unwrap();
+                kubernetes.add_items(crate::contract::items(&text));
+            }
+        }
+        assert!(!kubernetes.resolved().wants().is_empty());
+        assert!(kubernetes.resolved().kept_not_in_full().is_empty());
     }
 }

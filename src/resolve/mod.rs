@@ -62,6 +62,10 @@ pub struct Resolution {
     /// `Debug`, and serialized only when set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     over_work_limit: bool,
+    /// Something under it was not looked at because of a limit
+    /// ([`Resolution::is_not_in_full`]). In-process only, like `gap`.
+    #[serde(skip)]
+    not_in_full: bool,
     /// Why a goal resolution made has no offers ([`Gap`]). In-process
     /// only, like `bound`: no part of equality, of `Debug` or of the
     /// serialized form.
@@ -144,6 +148,7 @@ impl Resolution {
             bound: vec![],
             cut_short: false,
             over_work_limit: false,
+            not_in_full: false,
             gap: Reason::None,
             shortened: false,
         }
@@ -198,6 +203,22 @@ impl Resolution {
     /// long to read (`MAX_GOAL_LEN`)?
     pub fn is_over_work_limit(&self) -> bool {
         self.over_work_limit
+    }
+
+    /// This resolution, as one with something under it a limit stopped.
+    pub(super) fn with_not_in_full(mut self) -> Resolution {
+        self.not_in_full = true;
+        self
+    }
+
+    /// Was something on the way to this answer not looked at because of a
+    /// limit: the question ran out of work, a goal was too long to read, or
+    /// a candidate search it relied on ran out? Unlike the mark
+    /// ([`Resolution::is_over_work_limit`]), a goal that is kept can be so:
+    /// there may then be offers, or loops, that are not shown. The depth cap
+    /// and the cap on readings do not count.
+    pub(super) fn is_not_in_full(&self) -> bool {
+        self.not_in_full || self.over_work_limit
     }
 
     /// This resolution, marked as one where the reading cap dropped some of
@@ -527,7 +548,8 @@ impl std::fmt::Debug for Resolution {
 
 /// Equal when the name and the offers are, in any order. `bound` is left out:
 /// it only says how to draw the name, and the same goal reached two ways is
-/// the same resolution. So is the gap.
+/// the same resolution. So are the gap and whether a limit stopped
+/// something under it.
 impl PartialEq for Resolution {
     fn eq(&self, other: &Self) -> bool {
         if self.behavior_name != other.behavior_name {
@@ -631,6 +653,20 @@ mod tests_resolution {
         let folded = marked.without_unneeded_alternatives();
         assert!(folded.is_over_work_limit());
         assert!(folded.get_unsatisfying_offers()[0].get_resolved_conditions()[0].is_over_work_limit());
+    }
+
+    #[test]
+    fn test_what_a_limit_stopped_is_not_part_of_what_a_resolution_is() {
+        let plain = Resolution::new("b1").add_satisfying_offer(Offer::new("a"));
+        let stopped = plain.clone().with_not_in_full();
+        assert!(stopped.is_not_in_full() && !plain.is_not_in_full());
+        assert!(!stopped.is_over_work_limit());
+        assert_eq!(stopped, plain);
+        assert_eq!(format!("{:?}", stopped), format!("{:?}", plain));
+        assert_eq!(
+            serde_json::to_string(&stopped).unwrap(),
+            serde_json::to_string(&plain).unwrap()
+        );
     }
 
     #[test]

@@ -17,9 +17,10 @@
 //! The strip reads the one list of problems the loaded contracts have
 //! together, `Tracker::problems()`, and asks no check itself
 //! (`docs/design/contract-reading.md` decision 4). Under the two loop blocks
-//! each other kind in the list gets a block of the same weight: the core's
+//! each other kind in the list gets a block of its own: the core's
 //! heading, then the core's sentences. No kind but the loops is named here,
-//! so a kind added in the core shows with no edit.
+//! so a kind added in the core shows with no edit. A kind that is only a
+//! note (`SetProblem::is_note`) has its block in a calmer colour.
 
 use leptos::prelude::*;
 use promise_tracker::contract::SetProblem;
@@ -33,11 +34,13 @@ const SHOWN: usize = 5;
 /// Which kind of problem a sentence block lists.
 type Kind = Discriminant<SetProblem>;
 
-/// The problems of one kind: their heading, and what is listed under it.
-/// With no problems both are empty.
+/// The problems of one kind: their heading, whether they are only notes, and
+/// what is listed under it. With no problems the heading and the list are
+/// empty.
 #[derive(Clone, Debug, PartialEq)]
 struct Listed<T> {
     heading: String,
+    note: bool,
     items: Vec<T>,
 }
 
@@ -45,6 +48,7 @@ impl<T> Default for Listed<T> {
     fn default() -> Self {
         Listed {
             heading: String::new(),
+            note: false,
             items: vec![],
         }
     }
@@ -55,6 +59,7 @@ impl<T> Listed<T> {
     fn push(&mut self, problem: &SetProblem, item: T) {
         self.items.push(item);
         self.heading = problem.heading(self.items.len());
+        self.note = problem.is_note();
     }
 }
 
@@ -180,15 +185,30 @@ fn SentenceList(#[prop(into)] sentences: Signal<Vec<String>>) -> impl IntoView {
     }
 }
 
+/// The colour of a block: a note is not an alert that the simulation's
+/// answer cannot be trusted.
+fn colour(note: bool) -> &'static str {
+    if note {
+        "alert-info"
+    } else {
+        "alert-danger"
+    }
+}
+
 /// The block of one kind that lists the core's sentences: a heading, then
 /// the sentences.
 #[component]
 fn SentenceBlock(kind: Kind, blocks: Memo<Blocks>) -> impl IntoView {
     let listed = Memo::new(move |_| blocks.with(|b| b.sentences(kind)));
     let sentences = Memo::new(move |_| listed.with(|l| l.items.clone()));
+    // Read once: a kind is a note or it is not.
+    let class = format!(
+        "alert {} py-2 px-2 mb-2",
+        colour(listed.with_untracked(|l| l.note))
+    );
 
     view! {
-        <div class="alert alert-danger py-2 px-2 mb-2" role="alert" style="font-size: 0.85em;">
+        <div class=class role="alert" style="font-size: 0.85em;">
             <div style="font-weight: bold;">{move || listed.with(|l| l.heading.clone())}</div>
             <SentenceList sentences=sentences />
         </div>
@@ -237,10 +257,11 @@ pub fn CycleBanner(
         }
     });
 
-    // Every block is an alert of the same weight. They differ in what is
-    // wrong and so in what fixes it, not in how much it matters: either way
-    // the simulation's answer cannot be trusted, and none is something to
-    // proceed past. The headings are what tell them apart.
+    // Every block but a note's is an alert of the same weight. They differ in
+    // what is wrong and so in what fixes it, not in how much it matters:
+    // either way the simulation's answer cannot be trusted, and none is
+    // something to proceed past. The headings are what tell them apart. A
+    // note says only what may not be shown: the answer stands.
     view! {
         // Membership first, because it is the one that explains agents being
         // absent rather than merely unsatisfied.
@@ -351,9 +372,11 @@ mod tests {
             SetProblem::DependencyLoop(s(&["b1", "b2"])),
             SetProblem::OverWorkLimit("g-a".into()),
             SetProblem::OverWorkLimit("g-b".into()),
+            SetProblem::KeptNotInFull("k".into()),
         ];
         let listed = |heading: &str, at: &[usize]| Listed {
             heading: heading.to_string(),
+            note: false,
             items: at.iter().map(|&i| problems[i].to_string()).collect(),
         };
         assert_eq!(
@@ -361,10 +384,12 @@ mod tests {
             Blocks {
                 membership: Listed {
                     heading: "2 sets of collectives contain each other".into(),
+                    note: false,
                     items: vec![s(&["sa1", "sa2"]), s(&["sa3"])],
                 },
                 dependency: Listed {
                     heading: "Circular dependency".into(),
+                    note: false,
                     items: vec![s(&["b1", "b2"])],
                 },
                 others: vec![
@@ -384,10 +409,18 @@ mod tests {
                         discriminant(&problems[7]),
                         listed("2 behaviors not resolved in full", &[7, 8]),
                     ),
+                    (
+                        discriminant(&problems[9]),
+                        Listed {
+                            note: true,
+                            ..listed("Behavior kept, but not looked at in full", &[9])
+                        },
+                    ),
                 ],
             }
         );
         assert_eq!(Blocks::of(&[]), Blocks::default());
+        assert_ne!(colour(true), colour(false));
     }
 
     #[test]
@@ -409,6 +442,7 @@ mod tests {
                 blocks.sentences(discriminant(problem)),
                 Listed {
                     heading: problem.heading(1),
+                    note: false,
                     items: vec![problem.to_string()],
                 }
             );

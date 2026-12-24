@@ -76,8 +76,8 @@ impl crate::Tracker {
     ///
     /// The one place the lock is taken. Nothing called from `question` may
     /// call an entry point (the view's `goal`, `goal_and_ran_out`, `want`,
-    /// `loops`, `over_work_limit`, `conditions`, `unnamable`, `propose` or
-    /// `wants`), or it would wait on itself.
+    /// `loops`, `over_work_limit`, `kept_not_in_full`, `conditions`,
+    /// `unnamable`, `propose` or `wants`), or it would wait on itself.
     /// Should `question` panic, the memo stays behind empty, never half
     /// written: what it holds while out is only ever whole answers, and it
     /// is put back only when the question is done. A lock poisoned by such
@@ -246,6 +246,18 @@ impl crate::Tracker {
         });
         if (searched_out || condition_marked) && !r.is_satisfied() {
             r = r.with_over_work_limit();
+        }
+        // Kept or not, a limit stopped something under it. What a question
+        // that ran out passed over is added by `finish`.
+        let mut offers = (r.get_satisfying_offers().iter()).chain(r.get_unsatisfying_offers());
+        if searched_out
+            || offers.any(|o| {
+                o.get_resolved_conditions()
+                    .iter()
+                    .any(|c| c.is_not_in_full())
+            })
+        {
+            r = r.with_not_in_full();
         }
         // No offers: nobody promises it, or every promise for it was passed
         // over once the question ran out (`finish` says so too).
@@ -468,8 +480,19 @@ pub(super) struct Memo {
     /// apart from the settled answers and never reused by a descent, since
     /// an entry also holds how its agent wrote the want.
     pub(super) wants: Option<Arc<[ResolvedWant]>>,
-    /// [`super::Resolved::over_work_limit`], once asked.
-    pub(super) over_work_limit: Option<Vec<String>>,
+    /// [`super::Resolved::over_work_limit`] and
+    /// [`super::Resolved::kept_not_in_full`], once either is asked.
+    pub(super) not_in_full: Option<NotInFull>,
+}
+
+/// The working behaviors and wants a limit stopped something under, each
+/// list sorted, each once. No goal is in both.
+#[derive(Clone)]
+pub(super) struct NotInFull {
+    /// Those not kept, and marked for it.
+    pub(super) over_work_limit: Vec<String>,
+    /// Those kept all the same.
+    pub(super) kept: Vec<String>,
 }
 
 /// One stored answer, and its height: how far below itself its descent
@@ -561,12 +584,17 @@ impl DescentState {
     /// that has run out, says it was not resolved in full, and then
     /// [`leave`]. An answer that is kept is never marked. One so marked with
     /// no offers has [`Gap::WorkLimit`], whatever else was known: the mark
-    /// and the reason are set together.
+    /// and the reason are set together. Kept or not, it is not looked at in
+    /// full: what was refused is under it, and its promises may have been
+    /// passed over since.
     pub(super) fn finish(&mut self, mut r: Resolution, height: Option<usize>) -> Resolution {
-        if self.work.ran_out && !r.is_satisfied() {
-            r = r.with_over_work_limit();
-            if !has_offers(&r) {
-                r = r.with_gap(Gap::WorkLimit);
+        if self.work.ran_out {
+            r = r.with_not_in_full();
+            if !r.is_satisfied() {
+                r = r.with_over_work_limit();
+                if !has_offers(&r) {
+                    r = r.with_gap(Gap::WorkLimit);
+                }
             }
         }
         leave(

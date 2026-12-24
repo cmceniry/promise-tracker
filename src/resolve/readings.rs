@@ -71,8 +71,9 @@ pub(super) enum Unbound {
     /// promises that held for any value of them.
     Unfound(Vec<String>, Vec<HoldsForAny>),
     /// Something names a value for each of these (all its variables, in
-    /// name order): settled with its offer ([`settle_offer`]).
-    NamedInFull(Vec<String>),
+    /// name order): settled with its offer ([`settle_offer`]). And whether
+    /// the search ran out of work all the same.
+    NamedInFull(Vec<String>, bool),
     /// The search ran out of work ([`crate::MAX_QUESTION_WORK`]) with some
     /// variable not named: what it did not reach could have named it.
     OverWorkLimit,
@@ -293,7 +294,14 @@ impl crate::Tracker {
                             variables,
                             holds_for_any,
                         }),
-                        Unbound::NamedInFull(variables) => left.named_in_full(variables),
+                        Unbound::NamedInFull(variables, searched_out) => {
+                            let left = left.named_in_full(variables);
+                            if searched_out {
+                                left.with_not_in_full()
+                            } else {
+                                left
+                            }
+                        }
                         Unbound::OverWorkLimit => {
                             left.with_over_work_limit().with_gap(Gap::WorkLimit)
                         }
@@ -472,7 +480,7 @@ impl crate::Tracker {
             .cloned()
             .collect();
         if unnamed.is_empty() {
-            return Unbound::NamedInFull(variables);
+            return Unbound::NamedInFull(variables, found.over_work_limit);
         }
         if found.over_work_limit {
             return Unbound::OverWorkLimit;
@@ -711,6 +719,8 @@ impl crate::Tracker {
         // ran out, or when a name it descended is so marked (one too long to
         // read among them).
         let mut over_work_limit = searched_out;
+        // Kept or not, a limit stopped something under it.
+        let mut not_in_full = searched_out;
         // Why the first name descended has no offers, if it has none.
         let mut first_gap: Option<Option<Gap>> = None;
         for name in &names {
@@ -724,6 +734,7 @@ impl crate::Tracker {
             // was cut short, so is the row, unless another keeps it.
             gathered_cut_short |= resolved.is_cut_short();
             over_work_limit |= resolved.is_over_work_limit();
+            not_in_full |= resolved.is_not_in_full();
             let name = name.text();
             let matched = plain.spans_on(name).unwrap_or_default();
             for offer in resolved.get_satisfying_offers() {
@@ -742,6 +753,9 @@ impl crate::Tracker {
         }
         if over_work_limit && !r.is_satisfied() {
             r = r.with_over_work_limit();
+        }
+        if not_in_full {
+            r = r.with_not_in_full();
         }
         if !has_offers(&r) {
             let marked = r.is_over_work_limit();
@@ -799,7 +813,7 @@ impl crate::Tracker {
             // depth cap is not checked step by step. It is kept so the row
             // still says which variables it could not fill, as a condition
             // named in full does.
-            Unbound::NamedInFull(variables) => Gap::Unfound {
+            Unbound::NamedInFull(variables, _) => Gap::Unfound {
                 variables,
                 holds_for_any: vec![],
             },
@@ -1120,7 +1134,7 @@ mod fuzz_named_in_full {
                     let p = Condition::fill(&Pattern::parse_lossy(&text), &Bindings::new());
                     let mut memo = Memo::default();
                     match t.named_or_not(&p, &mut memo) {
-                        Unbound::NamedInFull(_) => {
+                        Unbound::NamedInFull(..) => {
                             Some(t.gathered_names(&p, &mut memo).0.is_empty())
                         }
                         _ => None,
@@ -1172,7 +1186,7 @@ mod fuzz_named_in_full {
                     let (mut named, mut unfound) = (0, 0);
                     for c in reading {
                         match c {
-                            ConditionGoal::Unbound(_, Unbound::NamedInFull(_)) => named += 1,
+                            ConditionGoal::Unbound(_, Unbound::NamedInFull(..)) => named += 1,
                             ConditionGoal::Unbound(_, Unbound::Unfound(..)) => unfound += 1,
                             _ => {}
                         }

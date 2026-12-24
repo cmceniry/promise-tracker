@@ -130,7 +130,7 @@ They change neither stdout nor the exit code. `schema` reads no contract.
 
 ### 3. The problems a set of contracts has together
 
-One list in the core holds six kinds, in this order:
+One list in the core holds seven kinds, in this order:
 
 | Kind | Asked of | `cli validate` before |
 |---|---|---|
@@ -140,8 +140,9 @@ One list in the core holds six kinds, in this order:
 | a `forSome` variable that can be anything | `Tracker::unnamable_variables` | reported |
 | a circular dependency | `resolved().loops()` | not reported |
 | a goal not resolved in full | `resolved().over_work_limit()` | reported |
+| a goal kept, but not looked at in full | `resolved().kept_not_in_full()` | not reported |
 
-The list is `Tracker::problems()`. It asks the six checks in the order of
+The list is `Tracker::problems()`. It asks the seven checks in the order of
 the table, and keeps each check's own order. Each entry is a `SetProblem`,
 whose `Display` is the sentence and whose `heading(n)` is the heading for `n`
 problems of its kind:
@@ -155,9 +156,11 @@ pub enum SetProblem {
     UnnamableVariable(UnnamableVariable),
     DependencyLoop(Vec<String>),
     OverWorkLimit(String),
+    KeptNotInFull(String),
 }
 
 impl SetProblem {
+    pub fn is_note(&self) -> bool;
     pub fn heading(&self, n: usize) -> String;
 }
 
@@ -173,8 +176,14 @@ the strip (decision 4) shows a block for whatever kinds the list holds. Only
 the two loop kinds are named by a caller, the strip, which writes their
 explanations and chains.
 
-Issue #4 lists four; the last was added by #23, and the fifth is decided
-here.
+Issue #4 lists four; the sixth was added by #23, the last by #32, and the
+fifth is decided here.
+
+**The last kind is a note** (`is_note()`, true for it alone). The goal is kept
+and the simulation's answer stands; only other ways it is kept, or loops, may
+not be shown (`resolved-view.md`, The work limit). `cli validate` prints it on
+stderr as `note: SENTENCE` and does not count it, so a contract with nothing
+else passes.
 
 **A dependency loop is a validation problem.** `cli validate` prints a line
 for each loop and exits 1, where it used to pass. The editor already showed
@@ -200,7 +209,9 @@ In the strip above the views that holds the two loop blocks today. Those two
 blocks keep their headings and explanations. Each other kind in the list
 gets a red block of the same weight: its heading, then the core's sentences,
 five shown and "and N more" after that. The strip reads the core's list,
-asks no check itself and names no kind but the two loops.
+asks no check itself and names no kind but the two loops. A block of notes
+(`is_note()`) is the exception to the red: it is drawn in a calmer colour,
+since the simulation's answer can be trusted.
 
 ### 5. What the server does with them
 
@@ -320,7 +331,7 @@ name is now drawn and listed, under the name the reader gives it (`5`,
 `null`). The documents after a duplicate key are listed, and drawn when the
 card is valid.
 
-The strip's four new blocks (decision 4) have counted headings, as the loop
+The strip's other blocks (decision 4) have counted headings, as the loop
 blocks do, in the order of `problems()`. The core gives every heading
 (decision 3):
 
@@ -330,6 +341,7 @@ blocks do, in the order of `problems()`. The core gives every heading
 | `NonGroundWant` | Want names no one behavior | N wants name no one behavior |
 | `UnnamableVariable` | Variable can be anything | N variables can be anything |
 | `OverWorkLimit` | Behavior not resolved in full | N behaviors not resolved in full |
+| `KeptNotInFull` | Behavior kept, but not looked at in full | N behaviors kept, but not looked at in full |
 
 The two loop blocks keep their headings, explanations and chains, and the
 "Mark: Bound values" option on the dependency chains.

@@ -30,7 +30,8 @@ pub fn command(parameters: &Parameters) {
 /// Read `paths` in the order given and say what is in them: a `Found:` line
 /// per item on `out`, and a line per problem on `err`, each written as it is
 /// found. Stops at the first file that does not read, having written what
-/// came before it. The number of problems is the answer.
+/// came before it. The number of problems is the answer. A note
+/// (`SetProblem::is_note`) is written as `note: SENTENCE` and not counted.
 fn validate(
     paths: &[String],
     out: &mut impl Write,
@@ -56,8 +57,14 @@ fn validate(
     // These need every file in play, so they wait until all of them are in: a
     // base may perfectly well live in a different document than its instance.
     for problem in tracker.problems() {
-        problems += 1;
-        writeln!(err, "{}", problem).unwrap_or_else(|e| panic!("failed printing to stderr: {}", e));
+        let note = if problem.is_note() {
+            "note: "
+        } else {
+            problems += 1;
+            ""
+        };
+        writeln!(err, "{}{}", note, problem)
+            .unwrap_or_else(|e| panic!("failed printing to stderr: {}", e));
     }
 
     Ok(problems)
@@ -145,6 +152,40 @@ provides:
         assert_eq!(found, Ok(1));
         assert_eq!(out, "Found: Agent/p\n");
         assert_eq!(err, format!("{}\n", loop_line()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `x on` leads on to ever longer names, and someone keeps it outright.
+    const KEPT_NOT_IN_FULL: &str = "kind: Agent
+name: g
+provides:
+  - name: \"{{n}} on\"
+    conditions: [\"{{n}}x on\", \"{{n}}y on\"]
+---
+kind: Agent
+name: z
+provides:
+  - name: x on
+";
+
+    #[test]
+    fn a_note_is_written_and_is_not_a_problem() {
+        let note = format!("note: {}\n", SetProblem::KeptNotInFull("x on".to_string()));
+        let (dir, paths) = files("note", &[("a.yaml", KEPT_NOT_IN_FULL)]);
+        let (found, out, err) = run(&paths);
+        assert_eq!(found, Ok(0));
+        assert_eq!(out, "Found: Agent/g\nFound: Agent/z\n");
+        assert_eq!(err, note);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Beside a problem, only the problem counts.
+        let (dir, paths) = files(
+            "note-and-loop",
+            &[("a.yaml", KEPT_NOT_IN_FULL), ("b.yaml", LOOP)],
+        );
+        let (found, _, err) = run(&paths);
+        assert_eq!(found, Ok(1));
+        assert_eq!(err, format!("{}\n{}", loop_line(), note));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

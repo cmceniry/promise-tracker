@@ -1,5 +1,5 @@
 use super::condition::Condition;
-use super::descent::DescentState;
+use super::descent::{DescentState, NotInFull};
 use super::readings::as_reached_by;
 #[cfg(test)]
 use super::search::Proposals;
@@ -111,7 +111,9 @@ impl<'a> Resolved<'a> {
     /// to read (`MAX_GOAL_LEN`) is looked at, so these are the loops met
     /// before the limit, not necessarily all of them.
     /// [`Resolved::over_work_limit`] names the roots so stopped that are
-    /// not kept; one that is kept is not named anywhere.
+    /// marked for it, and [`Resolved::kept_not_in_full`] those that are
+    /// kept. A root not kept for a reason of its own is in neither, though a
+    /// limit stopped something under it.
     pub fn loops(&self) -> Vec<Vec<String>> {
         let tracker = self.tracker;
         let mut roots: Vec<String> = tracker.get_working_behaviors().into_iter().collect();
@@ -142,19 +144,41 @@ impl<'a> Resolved<'a> {
     /// it. The finished list is kept in the memo, and so is the wants list
     /// it reads ([`Resolved::wants`]).
     pub fn over_work_limit(&self) -> Vec<String> {
+        self.not_in_full().over_work_limit
+    }
+
+    /// Every goal that is kept, though not everything about it was looked
+    /// at: each working behavior and each want, asked as
+    /// [`Resolved::over_work_limit`] asks them, where the question ran out
+    /// of work, a goal was too long to read, or a candidate search relied on
+    /// ran out. That it is kept is certain; there may be offers and loops
+    /// that are not shown. Sorted, each once, and none of them in
+    /// `over_work_limit()`.
+    pub fn kept_not_in_full(&self) -> Vec<String> {
+        self.not_in_full().kept
+    }
+
+    /// Both lists, built in one pass and kept in the memo.
+    fn not_in_full(&self) -> NotInFull {
         let tracker = self.tracker;
         let mut roots: Vec<String> = tracker.get_working_behaviors().into_iter().collect();
         roots.sort();
 
         tracker.with_state(|state| {
-            if let Some(known) = &state.memo.over_work_limit {
+            if let Some(known) = &state.memo.not_in_full {
                 return known.clone();
             }
             let mut over: BTreeSet<String> = BTreeSet::new();
-            for root in roots {
-                if tracker.resolve_goal(&root, state).0.is_over_work_limit() {
-                    over.insert(root);
+            let mut kept: BTreeSet<String> = BTreeSet::new();
+            let mut sort = |goal: &str, r: &Resolution| {
+                if r.is_over_work_limit() {
+                    over.insert(goal.to_string());
+                } else if r.is_satisfied() && r.is_not_in_full() {
+                    kept.insert(goal.to_string());
                 }
+            };
+            for root in roots {
+                sort(&root, &tracker.resolve_goal(&root, state).0);
             }
             let wants = match &state.memo.wants {
                 Some(known) => known.clone(),
@@ -165,15 +189,16 @@ impl<'a> Resolved<'a> {
                 }
             };
             for want in wants.iter() {
-                if want.resolution().is_over_work_limit() {
-                    over.insert(want.want().to_string());
-                }
+                sort(want.want(), want.resolution());
             }
             // The loops met on the way belong to this question, not to
             // `loops()`: they are not kept.
-            let over: Vec<String> = over.into_iter().collect();
-            state.memo.over_work_limit = Some(over.clone());
-            over
+            let found = NotInFull {
+                over_work_limit: over.into_iter().collect(),
+                kept: kept.into_iter().collect(),
+            };
+            state.memo.not_in_full = Some(found.clone());
+            found
         })
     }
 
