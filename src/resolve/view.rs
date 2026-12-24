@@ -1,10 +1,11 @@
+use super::condition::Condition;
 use super::descent::DescentState;
 use super::readings::as_reached_by;
 #[cfg(test)]
 use super::search::Proposals;
 use super::search::{HoldsForAny, UnnamableVariable};
 use super::Resolution;
-use crate::components::{Behavior, Pattern};
+use crate::components::{Behavior, Bindings, Pattern};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -186,10 +187,10 @@ impl<'a> Resolved<'a> {
     /// resolution reads them.
     pub(crate) fn conditions(&self, promise: &Behavior) -> Vec<Vec<Resolution>> {
         let tracker = self.tracker;
-        let patterns = promise.get_condition_patterns();
+        let goal = Bindings::new();
         tracker.with_state(|state| {
-            let readings = tracker.readings(promise, patterns, &mut state.memo);
-            tracker.resolve_readings(readings, patterns.len(), state).0
+            let readings = tracker.readings(promise, &goal, &mut state.memo);
+            tracker.resolve_readings(&readings, state).0
         })
     }
 
@@ -203,7 +204,7 @@ impl<'a> Resolved<'a> {
     /// [`Resolved::unnamable`].
     #[cfg(test)]
     pub(crate) fn propose(&self, goal: &str) -> Proposals {
-        let goal = Pattern::parse_lossy(goal);
+        let goal = Condition::fill(&Pattern::parse_lossy(goal), &Bindings::new());
         self.tracker
             .with_state(|state| self.tracker.search(&goal, &mut state.memo))
     }
@@ -235,7 +236,8 @@ impl<'a> Resolved<'a> {
                         }
                         // Each search is a question of its own: an empty
                         // stack, the memo shared, as a separate asking has.
-                        let found = tracker.search(condition, &mut state.memo);
+                        let condition = Condition::fill(condition, &Bindings::new());
+                        let found = tracker.search(&condition, &mut state.memo);
                         named |= found.names(variable);
                         searched_out |= found.over_work_limit;
                         for holder in found.holding_for_any(variable) {

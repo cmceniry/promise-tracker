@@ -33,7 +33,7 @@
 //! ([`crate::trace::Trail::labels`]).
 
 use crate::components::{mark_spans, merge_spans, Behavior, Pattern};
-use crate::resolve::{Resolution, Spans};
+use crate::resolve::{is_too_long, Resolution, Spans};
 use crate::Tracker;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -278,6 +278,10 @@ impl Marks {
                 self.add_made(agent, written.source(), name, kept.bound());
             }
             for condition in promise.get_condition_patterns() {
+                // One too long to read is not built, here either.
+                if is_too_long(condition, &bindings) {
+                    continue;
+                }
                 let condition = condition.substitute(&bindings);
                 self.add_need(agent, condition.source(), condition.bound());
                 self.add_condition(agent, name, condition.source(), condition.bound());
@@ -929,5 +933,30 @@ provides:
             m.condition("grower", &far, &format!("{}x", far)),
             format!("<{}>x", far)
         );
+    }
+
+    #[test]
+    fn a_condition_too_long_to_read_is_left_out() {
+        let value = "x".repeat(3000);
+        let go = format!("go {}", value);
+        let t = tracker(&format!(
+            r#"
+kind: Agent
+name: a
+provides:
+- name: "go {{{{w}}}}"
+  conditions: ["{{{{w}}}}-{{{{w}}}}", "{{{{w}}}} is up"]
+wants:
+- name: {go}
+"#
+        ));
+        let m = Marks::new(&t);
+        let long = format!("{}-{}", value, value);
+        assert_eq!(m.condition("a", &go, &long), long);
+        assert_eq!(
+            m.condition("a", &go, &format!("{} is up", value)),
+            format!("<{}> is up", value)
+        );
+        assert!(m.need.keys().all(|(_, name)| name.len() < 4096));
     }
 }

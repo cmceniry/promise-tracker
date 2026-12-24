@@ -78,7 +78,10 @@ just dev-leptos       # Run frontend dev server
   same rule; a goal not kept that relied on a search that ran out is marked
   too. Both walks refuse, first, a goal over 4096 bytes (`MAX_GOAL_LEN`,
   variables renamed): it is marked, not stored, counts as one of the 256,
-  and its siblings are still resolved.
+  and its siblings are still resolved. `Condition::fill` (`condition.rs`) is
+  the one step by which resolution puts values into a condition; one too
+  long is never built, only a short name (`… (N bytes)`) that the answer
+  shows and that names no behavior.
   The checks on the way into a goal, a gathered row or a search node (out of
   work, too long, loop, depth cap, memo) are in one function, `guard`
   (`descent.rs`); a new check goes there.

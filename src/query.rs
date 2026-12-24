@@ -732,9 +732,10 @@ impl Index {
 
 /// Every behavior a resolution names, down through its conditions. A goal is
 /// resolved the same way wherever it is reached, so one seen already is not
-/// walked again.
+/// walked again. The short name of a condition too long to read names no
+/// behavior.
 fn collect_names(resolution: &Resolution, out: &mut BTreeSet<String>) {
-    if !out.insert(resolution.get_behavior_name().to_string()) {
+    if resolution.has_short_name() || !out.insert(resolution.get_behavior_name().to_string()) {
         return;
     }
     for offer in resolution
@@ -2526,6 +2527,23 @@ provides:
         assert!(!ran_out);
         let provides = agent_provides(&t, "a", PLAIN).unwrap().provides;
         assert_eq!(provides[0].conditions, vec![cond("c", true)]);
+    }
+
+    #[test]
+    fn the_short_name_of_a_condition_too_long_is_not_needed() {
+        // `go-x...` needs a name of 6,001 bytes with no space in it. Its
+        // short name has one, and would match u's pattern.
+        let go = format!("go-{}", "x".repeat(3000));
+        let t = tracker(vec![
+            agent("a", vec![bc("go-{{w}}", &["{{w}}-{{w}}"])], &[&go]),
+            agent("u", vec![b("{{p}} {{q}}")], &[]),
+        ]);
+        let want = t.resolved().goal(&go);
+        let refused = &want.get_unsatisfying_offers()[0].get_resolved_conditions()[0];
+        assert!(refused.get_behavior_name().ends_with("… (6001 bytes)"));
+        let rows = unused(&t, PLAIN);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].behavior, "{{p}} {{q}}");
     }
 
     #[test]

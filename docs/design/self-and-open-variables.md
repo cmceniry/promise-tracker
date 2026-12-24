@@ -430,7 +430,9 @@ The cap:
   still open written alike. It does not depend on condition order or on
   what a variable is called, so renaming one, as folding does on a clash,
   changes nothing. (Values only break ties between readings that read the
-  same, and so make the same offer.)
+  same, and so make the same offer.) The one exception is readings that
+  differ only past the first 4097 bytes of conditions too long to read: they
+  are taken in the order of their values, by variable name (#82).
 - The offers one promise makes are combinations of one reading per group,
   at most 256. The promise is kept exactly when every group has a reading
   that holds. When there are more combinations than that, the ones shown
@@ -516,18 +518,17 @@ command.
   the CLI's "parameterized promises are not considered" note are gone.
 - `src/resolve/`: `resolve_goal` (`descent.rs`), which also records the
   loops `Resolved::loops` reports as it meets them, reads a
-  promise's conditions through `Tracker::readings(promise, conditions)`
+  promise's conditions through `Tracker::readings(promise, goal)`
   (`readings.rs`, as are `resolve_readings`, `resolve_gathered` and
   `candidate_values`; the candidate search, `Tracker::search`, is in
-  `search.rs`), which is
-  `declared_readings`: the shared variables are
+  `search.rs`): the shared variables are
   those two or more conditions use, and they tie conditions into groups
   (union-find), each with its own readings. `candidate_values` pools what
   every condition mentioning a missing variable proposes
   (`Tracker::search`), extends partial readings until complete and drops
   the ones that cannot be. It explores nearest-to-complete first, then by
   its conditions' text with the values filled in (sorted, open variables
-  written alike, `unnamed_text`), taking each reading's proposals in that
+  written alike, `pieces` in `condition.rs`), taking each reading's proposals in that
   order, so the outcome under the cap is the same in any condition order and
   under any variable names; complete readings count towards
   `MAX_CONDITION_READINGS`, partial ones towards a cap 16 times that.

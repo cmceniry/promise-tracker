@@ -117,19 +117,23 @@ impl crate::Tracker {
     /// its own ([`MAX_QUESTION_WORK`]), whatever `state` answered before.
     pub(super) fn resolve_goal(&self, goal: &str, state: &mut DescentState) -> (Resolution, bool) {
         state.work = Work::of_question();
-        let (r, height) = self.descend(goal, state);
+        let (r, height) = self.descend(goal, goal.len(), state);
         (r, height.is_some())
     }
 
     /// [`Tracker::resolve_goal`], with how far below the goal its descent
     /// went in place of whether it stands on its own: `None` when it was
     /// cut short, else its height ([`Stored`]).
+    ///
+    /// `len` is the goal's length. For a condition too long to read, `goal`
+    /// is only a short name for it ([`Condition`](super::condition::Condition)).
     pub(super) fn descend(
         &self,
         goal: &str,
+        len: usize,
         state: &mut DescentState,
     ) -> (Resolution, Option<usize>) {
-        match state.enter(goal, goal.len()) {
+        match state.enter(goal, len) {
             Entry::OutOfWork | Entry::TooLong => return (refused(goal), None),
             // A promise that depends on itself, however far around, keeps
             // nothing.
@@ -197,14 +201,9 @@ impl crate::Tracker {
                     // resolve conditions, with whatever the goal bound
                     // substituted into them — once for every reading, where
                     // a value one condition finds is shared with the others
-                    let conditions: Vec<Pattern> = behavior
-                        .get_condition_patterns()
-                        .iter()
-                        .map(|c| c.substitute(&bindings))
-                        .collect();
-                    let readings = self.readings(behavior, &conditions, &mut state.memo);
+                    let readings = self.readings(behavior, &bindings, &mut state.memo);
                     let (combinations, below, cut_short, out) =
-                        self.resolve_readings(readings, conditions.len(), state);
+                        self.resolve_readings(&readings, state);
                     height = deepest(height, below);
                     promise_cut_short |= cut_short;
                     searched_out |= out;
@@ -308,7 +307,7 @@ pub(super) struct DescentState {
 ///
 /// The two are counted alike but for a goal too long to read
 /// ([`MAX_GOAL_LEN`]). It costs a question one of its work and does not end
-/// it: the answer keeps the long name, and one question may not hold any
+/// it: the answer keeps a name for it, and one question may not hold any
 /// number of those. A search's answer keeps no name, so there it counts
 /// nothing, and the search says it ran out.
 #[derive(Default)]
@@ -1782,8 +1781,11 @@ provides:
         assert!(!ran_out, "a length refusal does not end the question");
         let ends = gaps(&goal);
         assert_eq!(ends.len(), 1);
+        // Shown by its start and its length.
         let (name, gap, marked) = &ends[0];
-        assert!(name.len() > MAX_GOAL_LEN && name.len() < 4 * MAX_GOAL_LEN);
+        assert!(name.starts_with("2 q 2 q 2 q 2"), "{}", name);
+        assert!(name.ends_with(" bytes)"), "{}", name);
+        assert!(name.len() < 100);
         assert_eq!((gap, marked), (&Some(Gap::WorkLimit), &true));
 
         // Named by `validate`, and the want's first cause.
@@ -1925,6 +1927,188 @@ provides:
                 assert_eq!(top.is_over_work_limit(), extra == 1);
             }
         }
+    }
+
+    /// Every name in the answer, once for each place it is in.
+    fn names(r: &Resolution) -> Vec<&str> {
+        let mut out = vec![r.get_behavior_name()];
+        let satisfying = r.get_satisfying_offers().iter();
+        for offer in satisfying.chain(r.get_unsatisfying_offers()) {
+            for condition in offer.get_resolved_conditions() {
+                out.extend(names(condition));
+            }
+        }
+        out
+    }
+
+    /// Agent `a`, promising `go {{w}}` when `conditions` hold for some
+    /// `declared`, and agent `u`, promising each of `ups` for u00, u01, ...
+    fn many_values(conditions: Vec<String>, declared: &[&str], ups: &[&str], n: usize) -> Tracker {
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("a").with_provides(vec![Behavior::build("go {{w}}")
+                .with_for_some(declared.iter().map(|v| v.to_string()).collect())
+                .with_conditions(conditions)]),
+        );
+        let up = |i: usize| {
+            ups.iter()
+                .map(move |up| Behavior::build(&format!("u{:02} {}", i, up)))
+        };
+        t.add_agent(Agent::build("u").with_provides((0..n).flat_map(up).collect()));
+        t
+    }
+
+    /// `n` conditions, each `{{w}}` five times over and then `end`.
+    fn long_conditions(n: usize, end: &str) -> Vec<String> {
+        let long = vec!["{{w}}"; 5].join("-");
+        (0..n).map(|i| format!("n{} {}{}", i, long, end)).collect()
+    }
+
+    #[test]
+    fn conditions_too_long_that_share_a_variable_are_never_built() {
+        // Issue #82's `tied.yaml`, smaller. Every reading fills its value
+        // into 20 conditions too long to read, and `{{q}}`, which nothing
+        // declares, is searched for in each reading.
+        let mut conditions = long_conditions(20, " {{z}}");
+        conditions.extend(["{{z}} is up", "{{z}} is ok", "{{z}} for {{q}}"].map(String::from));
+        let t = many_values(conditions, &["z"], &["is up", "is ok"], 64);
+        let goal = format!("go {}", "x".repeat(4000));
+        let mut state = resolve::DescentState::default();
+        let (go, _) = t.resolve_goal(&goal, &mut state);
+        assert!(go.is_over_work_limit());
+        assert!(state.work.ran_out);
+        // 20 refused in each reading: the question runs out in the 13th.
+        assert_eq!(go.get_unsatisfying_offers().len(), 13);
+        let refused = &go.get_unsatisfying_offers()[1].get_resolved_conditions()[0];
+        let shown = format!("n0 {}… (20011 bytes)", "x".repeat(61));
+        assert_eq!(refused.get_behavior_name(), shown);
+        assert_eq!(refused.get_bound(), &[(3, 64)]);
+        assert_eq!(refused.gap(), Some(&Gap::WorkLimit));
+        assert!(names(&go).iter().all(|n| n.len() <= MAX_GOAL_LEN));
+        assert!(names(&go).iter().map(|n| n.len()).sum::<usize>() < 40_000);
+
+        // The readings after that are never built, so nothing is searched
+        // for them.
+        let searched = |z: &str| {
+            state
+                .memo
+                .searched
+                .contains_key(&format!("{} for {{{{_0}}}}\u{0}0-3", z))
+        };
+        assert!(searched("u12"));
+        assert!(!searched("u13"));
+
+        // The same once everything else is stored.
+        t.resolved().over_work_limit();
+        let warm = t.resolved().goal(&goal);
+        assert_eq!(warm, go);
+        assert_eq!(gaps(&warm), gaps(&go));
+    }
+
+    #[test]
+    fn conditions_too_long_beside_a_variable_are_short_in_every_offer() {
+        // Issue #82's `beside.yaml`, smaller: an offer for each value, each
+        // with the long conditions beside it.
+        let mut conditions = long_conditions(20, "");
+        conditions.extend(["{{z}} is up", "{{z}} is ok"].map(String::from));
+        let t = many_values(conditions, &["z"], &["is up", "is ok"], 64);
+        let (go, ran_out) = t
+            .resolved()
+            .goal_and_ran_out(&format!("go {}", "x".repeat(4000)));
+        assert!(go.is_over_work_limit());
+        assert!(!ran_out);
+        assert_eq!(go.get_unsatisfying_offers().len(), 64);
+        assert!(names(&go).iter().all(|n| n.len() <= MAX_GOAL_LEN));
+        assert!(names(&go).iter().map(|n| n.len()).sum::<usize>() < 64 * 20 * 100);
+    }
+
+    #[test]
+    fn a_chain_with_a_condition_too_long_at_every_level_holds_none_of_them() {
+        // Down to the depth cap, every level under way at once.
+        let long = vec!["{{w}}"; 50].join("-");
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("go {{w}}").with_conditions(vec![long, String::from("go {{w}}a")]),
+        ]));
+        let (go, ran_out) = t
+            .resolved()
+            .goal_and_ran_out(&format!("go {}", "x".repeat(4000)));
+        assert!(go.is_over_work_limit());
+        assert!(!ran_out);
+        let names = names(&go);
+        assert_eq!(names.len(), 1 + 2 * super::MAX_RESOLVE_DEPTH);
+        assert!(names.iter().all(|n| n.len() <= MAX_GOAL_LEN));
+        let goals = (super::MAX_RESOLVE_DEPTH + 1) * MAX_GOAL_LEN;
+        assert!(names.iter().map(|n| n.len()).sum::<usize>() < goals + 100 * names.len());
+    }
+
+    #[test]
+    fn readings_of_conditions_just_under_the_limit_are_taken_in_order() {
+        // 289 pairs of values for two variables, so as many readings of
+        // conditions of nearly 4,000 bytes. 256 are kept, by their text.
+        let mut conditions: Vec<String> = (0..3)
+            .map(|i| format!("n{} {{{{w}}}} {{{{b}}}} {{{{a}}}}", i))
+            .collect();
+        conditions.push(String::from("{{a}} with {{b}}"));
+        let pairs: Vec<String> = (0..17).map(|i| format!("with u{:02}", i)).collect();
+        let pairs: Vec<&str> = pairs.iter().map(String::as_str).collect();
+        let t = many_values(conditions, &["a", "b"], &pairs, 17);
+        let go = t.resolved().goal(&format!("go {}", "x".repeat(3980)));
+        assert!(go.is_cut_short());
+        assert!(!go.is_over_work_limit());
+        let offers = go.get_unsatisfying_offers();
+        assert_eq!(offers.len(), 256);
+        for (i, offer) in offers.iter().enumerate() {
+            let first = offer.get_resolved_conditions()[0].get_behavior_name();
+            // `{{b}}` comes first in the text.
+            let values = format!(" u{:02} u{:02}", i / 17, i % 17);
+            assert!(first.ends_with(&values), "{} {}", i, &first[3980..]);
+        }
+    }
+
+    #[test]
+    fn each_name_too_long_a_row_could_have_counts_as_work() {
+        // Two names of 6,007 bytes that differ only at the end of `x`, and
+        // so are shown alike.
+        let value = |end: &str| format!("{}{}", "x".repeat(3000), end);
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("top")
+                .with_for_some(vec!["x".into()])
+                .with_conditions(vec!["{{x}} and {{x}}".into()]),
+            Behavior::build("{{y}} and {{y}}").with_conditions(vec!["{{y}} is up".into()]),
+            Behavior::build(&format!("{} is up", value("1"))),
+            Behavior::build(&format!("{} is up", value("2"))),
+        ]));
+        let mut state = resolve::DescentState::default();
+        let (top, _) = t.resolve_goal("top", &mut state);
+        let row = &top.get_unsatisfying_offers()[0].get_resolved_conditions()[0];
+        assert_eq!(row.gap(), Some(&Gap::WorkLimit));
+        assert!(top.is_over_work_limit());
+        // The two names, the row and the goal.
+        assert_eq!(state.work.count, 4);
+    }
+
+    #[test]
+    fn a_behavior_named_like_a_short_name_is_not_taken_for_one() {
+        // The second name is the short name of the first, which is found
+        // first and is too long to read. The second is kept all the same.
+        let long = format!("q is {}", "z".repeat(5000));
+        let named = format!("q is {}… (5005 bytes)", "z".repeat(59));
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![Behavior::build("top")
+            .with_for_some(vec!["x".into(), "y".into()])
+            .with_conditions(vec!["{{x}} is {{y}}".into()])]));
+        t.add_agent(
+            Agent::build("u").with_provides(vec![Behavior::build(&long), Behavior::build(&named)]),
+        );
+        let top = t.resolved().goal("top");
+        assert!(top.is_satisfied());
+        let row = &top.get_satisfying_offers()[0].get_resolved_conditions()[0];
+        assert_eq!(
+            row.get_satisfying_offers()[0].get_behavior(),
+            Some(&named[..])
+        );
     }
 }
 

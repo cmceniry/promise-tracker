@@ -1,5 +1,6 @@
+use super::condition::Condition;
 use super::descent::{below, guard, leave, Entry, InProgress, Memo, Work};
-use crate::components::{Bindings, Pattern};
+use crate::components::Bindings;
 use std::collections::BTreeMap;
 
 /// What the candidate search proposes for the variables of one goal
@@ -128,7 +129,7 @@ impl crate::Tracker {
     /// ([`Proposals::over_work_limit`]). A goal longer than
     /// `MAX_GOAL_LEN` is refused the same way. The count is the same
     /// whatever the memo held before, so the answer is too.
-    pub(super) fn search(&self, goal: &Pattern, memo: &mut Memo) -> Proposals {
+    pub(super) fn search(&self, goal: &Condition, memo: &mut Memo) -> Proposals {
         let mut work = Work::of_search();
         let (mut found, _) = self.search_from(goal, &mut vec![], memo, &mut work);
         found.over_work_limit = work.ran_out;
@@ -147,12 +148,12 @@ impl crate::Tracker {
     /// too ([`leave`]).
     fn search_from(
         &self,
-        goal: &Pattern,
+        goal: &Condition,
         stack: &mut Vec<InProgress>,
         memo: &mut Memo,
         work: &mut Work,
     ) -> (Proposals, Option<usize>) {
-        let (canonical, renaming) = goal.canonical();
+        let (canonical, renaming) = goal.pattern().canonical();
         let back: BTreeMap<String, String> = renaming
             .into_iter()
             .map(|(written, renamed)| (renamed, written))
@@ -160,7 +161,7 @@ impl crate::Tracker {
         // Text and spans: the wording rule reads what was filled in, so the
         // same text with other parts filled in is another question.
         let key = canonical.key();
-        match guard(&key, canonical.source().len(), stack, work, &memo.searched) {
+        match guard(&key, goal.len(), stack, work, &memo.searched) {
             Entry::OutOfWork | Entry::TooLong | Entry::Loop(_) | Entry::TooDeep => {
                 return (Proposals::default(), None)
             }
@@ -184,12 +185,12 @@ impl crate::Tracker {
                         continue;
                     }
                     let known = unifier.right_values();
-                    let conditions: Vec<Pattern> = promise
+                    let conditions: Vec<Condition> = promise
                         .get_condition_patterns()
                         .iter()
-                        .map(|c| c.substitute(&known))
+                        .map(|c| Condition::fill(c, &known))
                         .collect();
-                    let mentions = |c: &Pattern, v: &str| c.vars().contains(v);
+                    let mentions = |c: &Condition, v: &str| c.vars().contains(v);
                     for (ours, theirs) in &aligned {
                         if !conditions.iter().any(|c| mentions(c, theirs)) {
                             found.push_any(HoldsForAny {
@@ -199,7 +200,7 @@ impl crate::Tracker {
                             });
                         }
                     }
-                    let asking: Vec<&Pattern> = conditions
+                    let asking: Vec<&Condition> = conditions
                         .iter()
                         .filter(|c| aligned.iter().any(|(_, theirs)| mentions(c, theirs)))
                         .collect();
@@ -241,9 +242,14 @@ impl crate::Tracker {
 
 #[cfg(test)]
 mod tests {
-    use crate::components::{Agent, Behavior, Pattern};
+    use crate::components::{Agent, Behavior, Bindings, Pattern};
+    use crate::resolve::condition::Condition;
     use crate::resolve::descent::{Memo, Work, MAX_GOAL_LEN, MAX_QUESTION_WORK, MAX_RESOLVE_DEPTH};
     use crate::Tracker;
+
+    fn searched(goal: &str) -> Condition {
+        Condition::fill(&Pattern::parse_lossy(goal), &Bindings::new())
+    }
 
     /// `{{w}} p {{v}}` with `conditions`, as agent `ag`.
     fn self_matching(conditions: &[&str]) -> Tracker {
@@ -283,11 +289,14 @@ mod tests {
         // it.
         let mut memo = Memo::default();
         let mut work = Work::of_search();
-        let goal = Pattern::parse_lossy("1 p {{a}}");
+        let goal = searched("1 p {{a}}");
         t.search_from(&goal, &mut vec![], &mut memo, &mut work);
         assert!(work.ran_out);
         assert!(work.count <= MAX_QUESTION_WORK + MAX_RESOLVE_DEPTH);
-        assert!(memo.searched.get(&goal.canonical().0.key()).is_none());
+        assert!(memo
+            .searched
+            .get(&goal.pattern().canonical().0.key())
+            .is_none());
     }
 
     #[test]
@@ -325,7 +334,7 @@ mod tests {
         // One node a level, a character longer each time, none stored.
         let t = self_matching(&["{{v}} p {{w}}a", "{{v}}c p {{w}}"]);
         let mut work = Work::of_search();
-        let goal = Pattern::parse_lossy("1 p {{a}}");
+        let goal = searched("1 p {{a}}");
         t.search_from(&goal, &mut vec![], &mut Memo::default(), &mut work);
         assert!(!work.ran_out);
         assert_eq!(work.count, MAX_RESOLVE_DEPTH);
@@ -339,7 +348,7 @@ mod tests {
         // goal longer than the limit, long before the depth cap.
         let t = self_matching(&["{{v}}1 p {{w}}", "{{v}} p {{w}} q {{w}}"]);
         let mut work = Work::of_search();
-        let goal = Pattern::parse_lossy("1 p {{a}}");
+        let goal = searched("1 p {{a}}");
         t.search_from(&goal, &mut vec![], &mut Memo::default(), &mut work);
         assert!(work.ran_out);
         assert!(work.count < MAX_QUESTION_WORK);

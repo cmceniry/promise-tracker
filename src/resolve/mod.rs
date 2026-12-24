@@ -3,13 +3,16 @@ use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+mod condition;
 mod descent;
 mod readings;
 mod search;
 mod view;
 
-// The tracker holds the memo, and its membership check rotates loops the
+// The marks leave out the conditions resolution does not build. The tracker
+// holds the memo, and its membership check rotates loops the
 // way the descent does; the rest of the engine stays inside `resolve`.
+pub(crate) use condition::is_too_long;
 pub(crate) use descent::{rotate_to_first, SharedMemo};
 // For the tests that drive the descent by hand (`descent.rs`).
 #[cfg(test)]
@@ -64,6 +67,10 @@ pub struct Resolution {
     /// serialized form.
     #[serde(skip)]
     gap: Reason,
+    /// The name is only a short one, for a condition too long to read.
+    /// In-process only, like `gap`.
+    #[serde(skip)]
+    shortened: bool,
 }
 
 /// Why a goal has no offers, as resolution found it. Read through
@@ -138,7 +145,20 @@ impl Resolution {
             cut_short: false,
             over_work_limit: false,
             gap: Reason::None,
+            shortened: false,
         }
+    }
+
+    /// This condition, too long to read, under a short name.
+    pub(super) fn with_short_name(mut self) -> Resolution {
+        self.shortened = true;
+        self
+    }
+
+    /// Is the name only a short one, for a condition too long to read
+    /// (`MAX_GOAL_LEN`)? It then names no behavior.
+    pub(crate) fn has_short_name(&self) -> bool {
+        self.shortened
     }
 
     /// Why this goal has no offers. `None` when it has offers, was built by

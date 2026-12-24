@@ -294,7 +294,7 @@ for `1 p 2`, took 7.6 GB in five seconds. It is now refused at once.
 - It does not end the question. The conditions beside the one refused are
   still resolved, and a goal something else keeps is kept, and not marked.
 - It counts as one of the question's 256, though it is never descended. The
-  answer holds the long name, and without this a contract of a few kilobytes
+  answer holds a name for it, and without this a contract of a few kilobytes
   could have a question refuse tens of thousands of them.
 - A goal refused is not stored, and nor is anything above it. So every descent
   above it counts too, and a promise whose conditions branch into ever new
@@ -304,6 +304,29 @@ for `1 p 2`, took 7.6 GB in five seconds. It is now refused at once.
   the unsatisfied report name the want.
 
 The check is written once, in the guard all the walks call (see One guard).
+
+A condition too long to read is never built (#82). `Condition::fill`
+(`condition.rs`) is the one step by which resolution puts values into a
+condition: from the goal, from a reading's values, and in the candidate
+search. It first adds up the condition's literal text and the values, counting
+nothing for the variables still open. Over the limit by those alone, no value
+can bring it back under. Then only a short name is made, its first 64 bytes
+and its length (`n0 xxxx… (80022 bytes)`), and the variables it still holds
+are noted. It goes to the guard with its real length, so it costs and is
+marked as before.
+
+- The answer shows the short name. A goal or want asked for by name keeps its
+  own.
+- A condition that only its open variables bring over the limit is built, and
+  the guard refuses it.
+- A short name names no behavior. Resolution never takes it for a real name,
+  and the Inventory does not count it as one that is needed. So a pattern that
+  only such a condition would have used is listed as unused. The Overview and
+  the Trace know a behavior by its text, so there a behavior really named so
+  would be drawn as the same one.
+- The marks for "Mark: Bound values" leave out a condition too long to read,
+  by the same measure. Where the Inventory still writes one out in full, it is
+  not marked.
 
 ### One guard (#30)
 
@@ -405,11 +428,25 @@ deep (each of 24 goals needing the next twice) has an answer of millions of
 nodes, and building it takes as long as it did before the limit. That is a
 different cause from the one in #23, and it is not addressed here.
 
-Nor does it bound the text held for one promise. Reading a promise puts the
-values found into every condition before any length is checked, and an offer
-is made per reading, each with its own copy of the conditions beside it. A
-promise with tens of long conditions beside a variable with 256 values can
-still take more than a gigabyte. Found in #29, and not addressed there.
+The text held for one promise is bounded another way (#82). It has at most
+256 readings, each with its conditions, and the name of each condition is at
+most 4096 bytes and the variables it still holds. So one goal's answer holds,
+for each promise, at most the readings, times the conditions, times 4096
+bytes, apart from what lies below them. Three things keep to that:
+
+- A condition too long to read is never built (see A goal too long to read).
+- A reading is held as its values. Up to 4096 partial ones are put in order by
+  comparing their conditions as filled in, piece by piece. The texts are only
+  copied where they come to 4096 bytes or less all together. Only the first
+  4097 bytes of each are compared: as much as tells a condition that can be
+  read from any other. Two too long to read that are the same that far are
+  equal, and the conditions beside them decide.
+- A reading's goals are built when it is resolved. Once the question has run
+  out, the rest are never built.
+
+It does not bound the partial readings' own values. Each of up to 4096 holds
+its own, so a promise with 30 shared variables that take values of nearly
+4,000 bytes can still pass 400 MB and take minutes.
 
 `validate` asks `over_work_limit()`, which resolves every root, so
 `validate` now takes as long on such a contract as `check-unsatisfied`
@@ -462,3 +499,4 @@ what was asked before. Only the finished report is stored.
 | #28 | the candidate search's own allowance |
 | #29 | a goal too long to read is refused by the descent too |
 | #30 | one guard for the three walks |
+| #82 | a condition too long to read is never built |
