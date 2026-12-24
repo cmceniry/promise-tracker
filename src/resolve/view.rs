@@ -65,7 +65,7 @@ impl<'a> Resolved<'a> {
     pub(crate) fn goal_and_ran_out(&self, name: &str) -> (Resolution, bool) {
         self.tracker.with_state(|state| {
             let (resolved, _) = self.tracker.resolve_goal(name, state);
-            (resolved, state.ran_out)
+            (resolved, state.work.ran_out)
         })
     }
 

@@ -1,6 +1,6 @@
 # The resolved view
 
-**Status**: Implemented, in issues #6 to #10, #22, #23 and #28
+**Status**: Implemented, in issues #6 to #10, #22, #23 and #28 to #30
 **Date**: 2026-11-28
 
 ## Goal
@@ -128,7 +128,8 @@ Considered and dropped:
 - The candidate search's answers, by canonical text and spans. The search
   stays its own walk: it is two-sided, asks about patterns, not ground goals,
   and returns proposals, not offers. It shares the memo's home, lifetime and
-  rules, and the depth cap; it does not share the descent.
+  rules, and the guard with its limits (see One guard); it does not share the
+  descent.
 - The loops, once asked for: the finished answer, not a running list. A loop
   met while answering some other question is not kept (see Loops).
 - Every want resolved, once asked for (#9).
@@ -302,8 +303,34 @@ for `1 p 2`, took 7.6 GB in five seconds. It is now refused at once.
 - The mark carries up to the want as a search's does. `over_work_limit()` and
   the unsatisfied report name the want.
 
-The check is written at each of the walks. Whether the guards become one is
-#30.
+The check is written once, in the guard all the walks call (see One guard).
+
+### One guard (#30)
+
+There are three walks: a goal's descent, a gathered row's, and the candidate
+search. Until #30 each had its own copy of the checks on the way in, and a
+check added to one was missed in another: #28 and #29 were both that.
+
+Now one function, `guard` in `descent.rs`, holds the checks and their order:
+out of work, too long, loop, depth cap, memo. Each walk calls it first, with
+its own key, the length of its text, its stack, its work and its store of
+settled answers. The guard says which check stopped the walk, or gives the
+settled answer, or says the goal is open. The walk only decides what its
+answer looks like for each. So a new check is added in one place.
+
+The way out is one function too (`leave`): an answer that stands on its own
+is stored under its height, and any other counts as work.
+
+A question's work and a search's are one type (`Work`), with one difference. A
+goal too long costs a question one of its work and does not end it. It makes a
+search say it ran out, and counts nothing.
+
+One table of cases is run against the guard, with the order pinned by cases
+where two checks apply at once.
+
+Considered and dropped: three guards, with the table run against all three. A
+check added to one walk would then fail a test in the others, but it would
+still be written three times.
 
 ### The candidate search's allowance (#28)
 
@@ -433,3 +460,5 @@ what was asked before. Only the finished report is stored.
 | #22 | callers move to the view; `Tracker`'s six methods go |
 | #23 | the work limit, and `over_work_limit()` |
 | #28 | the candidate search's own allowance |
+| #29 | a goal too long to read is refused by the descent too |
+| #30 | one guard for the three walks |

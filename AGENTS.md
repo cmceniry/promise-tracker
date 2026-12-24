@@ -79,6 +79,9 @@ just dev-leptos       # Run frontend dev server
   too. Both walks refuse, first, a goal over 4096 bytes (`MAX_GOAL_LEN`,
   variables renamed): it is marked, not stored, counts as one of the 256,
   and its siblings are still resolved.
+  The checks on the way into a goal, a gathered row or a search node (out of
+  work, too long, loop, depth cap, memo) are in one function, `guard`
+  (`descent.rs`); a new check goes there.
   `over_work_limit()` lists the marked behaviors and wants; `loops()`
   gives the loops met before the limit (see `docs/design/resolved-view.md`)
   `Resolution::without_unneeded_alternatives` is the one rule behind the

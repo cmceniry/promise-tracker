@@ -116,8 +116,7 @@ impl crate::Tracker {
     /// This is where a question starts: the goal gets a work allowance of
     /// its own ([`MAX_QUESTION_WORK`]), whatever `state` answered before.
     pub(super) fn resolve_goal(&self, goal: &str, state: &mut DescentState) -> (Resolution, bool) {
-        state.work = 0;
-        state.ran_out = false;
+        state.work = Work::of_question();
         let (r, height) = self.descend(goal, state);
         (r, height.is_some())
     }
@@ -130,33 +129,27 @@ impl crate::Tracker {
         goal: &str,
         state: &mut DescentState,
     ) -> (Resolution, Option<usize>) {
-        // Out of work, or too long to read: refused, before anything else is
-        // looked at. Before the memo above all, so that a question runs out
-        // at the same place whatever the memo already holds.
-        if state.refuses() || state.is_too_long(goal.len()) {
-            return (refused(goal), None);
-        }
-        // A promise that depends on itself, however far around, keeps nothing.
-        if state.closes_loop(goal) {
-            return (Resolution::new(goal).with_gap(Gap::Loop), None);
-        }
-        let depth = state.in_progress.len();
-        if depth >= MAX_RESOLVE_DEPTH {
-            // Not descended. A goal nobody promises is that at any depth.
-            let promised = self.each_working_agent().any(|(_, variants)| {
-                variants
-                    .iter()
-                    .any(|v| v.provides().iter().any(|b| b.match_goal(goal).is_some()))
-            });
-            let gap = if promised {
-                Gap::TooDeep
-            } else {
-                Gap::Unpromised
-            };
-            return (Resolution::new(goal).with_gap(gap), None);
-        }
-        if let Some(known) = state.memo.settled_at(goal, depth) {
-            return (known.answer.clone(), Some(known.height));
+        match state.enter(goal, goal.len()) {
+            Entry::OutOfWork | Entry::TooLong => return (refused(goal), None),
+            // A promise that depends on itself, however far around, keeps
+            // nothing.
+            Entry::Loop(_) => return (Resolution::new(goal).with_gap(Gap::Loop), None),
+            Entry::TooDeep => {
+                // Not descended. A goal nobody promises is that at any depth.
+                let promised = self.each_working_agent().any(|(_, variants)| {
+                    variants
+                        .iter()
+                        .any(|v| v.provides().iter().any(|b| b.match_goal(goal).is_some()))
+                });
+                let gap = if promised {
+                    Gap::TooDeep
+                } else {
+                    Gap::Unpromised
+                };
+                return (Resolution::new(goal).with_gap(gap), None);
+            }
+            Entry::Settled(known) => return (known.answer.clone(), Some(known.height)),
+            Entry::Open => {}
         }
 
         state.in_progress.push(InProgress::goal(goal));
@@ -176,7 +169,7 @@ impl crate::Tracker {
                     // Once the question has run out, nothing more is tried:
                     // no reading, no candidate search. A promise with no
                     // conditions costs nothing and still counts.
-                    if state.ran_out && !behavior.is_unconditional() {
+                    if state.work.ran_out && !behavior.is_unconditional() {
                         continue;
                     }
                     // The promise as its agent declares it, once, for every
@@ -253,7 +246,6 @@ impl crate::Tracker {
         if (searched_out || condition_marked) && !r.is_satisfied() {
             r = r.with_over_work_limit();
         }
-        state.in_progress.pop();
         // No offers: nobody promises it, or every promise for it was passed
         // over once the question ran out (`finish` says so too).
         if !has_offers(&r) {
@@ -264,17 +256,7 @@ impl crate::Tracker {
                 Gap::Unpromised
             });
         }
-        r = state.finish(r, height);
-        if let Some(height) = height {
-            state.memo.settled.insert(
-                goal.to_string(),
-                Stored {
-                    answer: r.clone(),
-                    height,
-                },
-            );
-        }
-        (r, height)
+        (state.finish(r, height), height)
     }
 }
 
@@ -317,18 +299,128 @@ pub(super) struct DescentState {
     /// Every loop met at a cycle guard, as the texts on it, each rotated to
     /// its smallest rotation ([`rotate_to_first`]), so each is held once.
     pub(super) loops: BTreeSet<Vec<String>>,
-    /// The descents finished in this question whose answer was not stored
-    /// (counted towards [`MAX_QUESTION_WORK`]), or were refused as too long.
-    pub(super) work: usize,
-    /// Some descent of this question was refused: the work ran out.
+    /// What this question has used of its allowance.
+    pub(super) work: Work,
+}
+
+/// The work one question or one candidate search has done, held against its
+/// allowance ([`MAX_QUESTION_WORK`]) by [`guard`].
+///
+/// The two are counted alike but for a goal too long to read
+/// ([`MAX_GOAL_LEN`]). It costs a question one of its work and does not end
+/// it: the answer keeps the long name, and one question may not hold any
+/// number of those. A search's answer keeps no name, so there it counts
+/// nothing, and the search says it ran out.
+#[derive(Default)]
+pub(super) struct Work {
+    /// The walks finished whose answer was not stored, and in a question
+    /// the goals refused as too long. The same whatever the memo holds:
+    /// nothing above a refusal is stored.
+    pub(super) count: usize,
+    /// A question: some descent was refused, out of work. A search: some
+    /// node was refused, out of work or too long to read.
     pub(super) ran_out: bool,
+    /// Whether this is a search's work, not a question's.
+    of_search: bool,
+}
+
+impl Work {
+    pub(super) fn of_question() -> Work {
+        Work::default()
+    }
+
+    pub(super) fn of_search() -> Work {
+        Work {
+            of_search: true,
+            ..Work::default()
+        }
+    }
+}
+
+/// What [`guard`] says of a goal, gathered row or searched goal on the way
+/// in.
+pub(super) enum Entry<'a, T> {
+    /// The allowance is used up: refused.
+    OutOfWork,
+    /// Its text is too long to read: refused.
+    TooLong,
+    /// It is already in progress, at this place on the stack.
+    Loop(usize),
+    /// The stack is at the depth cap.
+    TooDeep,
+    /// Answered before, by an answer that may stand in for this one.
+    Settled(&'a Stored<T>),
+    /// None of these: it is to be walked.
+    Open,
+}
+
+/// The way into every walk: a goal's descent, a gathered row's and a node of
+/// the candidate search. The one place its checks and their order are
+/// written; each walk only decides what its answer looks like for each
+/// [`Entry`].
+///
+/// `key` is the question asked, as `in_progress` and `settled` know it, and
+/// `len` the length of its text in bytes, its variables renamed. The two
+/// refusals come first, before the memo above all, so that a walk runs out
+/// at the same place whatever the memo already holds.
+pub(super) fn guard<'a, T>(
+    key: &str,
+    len: usize,
+    in_progress: &[InProgress],
+    work: &mut Work,
+    settled: &'a HashMap<String, Stored<T>>,
+) -> Entry<'a, T> {
+    if work.count >= MAX_QUESTION_WORK {
+        work.ran_out = true;
+        return Entry::OutOfWork;
+    }
+    if len > MAX_GOAL_LEN {
+        if work.of_search {
+            work.ran_out = true;
+        } else {
+            work.count += 1;
+        }
+        return Entry::TooLong;
+    }
+    if let Some(at) = in_progress.iter().position(|e| e.key == key) {
+        return Entry::Loop(at);
+    }
+    let depth = in_progress.len();
+    if depth >= MAX_RESOLVE_DEPTH {
+        return Entry::TooDeep;
+    }
+    match settled.get(key).filter(|s| s.reusable_at(depth)) {
+        Some(known) => Entry::Settled(known),
+        None => Entry::Open,
+    }
+}
+
+/// The way out of every walk [`guard`] found open: it is no longer in
+/// progress, and its answer is stored under its key and `height` when it
+/// stands on its own, and counts as work when it does not (no `height`).
+pub(super) fn leave<T: Clone>(
+    answer: &T,
+    height: Option<usize>,
+    in_progress: &mut Vec<InProgress>,
+    work: &mut Work,
+    settled: &mut HashMap<String, Stored<T>>,
+) {
+    let done = in_progress.pop().expect("the walk left is in progress");
+    match height {
+        Some(height) => {
+            let answer = answer.clone();
+            settled.insert(done.key, Stored { answer, height });
+        }
+        None => work.count += 1,
+    }
 }
 
 /// One goal or gathered row being resolved: the text it is shown by, and
 /// the question it is, which is what the cycle guard compares. A goal's key
 /// is its text. A gathered row's is its memo key (`gathered_key`: its text
 /// and the parts filled in, apart from every goal), so two rows that only
-/// read the same are two questions and neither stops the other.
+/// read the same are two questions and neither stops the other. A searched
+/// goal's is its renamed text and the parts filled in (`Pattern::key`).
 pub(super) struct InProgress {
     text: String,
     key: String,
@@ -342,10 +434,11 @@ impl InProgress {
         }
     }
 
-    pub(super) fn row(text: &str, key: &str) -> InProgress {
+    /// A gathered row, or a goal the candidate search is on.
+    pub(super) fn pattern(text: &str, key: String) -> InProgress {
         InProgress {
             text: text.to_string(),
-            key: key.to_string(),
+            key,
         }
     }
 }
@@ -376,14 +469,6 @@ pub(super) struct Memo {
     pub(super) wants: Option<Arc<[ResolvedWant]>>,
     /// [`super::Resolved::over_work_limit`], once asked.
     pub(super) over_work_limit: Option<Vec<String>>,
-}
-
-impl Memo {
-    /// The settled answer under `key`, if it may stand in for a descent
-    /// entered with `depth` entries on the stack ([`Stored::reusable_at`]).
-    pub(super) fn settled_at(&self, key: &str, depth: usize) -> Option<&Stored<Resolution>> {
-        self.settled.get(key).filter(|s| s.reusable_at(depth))
-    }
 }
 
 /// One stored answer, and its height: how far below itself its descent
@@ -450,65 +535,47 @@ impl std::fmt::Debug for SharedMemo {
 }
 
 impl DescentState {
-    /// The cycle guard: is the question `key` (a goal's text, a gathered
-    /// row's memo key) already in progress? If so the loop it closes is
-    /// recorded: the texts from that entry to the top of the stack.
-    pub(super) fn closes_loop(&mut self, key: &str) -> bool {
-        let Some(at) = self.in_progress.iter().position(|e| e.key == key) else {
-            return false;
-        };
-        let texts: Vec<String> = self.in_progress[at..]
-            .iter()
-            .map(|e| e.text.clone())
-            .collect();
-        self.loops.insert(rotate_to_first(&texts));
-        true
+    /// The way into a descent, of a goal or a gathered row: [`guard`], on
+    /// this question. The loop a goal in progress closes is recorded: the
+    /// texts from that entry to the top of the stack.
+    pub(super) fn enter(&mut self, key: &str, len: usize) -> Entry<'_, Resolution> {
+        let entry = guard(
+            key,
+            len,
+            &self.in_progress,
+            &mut self.work,
+            &self.memo.settled,
+        );
+        if let Entry::Loop(at) = entry {
+            let texts: Vec<String> = self.in_progress[at..]
+                .iter()
+                .map(|e| e.text.clone())
+                .collect();
+            self.loops.insert(rotate_to_first(&texts));
+        }
+        entry
     }
 
-    /// Is the question out of work? Asked on the way into a descent (a goal
-    /// or a gathered row), first; a yes is remembered (`ran_out`), and the
-    /// descent is refused.
-    pub(super) fn refuses(&mut self) -> bool {
-        if self.work >= MAX_QUESTION_WORK {
-            self.ran_out = true;
-        }
-        self.work >= MAX_QUESTION_WORK
-    }
-
-    /// Is a goal or gathered row of `len` bytes too long to read
-    /// ([`MAX_GOAL_LEN`])? Asked right after [`DescentState::refuses`]. A
-    /// yes counts as work but does not end the question: the answer keeps
-    /// the long name, and one question may not hold any number of those.
-    /// The count is the same whatever the memo holds, since nothing above a
-    /// refusal is stored.
-    pub(super) fn is_too_long(&mut self, len: usize) -> bool {
-        let too_long = len > MAX_GOAL_LEN;
-        if too_long {
-            self.work += 1;
-        }
-        too_long
-    }
-
-    /// The way out of a descent's body: one that will not be stored (no
-    /// `height`) counts as work, and an answer not kept, in a question that
-    /// has run out, says it was not resolved in full. An answer that is
-    /// kept is never marked. One so marked with no offers has
-    /// [`Gap::WorkLimit`], whatever else was known: the mark and the reason
-    /// are set together.
-    pub(super) fn finish(&mut self, r: Resolution, height: Option<usize>) -> Resolution {
-        if height.is_none() {
-            self.work += 1;
-        }
-        if self.ran_out && !r.is_satisfied() {
-            let r = r.with_over_work_limit();
-            if has_offers(&r) {
-                r
-            } else {
-                r.with_gap(Gap::WorkLimit)
+    /// The way out of a descent's body: an answer not kept, in a question
+    /// that has run out, says it was not resolved in full, and then
+    /// [`leave`]. An answer that is kept is never marked. One so marked with
+    /// no offers has [`Gap::WorkLimit`], whatever else was known: the mark
+    /// and the reason are set together.
+    pub(super) fn finish(&mut self, mut r: Resolution, height: Option<usize>) -> Resolution {
+        if self.work.ran_out && !r.is_satisfied() {
+            r = r.with_over_work_limit();
+            if !has_offers(&r) {
+                r = r.with_gap(Gap::WorkLimit);
             }
-        } else {
-            r
         }
+        leave(
+            &r,
+            height,
+            &mut self.in_progress,
+            &mut self.work,
+            &mut self.memo.settled,
+        );
+        r
     }
 
     /// The loops recorded so far, in sort order.
@@ -654,8 +721,8 @@ mod tests {
         let mut state = resolve::DescentState::default();
         let (resolved, stands_alone) = t.resolve_goal("a", &mut state);
         assert!(!stands_alone);
-        assert_eq!(state.work, super::MAX_RESOLVE_DEPTH);
-        assert!(!state.ran_out);
+        assert_eq!(state.work.count, super::MAX_RESOLVE_DEPTH);
+        assert!(!state.work.ran_out);
         assert!(!resolved.is_over_work_limit());
     }
 
@@ -671,9 +738,9 @@ mod tests {
         let mut state = resolve::DescentState::default();
         let (resolved, stands_alone) = t.resolve_goal("a", &mut state);
         assert!(!stands_alone);
-        assert!(state.ran_out);
+        assert!(state.work.ran_out);
         // Refused at the limit: only the goals under way finish after it.
-        assert!(state.work <= super::MAX_QUESTION_WORK + super::MAX_RESOLVE_DEPTH);
+        assert!(state.work.count <= super::MAX_QUESTION_WORK + super::MAX_RESOLVE_DEPTH);
         assert!(!resolved.is_satisfied());
         assert!(resolved.is_over_work_limit());
         assert!(!t.memo().holds("a"));
@@ -681,13 +748,13 @@ mod tests {
         // The next question starts with an allowance of its own.
         t.add_agent(Agent::build("plain").with_provides(vec![Behavior::build("b1")]));
         let (resolved, _) = t.resolve_goal("b1x", &mut state);
-        assert!(state.ran_out);
+        assert!(state.work.ran_out);
         assert!(resolved.is_over_work_limit());
         let (resolved, stands_alone) = t.resolve_goal("b1", &mut state);
         assert!(resolved.is_satisfied());
         assert!(!resolved.is_over_work_limit());
         // `b1` is also a name the grower answers, so it ran out all the same.
-        assert!(state.ran_out);
+        assert!(state.work.ran_out);
         assert!(!stands_alone);
     }
 
@@ -699,12 +766,12 @@ mod tests {
         let mut t = crate::test_contracts::load(crate::test_contracts::EVER_LONGER_NAMES);
         let mut state = resolve::DescentState::default();
         let (unkept, _) = t.resolve_goal("c on", &mut state);
-        assert!(state.ran_out);
+        assert!(state.work.ran_out);
         assert!(unkept.is_over_work_limit());
 
         t.add_agent(Agent::build("zlast").with_provides(vec![Behavior::build("c on")]));
         let (kept, stands_alone) = t.resolve_goal("c on", &mut state);
-        assert!(state.ran_out);
+        assert!(state.work.ran_out);
         assert!(!stands_alone);
         assert!(kept.is_satisfied());
         assert!(!kept.is_over_work_limit());
@@ -1753,8 +1820,8 @@ provides:
         let (goal, stands_alone) = t.resolve_goal("1 p 2", &mut state);
         assert!(!stands_alone);
         assert!(goal.is_over_work_limit());
-        assert!(state.ran_out);
-        assert!(state.work <= super::MAX_QUESTION_WORK + super::MAX_RESOLVE_DEPTH);
+        assert!(state.work.ran_out);
+        assert!(state.work.count <= super::MAX_QUESTION_WORK + super::MAX_RESOLVE_DEPTH);
     }
 
     #[test]
@@ -1775,7 +1842,7 @@ provides:
         let ask = |t: &Tracker| {
             let mut state = resolve::DescentState::default();
             let (top, _) = t.resolve_goal("top", &mut state);
-            (gaps(&top), state.work, state.ran_out)
+            (gaps(&top), state.work.count, state.work.ran_out)
         };
         let (ends, work, ran_out) = ask(&t);
         assert!(ran_out);
@@ -1857,6 +1924,127 @@ provides:
                 assert_eq!(row.gap(), Some(&gap), "{} {}", variable, extra);
                 assert_eq!(top.is_over_work_limit(), extra == 1);
             }
+        }
+    }
+}
+
+/// The one guard's checks and their order ([`guard`]).
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    /// What [`guard`] said, by name; a settled answer by its height.
+    #[derive(Debug, PartialEq)]
+    enum Said {
+        OutOfWork,
+        TooLong,
+        Loop(usize),
+        TooDeep,
+        Settled(usize),
+        Open,
+    }
+
+    /// One way in, for the key `k`.
+    #[derive(Clone, Copy)]
+    struct Case {
+        count: usize,
+        len: usize,
+        /// How many are in progress, and which of them is `k` itself.
+        depth: usize,
+        loop_at: Option<usize>,
+        /// The height `k` is settled at.
+        settled: Option<usize>,
+    }
+
+    const OPEN: Case = Case {
+        count: 0,
+        len: 1,
+        depth: 2,
+        loop_at: None,
+        settled: None,
+    };
+
+    /// The guard on `case`, and the work's count and `ran_out` after it.
+    fn ask(case: Case, mut work: Work) -> (Said, usize, bool) {
+        work.count = case.count;
+        let in_progress: Vec<InProgress> = (0..case.depth)
+            .map(|i| match case.loop_at {
+                Some(at) if at == i => InProgress::goal("k"),
+                _ => InProgress::goal(&format!("g{}", i)),
+            })
+            .collect();
+        let settled: HashMap<String, Stored<()>> = case
+            .settled
+            .map(|height| ("k".to_string(), Stored { answer: (), height }))
+            .into_iter()
+            .collect();
+        let said = match guard("k", case.len, &in_progress, &mut work, &settled) {
+            Entry::OutOfWork => Said::OutOfWork,
+            Entry::TooLong => Said::TooLong,
+            Entry::Loop(at) => Said::Loop(at),
+            Entry::TooDeep => Said::TooDeep,
+            Entry::Settled(known) => Said::Settled(known.height),
+            Entry::Open => Said::Open,
+        };
+        (said, work.count, work.ran_out)
+    }
+
+    #[test]
+    fn each_check_stops_a_walk_and_the_first_that_applies_is_given() {
+        let out = MAX_QUESTION_WORK;
+        let long = MAX_GOAL_LEN + 1;
+        let cap = MAX_RESOLVE_DEPTH;
+        #[rustfmt::skip]
+        let cases = [
+            // Each on its own, and just short of it.
+            ("open", OPEN, Said::Open),
+            ("out of work", Case { count: out, ..OPEN }, Said::OutOfWork),
+            ("work left", Case { count: out - 1, ..OPEN }, Said::Open),
+            ("too long", Case { len: long, ..OPEN }, Said::TooLong),
+            ("at the length", Case { len: long - 1, ..OPEN }, Said::Open),
+            ("loop", Case { loop_at: Some(1), ..OPEN }, Said::Loop(1)),
+            ("too deep", Case { depth: cap, ..OPEN }, Said::TooDeep),
+            ("at the last depth", Case { depth: cap - 1, ..OPEN }, Said::Open),
+            ("settled, fits", Case { settled: Some(cap - 3), ..OPEN }, Said::Settled(cap - 3)),
+            ("settled, does not fit", Case { settled: Some(cap - 2), ..OPEN }, Said::Open),
+            // Two at once: the order.
+            ("out of work, too long", Case { count: out, len: long, ..OPEN }, Said::OutOfWork),
+            ("out of work, loop", Case { count: out, loop_at: Some(0), ..OPEN }, Said::OutOfWork),
+            ("out of work, too deep", Case { count: out, depth: cap, ..OPEN }, Said::OutOfWork),
+            ("out of work, settled", Case { count: out, settled: Some(0), ..OPEN }, Said::OutOfWork),
+            ("too long, loop", Case { len: long, loop_at: Some(0), ..OPEN }, Said::TooLong),
+            ("too long, too deep", Case { len: long, depth: cap, ..OPEN }, Said::TooLong),
+            ("too long, settled", Case { len: long, settled: Some(0), ..OPEN }, Said::TooLong),
+            ("loop, too deep", Case { loop_at: Some(3), depth: cap, ..OPEN }, Said::Loop(3)),
+            ("loop, settled", Case { loop_at: Some(0), settled: Some(0), ..OPEN }, Said::Loop(0)),
+            ("too deep, settled", Case { depth: cap, settled: Some(0), ..OPEN }, Said::TooDeep),
+        ];
+        for (name, case, said) in cases {
+            // A question and a search differ only in what too long costs.
+            let (question, search) = match said {
+                Said::OutOfWork => ((case.count, true), (case.count, true)),
+                Said::TooLong => ((case.count + 1, false), (case.count, true)),
+                _ => ((case.count, false), (case.count, false)),
+            };
+            let expected = (said, question.0, question.1);
+            assert_eq!(ask(case, Work::of_question()), expected, "{}", name);
+            let expected = (expected.0, search.0, search.1);
+            assert_eq!(ask(case, Work::of_search()), expected, "{}", name);
+        }
+    }
+
+    #[test]
+    fn a_walk_left_is_stored_or_counted_never_both() {
+        for (height, count) in [(Some(3), 0), (None, 1)] {
+            let mut in_progress = vec![InProgress::goal("above"), InProgress::goal("k")];
+            let mut work = Work::of_question();
+            let mut settled: HashMap<String, Stored<()>> = HashMap::new();
+            leave(&(), height, &mut in_progress, &mut work, &mut settled);
+            assert_eq!(in_progress.len(), 1);
+            assert_eq!(work.count, count);
+            assert!(!work.ran_out);
+            assert_eq!(settled.get("k").map(|s| s.height), height);
+            assert_eq!(settled.len(), 1 - count);
         }
     }
 }

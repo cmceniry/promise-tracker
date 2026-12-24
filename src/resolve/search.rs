@@ -1,4 +1,4 @@
-use super::descent::{below, Memo, Stored, MAX_GOAL_LEN, MAX_QUESTION_WORK, MAX_RESOLVE_DEPTH};
+use super::descent::{below, guard, leave, Entry, InProgress, Memo, Work};
 use crate::components::{Bindings, Pattern};
 use std::collections::BTreeMap;
 
@@ -20,15 +20,6 @@ pub struct Proposals {
     /// (`MAX_GOAL_LEN`): there may be values, and promises holding
     /// for any value, that it did not reach.
     pub over_work_limit: bool,
-}
-
-/// The work one search has done: the search nodes finished without their
-/// answer being stored, and whether one was refused (out of work, or too
-/// long to read).
-#[derive(Default)]
-struct SearchWork {
-    count: usize,
-    ran_out: bool,
 }
 
 /// A promise that answers one of a goal's variables while none of its own
@@ -138,7 +129,7 @@ impl crate::Tracker {
     /// `MAX_GOAL_LEN` is refused the same way. The count is the same
     /// whatever the memo held before, so the answer is too.
     pub(super) fn search(&self, goal: &Pattern, memo: &mut Memo) -> Proposals {
-        let mut work = SearchWork::default();
+        let mut work = Work::of_search();
         let (mut found, _) = self.search_from(goal, &mut vec![], memo, &mut work);
         found.over_work_limit = work.ran_out;
         found
@@ -146,31 +137,22 @@ impl crate::Tracker {
 
     /// One node of the search, on `stack`.
     ///
-    /// Out of work, or with a goal too long to read, it is refused first:
-    /// before the cycle guard, the depth cap and the memo, as a descent is.
-    /// A goal's length is that of its text with the variables renamed
-    /// ([`Pattern::canonical`]), so the same question under other names is
-    /// the same length. Guarded like resolution: an in-progress stack of
-    /// goals with their variables renamed, so the same question under
-    /// other names is recognized, and the depth cap. A goal refused or cut
-    /// short by either guard proposes nothing, and the second return value
-    /// is `None`; otherwise it is the answer's height ([`Stored`]). Answers
-    /// not cut short are kept in `memo`, by the renamed text, and reused
-    /// under the same rule as the descent's ([`Stored::reusable_at`]), on
-    /// this stack. A node whose answer is not stored counts towards `work`
-    /// when it finishes.
+    /// Guarded as a descent is, by the same [`guard`]: the stack and the
+    /// memo hold the goal by its text with the variables renamed
+    /// ([`Pattern::canonical`]) and the parts filled in, so the same question
+    /// under other names is recognized, and has the same length. A goal the
+    /// guard refuses or cuts short proposes nothing, and the second return
+    /// value is `None`; otherwise it is the answer's height
+    /// ([`Stored`](super::descent::Stored)). The way out is the descent's
+    /// too ([`leave`]).
     fn search_from(
         &self,
         goal: &Pattern,
-        stack: &mut Vec<String>,
+        stack: &mut Vec<InProgress>,
         memo: &mut Memo,
-        work: &mut SearchWork,
+        work: &mut Work,
     ) -> (Proposals, Option<usize>) {
         let (canonical, renaming) = goal.canonical();
-        if work.count >= MAX_QUESTION_WORK || canonical.source().len() > MAX_GOAL_LEN {
-            work.ran_out = true;
-            return (Proposals::default(), None);
-        }
         let back: BTreeMap<String, String> = renaming
             .into_iter()
             .map(|(written, renamed)| (renamed, written))
@@ -178,14 +160,14 @@ impl crate::Tracker {
         // Text and spans: the wording rule reads what was filled in, so the
         // same text with other parts filled in is another question.
         let key = canonical.key();
-        if stack.contains(&key) || stack.len() >= MAX_RESOLVE_DEPTH {
-            return (Proposals::default(), None);
+        match guard(&key, canonical.source().len(), stack, work, &memo.searched) {
+            Entry::OutOfWork | Entry::TooLong | Entry::Loop(_) | Entry::TooDeep => {
+                return (Proposals::default(), None)
+            }
+            Entry::Settled(known) => return (known.answer.renamed(&back), Some(known.height)),
+            Entry::Open => {}
         }
-        let depth = stack.len();
-        if let Some(known) = memo.searched.get(&key).filter(|s| s.reusable_at(depth)) {
-            return (known.answer.renamed(&back), Some(known.height));
-        }
-        stack.push(key.clone());
+        stack.push(InProgress::pattern(canonical.source(), key));
         let mut found = Proposals::default();
         let mut height = Some(0);
 
@@ -252,28 +234,15 @@ impl crate::Tracker {
             }
         }
 
-        stack.pop();
-        match height {
-            Some(height) => {
-                memo.searched.insert(
-                    key,
-                    Stored {
-                        answer: found.clone(),
-                        height,
-                    },
-                );
-            }
-            None => work.count += 1,
-        }
+        leave(&found, height, stack, work, &mut memo.searched);
         (found.renamed(&back), height)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SearchWork;
     use crate::components::{Agent, Behavior, Pattern};
-    use crate::resolve::descent::{Memo, MAX_GOAL_LEN, MAX_QUESTION_WORK, MAX_RESOLVE_DEPTH};
+    use crate::resolve::descent::{Memo, Work, MAX_GOAL_LEN, MAX_QUESTION_WORK, MAX_RESOLVE_DEPTH};
     use crate::Tracker;
 
     /// `{{w}} p {{v}}` with `conditions`, as agent `ag`.
@@ -313,7 +282,7 @@ mod tests {
         // Refused at the allowance: only the nodes under way finish after
         // it.
         let mut memo = Memo::default();
-        let mut work = SearchWork::default();
+        let mut work = Work::of_search();
         let goal = Pattern::parse_lossy("1 p {{a}}");
         t.search_from(&goal, &mut vec![], &mut memo, &mut work);
         assert!(work.ran_out);
@@ -355,7 +324,7 @@ mod tests {
     fn a_search_chain_to_the_depth_cap_is_well_inside_its_allowance() {
         // One node a level, a character longer each time, none stored.
         let t = self_matching(&["{{v}} p {{w}}a", "{{v}}c p {{w}}"]);
-        let mut work = SearchWork::default();
+        let mut work = Work::of_search();
         let goal = Pattern::parse_lossy("1 p {{a}}");
         t.search_from(&goal, &mut vec![], &mut Memo::default(), &mut work);
         assert!(!work.ran_out);
@@ -369,7 +338,7 @@ mod tests {
         // the goal's text doubles every few levels. The search stops at a
         // goal longer than the limit, long before the depth cap.
         let t = self_matching(&["{{v}}1 p {{w}}", "{{v}} p {{w}} q {{w}}"]);
-        let mut work = SearchWork::default();
+        let mut work = Work::of_search();
         let goal = Pattern::parse_lossy("1 p {{a}}");
         t.search_from(&goal, &mut vec![], &mut Memo::default(), &mut work);
         assert!(work.ran_out);

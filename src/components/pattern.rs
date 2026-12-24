@@ -116,6 +116,11 @@ pub fn legal(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// What [`Pattern::canonical`] calls the `n`th variable it meets.
+fn canonical_name(n: usize) -> String {
+    format!("_{}", n)
+}
+
 fn render(segments: &[Segment]) -> String {
     let mut out = String::new();
     for segment in segments {
@@ -279,12 +284,29 @@ impl Pattern {
         let mut renaming: BTreeMap<String, String> = BTreeMap::new();
         for segment in &self.segments {
             if let Segment::Var(v) = segment {
-                let next = format!("_{}", renaming.len());
+                let next = canonical_name(renaming.len());
                 renaming.entry(v.clone()).or_insert(next);
             }
         }
         // What was filled in stays filled in: the wording rule reads it.
         (self.rename_vars(&renaming), renaming)
+    }
+
+    /// The length of [`Pattern::canonical`]'s text, in bytes, without
+    /// building it.
+    pub(crate) fn canonical_len(&self) -> usize {
+        let mut lens: BTreeMap<&str, usize> = BTreeMap::new();
+        self.segments
+            .iter()
+            .map(|segment| match segment {
+                Segment::Var(v) => {
+                    let next = lens.len();
+                    let len = lens.entry(v).or_insert_with(|| canonical_name(next).len());
+                    *len + "{{}}".len()
+                }
+                Segment::Literal(l) => l.len(),
+            })
+            .sum()
     }
 
     /// A key for this name that tells apart the same text with different
@@ -1654,6 +1676,27 @@ mod tests {
         assert_eq!(c.source(), "web/{{_0}} reads R1");
         assert_eq!(c.marked(), "<web>/{{_0}} reads R1");
         assert_ne!(c.key(), Pattern::parse("web/{{_0}} reads R1").unwrap().key());
+    }
+
+    #[test]
+    fn canonical_len_is_the_length_of_the_canonical_text() {
+        // Eleven variables and more: a name of two digits.
+        let many: Vec<String> = (0..12).map(|i| format!("{{{{v{}}}}}", i)).collect();
+        for text in [
+            "",
+            "plain",
+            "{{a}}",
+            "{{a_much_longer_name}} on {{b}} by {{a_much_longer_name}}",
+            &format!("{} {}", many.join(" "), many.join("/")),
+        ] {
+            let p = Pattern::parse_lossy(text);
+            assert_eq!(
+                p.canonical_len(),
+                p.canonical().0.source().len(),
+                "{}",
+                text
+            );
+        }
     }
 
     #[test]

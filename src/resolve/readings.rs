@@ -1,7 +1,4 @@
-use super::descent::{
-    below, deepest, has_offers, refused, DescentState, InProgress, Memo, Stored, MAX_GOAL_LEN,
-    MAX_RESOLVE_DEPTH,
-};
+use super::descent::{below, deepest, has_offers, refused, DescentState, Entry, InProgress, Memo};
 use super::search::HoldsForAny;
 use super::{settle_offer, Gap, Resolution};
 use crate::components::{self, Behavior, Bindings, Pattern};
@@ -112,8 +109,8 @@ impl crate::Tracker {
     /// whether a candidate search for some group's values ran out of work.
     /// Groups that read alike are ordered by what their readings came to.
     ///
-    /// Once the question has run out of work (`DescentState::ran_out`) no
-    /// further reading is resolved. A group may then have fewer readings
+    /// Once the question has run out of work (`Work::ran_out`) no further
+    /// reading is resolved. A group may then have fewer readings
     /// than it was given, or none; with none in some group, and more than
     /// one group, there is nothing to put together and no offer is made.
     pub(super) fn resolve_readings(
@@ -144,7 +141,7 @@ impl crate::Tracker {
                 // the groups after. A reading under way is finished, each
                 // condition left in it refused at once, so no reading is
                 // ever short of a condition.
-                if state.ran_out {
+                if state.work.ran_out {
                     break;
                 }
                 let (resolved, reading_height) = self.resolve_reading(reading, state);
@@ -590,35 +587,29 @@ impl crate::Tracker {
         state: &mut DescentState,
     ) -> (Resolution, Option<usize>) {
         let text = pattern.source();
-        // Out of work, or too long: refused first, as a goal is
-        // (`Tracker::descend`).
-        if state.refuses() || state.is_too_long(row_len(pattern)) {
-            return (refused(text), None);
-        }
-        // At both guards the answer is cut short. A row is stopped only by
-        // itself (its text and the parts filled in), and a row in progress
-        // has names: it is descending one of them. So it is a loop.
         let key = gathered_key(pattern);
-        if state.closes_loop(&key) {
-            return (Resolution::new(text).with_gap(Gap::Loop), None);
+        match state.enter(&key, pattern.canonical_len()) {
+            Entry::OutOfWork | Entry::TooLong => return (refused(text), None),
+            // A row is stopped only by itself (its text and the parts filled
+            // in), and a row in progress has names: it is descending one of
+            // them. So it is a loop.
+            Entry::Loop(_) => return (Resolution::new(text).with_gap(Gap::Loop), None),
+            Entry::TooDeep => {
+                // A row nothing can name says so wherever it is met: the
+                // reason is the row's own, and only a row with names is too
+                // deep. The search never runs once the question is out of
+                // work: refused above. A row whose own search ran out is
+                // marked, with that reason.
+                let r = match self.row_gap_or(pattern, &mut state.memo, Gap::TooDeep) {
+                    Gap::WorkLimit => refused(text),
+                    gap => Resolution::new(text).with_gap(gap),
+                };
+                return (r, None);
+            }
+            Entry::Settled(known) => return (known.answer.clone(), Some(known.height)),
+            Entry::Open => {}
         }
-        let depth = state.in_progress.len();
-        if depth >= MAX_RESOLVE_DEPTH {
-            // A row nothing can name says so wherever it is met: the reason
-            // is the row's own, and only a row with names is too deep. The
-            // search never runs once the question is out of work: refused
-            // above. A row whose own search ran out is marked, with that
-            // reason.
-            let r = match self.row_gap_or(pattern, &mut state.memo, Gap::TooDeep) {
-                Gap::WorkLimit => refused(text),
-                gap => Resolution::new(text).with_gap(gap),
-            };
-            return (r, None);
-        }
-        if let Some(known) = state.memo.settled_at(&key, depth) {
-            return (known.answer.clone(), Some(known.height));
-        }
-        state.in_progress.push(InProgress::row(text, &key));
+        state.in_progress.push(InProgress::pattern(text, key));
         let plain = Pattern::parse_lossy(text);
         let mut r = Resolution::new(text);
         let mut height = Some(0);
@@ -631,7 +622,7 @@ impl crate::Tracker {
         // Why the first name descended has no offers, if it has none.
         let mut first_gap: Option<Option<Gap>> = None;
         for name in &names {
-            if state.ran_out {
+            if state.work.ran_out {
                 break;
             }
             let (resolved, child) = self.descend(name, state);
@@ -673,18 +664,7 @@ impl crate::Tracker {
                 first_gap.flatten().unwrap_or(Gap::WorkLimit)
             });
         }
-        state.in_progress.pop();
-        r = state.finish(r, height);
-        if let Some(height) = height {
-            state.memo.settled.insert(
-                key,
-                Stored {
-                    answer: r.clone(),
-                    height,
-                },
-            );
-        }
-        (r, height)
+        (state.finish(r, height), height)
     }
 }
 
@@ -734,19 +714,6 @@ impl crate::Tracker {
             // a row whose search ran out is not asked here.
             Unbound::OverWorkLimit => Gap::WorkLimit,
         }
-    }
-}
-
-/// A gathered row's length, for [`DescentState::is_too_long`]: that of its
-/// text with the variables renamed, as the search measures it. Renaming never
-/// doubles a text (`{{a}}` becomes `{{_0}}`), so a row of up to half the
-/// limit is not renamed to find out, and has the length of its text.
-fn row_len(pattern: &Pattern) -> usize {
-    let written = pattern.source().len();
-    if written > MAX_GOAL_LEN / 2 {
-        pattern.canonical().0.source().len()
-    } else {
-        written
     }
 }
 
