@@ -256,7 +256,7 @@ impl Agent {
 
     pub fn merge(&mut self, other: &Agent) {
         for p in &other.provides {
-            if self.provides.contains(p) {
+            if self.provides.iter().any(|own| own.reads_as(p)) {
                 continue;
             }
             self.provides.push(p.clone());
@@ -272,11 +272,15 @@ impl Agent {
     /// Replace the conditions the agent already meets itself with whatever
     /// meeting them depends on from outside, where one promise meets each and
     /// that settles (`reduce_one`).
-    pub fn reduce(&mut self) {
+    ///
+    /// `elsewhere(condition, inside)` says whether anyone else may keep
+    /// `condition` in another way than the agent's own promise `inside` does.
+    /// Such a condition stays, so that reducing never changes what is kept.
+    pub fn reduce(&mut self, elsewhere: impl Fn(&str, &Behavior) -> bool) {
         let originals = self.provides.clone();
         let mut reduced: Vec<Behavior> = originals
             .iter()
-            .map(|b| reduce_one(b, &originals))
+            .map(|b| reduce_one(b, &originals, &elsewhere))
             .collect();
         reduced.sort();
         self.provides = reduced;
@@ -339,7 +343,11 @@ const MAX_REDUCE_STEPS: usize = 1_000;
 /// them one by one, under its own limits, and meets the loop itself. Half
 /// expanded, a promise that grows would have up to a thousand conditions, each
 /// longer than the last, and every one of them would be resolved (#31).
-fn reduce_one(behavior: &Behavior, provides: &[Behavior]) -> Behavior {
+fn reduce_one(
+    behavior: &Behavior,
+    provides: &[Behavior],
+    elsewhere: &impl Fn(&str, &Behavior) -> bool,
+) -> Behavior {
     let own = behavior.get_name().clone();
     let mut for_some: Vec<String> = behavior.get_for_some().to_vec();
     // The names already taken, worked out only once something is hoisted.
@@ -358,7 +366,7 @@ fn reduce_one(behavior: &Behavior, provides: &[Behavior]) -> Behavior {
     let mut queue: Vec<Step> = (behavior.get_condition_patterns().iter().cloned())
         .map(Step::Look)
         .collect();
-    let mut external: BTreeSet<Pattern> = BTreeSet::new();
+    let mut external: Vec<Pattern> = vec![];
     let mut steps = 0;
 
     while let Some(step) = queue.pop() {
@@ -379,10 +387,17 @@ fn reduce_one(behavior: &Behavior, provides: &[Behavior]) -> Behavior {
         if condition.source() == &own || open.contains(condition.source()) {
             return behavior.clone();
         }
-        if !seen.insert(condition.source().clone()) {
+        // One still holding a variable is the same only if the same parts of
+        // it were filled in: the wording rule goes by them.
+        let known_as = if condition.is_ground() {
+            condition.source().clone()
+        } else {
+            condition.key()
+        };
+        if !seen.insert(known_as) {
             continue;
         }
-        match internally_met(&condition, provides) {
+        match internally_met(&condition, provides, elsewhere) {
             Some((inner, declared)) => {
                 open.insert(condition.source().clone());
                 queue.push(Step::Close(condition.source().clone()));
@@ -418,18 +433,19 @@ fn reduce_one(behavior: &Behavior, provides: &[Behavior]) -> Behavior {
                 }));
             }
             None => {
-                external.insert(condition);
+                external.push(condition);
             }
         }
     }
 
+    external.sort_by_cached_key(|c| (c.clone(), c.key()));
     behavior
         .clone()
-        .with_condition_patterns(external.into_iter().collect())
+        .with_condition_patterns(external)
         .with_for_some(for_some)
 }
 
-/// If one of `provides`, and only one, covers `condition`, what that promise depends
+/// If one of `provides`, and no other that differs, covers `condition`, what that promise depends
 /// on in turn, with the condition's own values substituted through, and the
 /// variables it declares for those conditions to find.
 ///
@@ -439,18 +455,19 @@ fn reduce_one(behavior: &Behavior, provides: &[Behavior]) -> Behavior {
 fn internally_met(
     condition: &Pattern,
     provides: &[Behavior],
+    elsewhere: &impl Fn(&str, &Behavior) -> bool,
 ) -> Option<(Vec<Pattern>, Vec<String>)> {
     if !condition.is_ground() {
         return None;
     }
     // Where several promises could cover it, following one would leave out
-    // what the others need, and the loops they are on. Resolution tries them
-    // all, so it is left to that.
+    // what the others need, and the loops they are on. That is so whether they
+    // are all in here or not. Resolution tries them all, so it is left to that.
     let mut covering = provides
         .iter()
         .filter_map(|p| Some((p, p.match_goal(condition.source())?)));
     let (inner, bindings) = covering.next()?;
-    if covering.next().is_some() {
+    if covering.any(|(p, _)| !p.reads_as(inner)) || elsewhere(condition.source(), inner) {
         return None;
     }
     Some((
@@ -735,7 +752,7 @@ provides:
 ",
         )
         .unwrap();
-        a.reduce();
+        a.reduce(|_, _| false);
         assert_eq!(
             a.provides,
             vec!(
@@ -759,7 +776,7 @@ provides:
 ",
         )
         .unwrap();
-        a.reduce();
+        a.reduce(|_, _| false);
         // `b3` keeps b1, and so does `b4`.
         assert_eq!(
             a.provides,
@@ -843,7 +860,7 @@ provides:
 ",
         )
         .unwrap();
-        a.reduce();
+        a.reduce(|_, _| false);
         // `web runs` is met inside, so its conditions move up to the outer
         // promise with their variables; `node` and `kc` are taken there
         // (one by the name, one by its own `forSome`), so they are renamed.
@@ -879,7 +896,7 @@ provides:
 ",
         )
         .unwrap();
-        a.reduce();
+        a.reduce(|_, _| false);
         // `inner/{{v}}` is not ground, so it survives even though the agent
         // looks like it provides it: expanding would need matching an open
         // pattern against an open pattern.
@@ -906,7 +923,7 @@ provides:
 ",
         )
         .unwrap();
-        a.reduce();
+        a.reduce(|_, _| false);
         // The ground condition binds v = p1, and what `inner` needs in turn
         // comes out carrying that value.
         assert_eq!(
@@ -930,7 +947,7 @@ provides:
                 Behavior::build("c").with_conditions(vec!["outside".into()]),
                 Behavior::build("{{x}} up").with_conditions(vec![longer.into()]),
             ]);
-            a.reduce();
+            a.reduce(|_, _| false);
             assert_eq!(
                 a.provides[0],
                 Behavior::build("b").with_conditions(vec!["x up".into(), "c".into()])
@@ -952,7 +969,7 @@ provides:
 ",
         )
         .unwrap();
-        a.reduce();
+        a.reduce(|_, _| false);
         assert_eq!(
             a.provides,
             vec![Behavior::build("b1").with_conditions(vec![String::from("b1")])]
@@ -976,7 +993,7 @@ provides:
 ",
         )
         .unwrap();
-        a.reduce();
+        a.reduce(|_, _| false);
         assert_eq!(
             a.provides,
             vec![
@@ -1009,7 +1026,7 @@ provides:
         ];
         for promises in as_written {
             let mut a = Agent::build("sa").with_provides(provides(promises));
-            a.reduce();
+            a.reduce(|_, _| false);
             assert_eq!(a.provides, provides(promises));
         }
     }
@@ -1024,7 +1041,7 @@ provides:
             Behavior::build("c"),
             Behavior::build("d").with_conditions(vec!["far".into()]),
         ]);
-        a.reduce();
+        a.reduce(|_, _| false);
         assert_eq!(
             a.provides[0],
             Behavior::build("b").with_conditions(vec!["c".into(), "far".into()])
@@ -1054,7 +1071,7 @@ provides:
 ",
         )
         .unwrap();
-        a.reduce();
+        a.reduce(|_, _| false);
         assert_eq!(
             a.provides[0],
             Behavior::build("b1").with_conditions(vec![String::from("outside")])

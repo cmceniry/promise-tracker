@@ -539,11 +539,14 @@ and `get_instance_names` all delete. `SuperAgent` becomes
 1. index agents / superagents / instances by name
 2. suppressed = { agents contained in any superagent }
               ∪ { any base named by an instance }        # a base is a template
-3. each superagent not suppressed  -> merge members, reduce(), emit
-4. each instance                   -> resolve base (superagent bases reduce first),
-                                      substitute bindings, add own provides/wants, emit
-5. each agent not suppressed       -> emit
+3. each superagent not suppressed  -> merge members
+4. each instance                   -> resolve base, substitute bindings,
+                                      add own provides/wants
+5. each agent not suppressed       -> as it is
+6. what came of a superagent in 3 or 4 -> reduce(), knowing what all the others promise
 ```
+
+*Amended (#95).* Step 6 used to be part of 3 and 4; see §8.1.
 
 Still a single pass over a precomputed suppression set, with no topological
 sort. That is only true because of the two v1 exclusions below, and it is the
@@ -660,6 +663,27 @@ promise in the collective meets is expanded. `reduce()` used to follow the first
 of several, which could report as broken what a second one keeps, and could miss
 a loop the second one is on. Now the condition stays, and resolution tries every
 promise that meets it, as unfolded.
+
+**Folding changes what is shown, never what is kept (#95).** The promises that
+meet a condition are counted wherever they are made. One that a member meets and
+an agent outside the collective promises too stays, so that the outside one is
+tried, and shown. A promise outside that is the same declaration as the one
+inside does not count: both are kept or neither is. So copies of one collective
+are still each shown needing only what is outside them. For this to be known:
+
+- a collective is reduced once everything it stands among is assembled, and once
+  as a whole, not each nested collective by itself first;
+- a copy is reduced with its bindings filled in and its own promises added.
+  Before, a condition `x up` was taken as met by `{{v}} up`, though the copy
+  binds `v` to `y`; and one that the bindings make concrete was not reduced.
+
+`test_neither_folding_nor_reducing_changes_what_is_kept` (`src/tracker.rs`)
+holds this over random contracts. Two promises or conditions with the same text
+are one when folded only if resolution reads them alike (`Behavior::reads_as`):
+with a variable still in them, what `{{!self}}` filled in counts. The two can
+still differ where resolution stops at a limit (a chain folded away is not
+descended), where collectives contain one another (folded, nothing of them
+stands), and where an agent and a collective share a name.
 
 ### 8.2 SuperAgent tags: removed, not subsumed
 

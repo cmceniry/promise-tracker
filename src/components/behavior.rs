@@ -164,6 +164,16 @@ impl Behavior {
         self.instantiate(&crate::components::pattern::self_bindings(name))
     }
 
+    /// Equal, and read alike by resolution: a name or condition that still
+    /// holds a variable has the same parts filled in, which the wording rule
+    /// goes by. On a concrete one they are only for display.
+    pub(crate) fn reads_as(&self, other: &Behavior) -> bool {
+        let alike = |a: &Pattern, b: &Pattern| a.is_ground() || a.bound() == b.bound();
+        self == other
+            && alike(&self.name, &other.name)
+            && (self.conditions.iter().zip(&other.conditions)).all(|(a, b)| alike(a, b))
+    }
+
     /// Equal, and with the same parts of the name and of each condition
     /// filled in by a substitution. `==` compares the text alone, so an
     /// agent that writes one name outright and again through `{{!self}}`

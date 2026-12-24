@@ -37,6 +37,65 @@ pub struct Tracker {
 // - TODO - schema validation  - ContractCarder
 // - TODO ptdiagram?
 
+/// One thing that stands as a working agent, before it is reduced.
+struct Standing {
+    whole: Agent,
+    /// It is a collective, or a copy of one: what it meets itself is to be
+    /// reduced away.
+    collective: bool,
+}
+
+/// Each standing agent, the collectives among them reduced knowing what
+/// everything else promises: folding must not change what is kept, so a
+/// condition someone outside may keep another way stays for resolution.
+fn reduced(standing: &[Standing]) -> Vec<Agent> {
+    // Every promise, by the place of what makes it: those under a concrete
+    // name by that name, and the parameterized ones.
+    let mut concrete: HashMap<&str, Vec<(usize, &Behavior)>> = HashMap::new();
+    let mut open: Vec<(usize, &Behavior)> = vec![];
+    for (at, one) in standing.iter().enumerate() {
+        for promise in one.whole.provides() {
+            if promise.get_name_pattern().is_ground() {
+                let name = promise.get_name().as_str();
+                concrete.entry(name).or_default().push((at, promise));
+            } else {
+                open.push((at, promise));
+            }
+        }
+    }
+    let reduce = |(at, one): (usize, &Standing)| {
+        let mut agent = one.whole.clone();
+        if one.collective {
+            // The same promise made twice is kept by both or by neither, so
+            // only one that differs from the one inside counts.
+            agent.reduce(|condition, inside| {
+                let named = concrete.get(condition).into_iter().flatten();
+                named.chain(&open).any(|(by, p)| {
+                    *by != at
+                        && p.match_goal(condition).is_some()
+                        && !p.is_same_declaration(inside)
+                })
+            });
+        }
+        agent
+    };
+    standing.iter().enumerate().map(reduce).collect()
+}
+
+/// Working agents by name, those that share one merged.
+fn by_name(agents: Vec<Agent>) -> BTreeMap<String, Vec<Agent>> {
+    let mut ret: BTreeMap<String, Vec<Agent>> = BTreeMap::new();
+    for agent in agents {
+        match ret.get_mut(agent.get_name()) {
+            Some(variants) => variants[0].merge(&agent),
+            None => {
+                ret.insert(agent.get_name().clone(), vec![agent]);
+            }
+        }
+    }
+    ret
+}
+
 impl Tracker {
     pub fn new() -> Tracker {
         Tracker {
@@ -57,6 +116,9 @@ impl Tracker {
 
     /// Choose how a collective (SuperAgent) stands among the working agents,
     /// and rebuild if that changes anything.
+    ///
+    /// It changes what is shown, never what is kept, but for the exceptions
+    /// `docs/design/parameterized-behaviors.md` §8.1 lists.
     ///
     /// Folded (the default): the collective is one working agent with its
     /// members merged in and its internally-met conditions reduced away; the
@@ -166,6 +228,15 @@ impl Tracker {
     }
 
     pub fn rebuild(&mut self) {
+        self.working_agents = by_name(reduced(&self.standing()));
+        // What was settled is about the old working agents. A clone taken
+        // before keeps the old memo with its old agents.
+        self.memo = SharedMemo::default();
+    }
+
+    /// Everything that stands as a working agent, whole: a collective with
+    /// its members merged in, and nothing reduced yet.
+    fn standing(&self) -> Vec<Standing> {
         // An agent folded into a collective, and anything an instance is built
         // from, are templates: they describe something rather than being it, so
         // they do not stand as working agents of their own.
@@ -222,69 +293,45 @@ impl Tracker {
             templates.retain(|t| !standing.contains(t));
         }
 
-        // Collectives first, flattened: an instance built on one needs it
-        // whole before it can copy it. Unfolded, none of them stands, and an
-        // instance flattens its own base in `find_base`.
-        let collective_names: Vec<String> = if self.fold_collectives {
-            self.available_superagents
-                .iter()
-                .map(|sa| sa.get_name().clone())
-                .collect()
-        } else {
-            vec![]
-        };
-        let mut collectives: HashMap<String, Agent> = HashMap::new();
-        for name in collective_names {
-            if collectives.contains_key(&name) {
-                continue;
-            }
-            if let Some(agent) = self.flatten_collective(&name, &mut HashSet::new()) {
-                collectives.insert(name, agent);
+        // Unfolded, no collective stands, and an instance merges its own base
+        // in `find_base`.
+        let mut standing: Vec<Standing> = vec![];
+        if self.fold_collectives {
+            let names: BTreeSet<&String> = (self.available_superagents.iter())
+                .map(|sa| sa.get_name())
+                .filter(|name| !templates.contains(*name))
+                .collect();
+            for name in names {
+                if let Some(whole) = self.flatten_collective(name, &mut HashSet::new()) {
+                    standing.push(Standing {
+                        whole,
+                        collective: true,
+                    });
+                }
             }
         }
-
-        let mut new_working_agents: BTreeMap<String, Vec<Agent>> = BTreeMap::new();
-
-        for (name, collective) in &collectives {
-            if templates.contains(name) {
-                continue;
-            }
-            let e = new_working_agents
-                .entry(name.clone())
-                .or_insert(vec![collective.clone()]);
-            e[0].merge(collective);
-        }
-
         for instance in &self.available_instances {
-            let base = self.find_base(instance);
-            let instance_agent = instance.materialize(&base);
-            let e = new_working_agents
-                .entry(instance_agent.get_name().clone())
-                .or_insert(vec![instance_agent.clone()]);
-            e[0].merge(&instance_agent);
+            standing.push(Standing {
+                whole: instance.materialize(&self.find_base(instance)),
+                collective: self.collective_base(instance).is_some(),
+            });
         }
-
         for a in &self.available_agents {
-            if templates.contains(a.get_name()) {
-                continue;
+            if !templates.contains(a.get_name()) {
+                standing.push(Standing {
+                    whole: a.bind_self(),
+                    collective: false,
+                });
             }
-            let a = a.bind_self();
-            let e = new_working_agents
-                .entry(a.get_name().clone())
-                .or_insert(vec![a.clone()]);
-            e[0].merge(&a);
         }
-
-        self.working_agents = new_working_agents;
-        // What was settled is about the old working agents. A clone taken
-        // before keeps the old memo with its old agents.
-        self.memo = SharedMemo::default();
+        standing
     }
 
-    /// One collective folded into a single agent, its members merged in and
-    /// its internally-met conditions reduced away.
+    /// One collective folded into a single agent, its members merged in. Its
+    /// conditions are as its members wrote them: reducing it is left to
+    /// `rebuild`, once everything it is to stand among is known.
     ///
-    /// A member that names another collective is folded in whole first, so a
+    /// A member that names another collective is folded in whole, so a
     /// collective built from collectives promises everything its nesting
     /// reaches. `visiting` carries the collectives already being folded on the
     /// way down: one that comes back around to itself contributes nothing the
@@ -324,9 +371,6 @@ impl Tracker {
                     .for_each(|a| stub.merge(&a.bind_self())),
             }
         }
-        // reduce its behaviors to those that are not internally handled
-        stub.reduce();
-
         visiting.remove(name);
         Some(stub)
     }
@@ -836,6 +880,242 @@ impl Tracker {
 mod tests {
     use super::*;
     use crate::promise_graph;
+
+    #[test]
+    fn test_a_condition_met_inside_and_outside_is_kept_either_way() {
+        // #95. `a` can keep `c` only with `out`, which nobody promises; `z`
+        // keeps it outright.
+        let contract = |around: &dyn Fn(&mut Tracker)| {
+            let mut t = Tracker::new();
+            t.add_agent(Agent::build("a").with_provides(vec![
+                Behavior::build("b1").with_conditions(vec!["c".into()]),
+                Behavior::build("c").with_conditions(vec!["out".into()]),
+            ]));
+            t.add_agent(Agent::build("z").with_provides(vec![Behavior::build("c")]));
+            around(&mut t);
+            t
+        };
+        let collective = |name: &str, agents: &[&str]| {
+            let new = SuperAgent::new(name.to_string());
+            agents.iter().fold(new, |sa, a| sa.with_agent(a))
+        };
+        for mut t in [
+            contract(&|t| t.add_superagent(collective("s", &["a"]))),
+            // `z` in a collective of its own, or around the one `a` is in.
+            contract(&|t| {
+                t.add_superagent(collective("s", &["a"]));
+                t.add_superagent(collective("other", &["z"]));
+            }),
+            contract(&|t| {
+                t.add_superagent(collective("inner", &["a"]));
+                t.add_superagent(collective("s", &["inner", "z"]));
+            }),
+            // A copy of the collective, and a copy that keeps `c` itself.
+            contract(&|t| {
+                t.add_superagent(collective("s", &["a"]));
+                t.add_instance(Instance::new("s1", "SuperAgent/s"));
+            }),
+            contract(&|t| {
+                t.add_superagent(collective("s", &["a"]));
+                t.add_superagent(collective("unused", &["z"]));
+                t.add_instance(Instance::new("u1", "SuperAgent/unused"));
+                t.add_instance(
+                    Instance::new("s1", "SuperAgent/s").with_provides(vec![Behavior::build("c")]),
+                );
+            }),
+        ] {
+            for fold in [true, false] {
+                t.set_fold_collectives(fold);
+                assert!(t.resolved().goal("b1").is_satisfied());
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_promise_made_alike_elsewhere_is_still_folded_in() {
+        // Two copies of one collective: what one keeps the other does, so
+        // each is still shown needing only what is outside.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("b").with_conditions(vec!["c".into()]),
+            Behavior::build("c").with_conditions(vec!["out".into()]),
+        ]));
+        t.add_superagent(SuperAgent::new("s".into()).with_agent("a"));
+        t.add_instance(Instance::new("s1", "SuperAgent/s"));
+        t.add_instance(Instance::new("s2", "SuperAgent/s"));
+        for name in ["s1", "s2"] {
+            assert_eq!(
+                t.get_agent_promises(name).unwrap()[0],
+                Behavior::build("b").with_conditions(vec!["out".into()])
+            );
+        }
+    }
+
+    #[test]
+    fn test_folding_keeps_apart_what_only_reads_the_same() {
+        // `a/{{x}} up`, written out and through `{{!self}}`: the wording rule
+        // lets only one of them take `a` from `{{n}}/web up`. In one promise,
+        // and in one promise each of two members.
+        let needing = |conditions: &[&str]| {
+            Behavior::build("p")
+                .with_for_some(vec!["x".into()])
+                .with_conditions(conditions.iter().map(|c| c.to_string()).collect())
+        };
+        let (own, plain) = ("{{!self}}/{{x}} up", "a/{{x}} up");
+        let one: Vec<(&str, Behavior)> = vec![("a", needing(&[own, plain]))];
+        let two = vec![("b", needing(&[plain])), ("a", needing(&[own]))];
+        for members in [one, two] {
+            let mut t = Tracker::new();
+            let mut s = SuperAgent::new("s".into());
+            for (name, promise) in members {
+                t.add_agent(Agent::build(name).with_provides(vec![promise]));
+                s = s.with_agent(name);
+            }
+            t.add_superagent(s);
+            t.add_agent(Agent::build("z").with_provides(vec![Behavior::build("{{n}}/web up")]));
+            assert!(t.resolved().goal("p").is_satisfied());
+            t.set_fold_collectives(false);
+            assert!(t.resolved().goal("p").is_satisfied());
+        }
+    }
+
+    #[test]
+    fn test_a_copy_is_reduced_with_its_bindings_filled_in() {
+        // `s` meets `x up` by `{{v}} up`. The copy promises `y up` only, so
+        // `b` needs `x up` from outside it, and nobody promises that; what it
+        // needs of `y up` it meets itself.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("b").with_conditions(vec!["x up".into()]),
+            Behavior::build("c/{{v}}").with_conditions(vec!["{{v}} up".into()]),
+            Behavior::build("{{v}} up").with_conditions(vec!["power".into()]),
+        ]));
+        t.add_superagent(SuperAgent::new("s".into()).with_agent("a"));
+        t.add_instance(Instance::new("s1", "SuperAgent/s").with_binding("v", "y"));
+        let mut promises = t.get_agent_promises("s1").unwrap();
+        promises.sort();
+        let needing = |name: &str, needs: &str| {
+            Behavior::build(name).with_conditions(vec![needs.to_string()])
+        };
+        assert_eq!(
+            promises,
+            [
+                needing("b", "x up"),
+                needing("c/y", "power"),
+                needing("y up", "power"),
+            ]
+        );
+        assert!(!t.resolved().goal("b").is_satisfied());
+    }
+
+    #[test]
+    fn test_neither_folding_nor_reducing_changes_what_is_kept() {
+        // Random small contracts: agents in collectives, nested ones, copies
+        // with a binding, and agents outside them, promising the same few
+        // names in several ways, with loops.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) % n
+        };
+        let (mut compared, mut kept, mut folded_in) = (0, 0, 0);
+        for _ in 0..1000 {
+            let mut items: Vec<Item> = vec![];
+            for agent in 0..5 {
+                let provides = (0..1 + below(3))
+                    .map(|_| {
+                        let name = match below(8) {
+                            0 => "{{v}} up".to_string(),
+                            n => format!("b{}", n % 7),
+                        };
+                        let conditions = (0..below(3))
+                            .map(|_| match below(10) {
+                                0 if name.contains("{{v}}") => "{{v}} up".to_string(),
+                                1 if name.contains("{{v}}") => "{{v}} near".to_string(),
+                                0 => "x up".to_string(),
+                                1 => "y near".to_string(),
+                                n => format!("b{}", n % 7),
+                            })
+                            .collect();
+                        Behavior::build(&name).with_conditions(conditions)
+                    })
+                    .collect();
+                items.push(Item::Agent(
+                    Agent::build(&format!("a{agent}")).with_provides(provides),
+                ));
+            }
+            for sa in 0..1 + below(3) {
+                let mut collective = SuperAgent::new(format!("s{sa}"))
+                    .with_agent(&format!("a{}", below(5)))
+                    .with_agent(&format!("a{}", below(5)));
+                if sa > 0 && below(2) == 0 {
+                    collective = collective.with_agent(&format!("s{}", sa - 1));
+                }
+                items.push(Item::SuperAgent(collective));
+                if below(3) == 0 {
+                    for copy in 0..1 + below(2) {
+                        let mut i = Instance::new(&format!("i{sa}{copy}"), &format!("s{sa}"));
+                        if below(2) == 0 {
+                            i = i.with_binding("v", ["x", "y"][below(2) as usize]);
+                        }
+                        if below(3) == 0 {
+                            let name = format!("b{}", below(7));
+                            i = i.with_provides(vec![Behavior::build(&name)]);
+                        }
+                        items.push(Item::Instance(i));
+                    }
+                }
+            }
+
+            let mut folded = Tracker::new();
+            folded.add_items(items);
+            let mut unfolded = folded.clone();
+            unfolded.set_fold_collectives(false);
+            let whole = |t: &Tracker| {
+                let mut t = t.clone();
+                t.working_agents = by_name(t.standing().into_iter().map(|s| s.whole).collect());
+                t.memo = SharedMemo::default();
+                t
+            };
+            let all = [whole(&folded), whole(&unfolded), folded, unfolded];
+            let conditions = |t: &Tracker| -> BTreeSet<Behavior> {
+                (t.each_working_agent())
+                    .flat_map(|(_, variants)| variants.iter().flat_map(|a| a.provides()))
+                    .cloned()
+                    .collect()
+            };
+            folded_in += usize::from(conditions(&all[0]) != conditions(&all[2]));
+            let goals = (0..7).map(|n| format!("b{n}"));
+            for goal in goals.chain(["x up".into(), "y up".into()]) {
+                let answers = all.each_ref().map(|t| t.resolved().goal(&goal));
+                if answers.iter().any(|r| r.is_over_work_limit()) {
+                    continue;
+                }
+                let got = answers.map(|r| r.is_satisfied());
+                compared += 1;
+                kept += usize::from(got[0]);
+                assert!(
+                    got.iter().all(|k| *k == got[0]),
+                    "`{goal}` kept: whole {} and {}, folded {}, unfolded {}\n{}",
+                    got[0],
+                    got[1],
+                    got[2],
+                    got[3],
+                    serde_yaml::to_string(&(
+                        &all[2].available_agents,
+                        &all[2].available_superagents,
+                        &all[2].available_instances
+                    ))
+                    .unwrap()
+                );
+            }
+        }
+        // It is about something: both answers are common, and reduction did
+        // something in many of them.
+        assert!(kept > 1000 && compared - kept > 1000 && folded_in > 300);
+    }
 
     #[test]
     fn test_add_superagent() {
