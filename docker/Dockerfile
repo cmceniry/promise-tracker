@@ -42,7 +42,6 @@ COPY --from=builder /build/target/release/api /usr/local/bin/promise-tracker-api
 
 # Default directory for contract storage
 RUN mkdir -p /data/contracts
-COPY samples/ /data/samples/
 
 EXPOSE 8080
 
