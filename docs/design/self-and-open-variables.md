@@ -2,7 +2,8 @@
 
 **Status**: implemented (2026-11-24): `{{!self}}`; `forSome` declarations
 answered by two-sided matching, replacing the `{{?x}}` open variable (§3,
-§5). The "wording must correspond" rule awaits the owner's confirmation
+§5). The owner confirmed the "wording must correspond" rule as it stands,
+known limit included (#85, 2026-12-24)
 **Date**: 2026-11-19, revised 2026-11-24
 **Scope**: core library, CLI, frontend
 **Builds on**: `docs/design/parameterized-behaviors.md` (P0–P3 landed)
@@ -750,20 +751,19 @@ different variables.
   never empty, a repeated variable must agree (a variable lined up with a
   variable must line up with it again).
 - With one side concrete this is exactly `match_ground`.
-- **Wording must correspond** (the orchestrator's rule after the first
-  round, not yet confirmed by the owner). Free-text variables make almost
-  any two patterns unify: `{{replica}} is healthy` and `placed for {{team}}`
-  share the instance `placed for is healthy`, which is not what an author
-  means; left alone, a contract's own promises answered its conditions with
-  such values, and the goals they spawned grew until the depth cap. So when
-  both sides hold variables, each literal segment whose wording (its
-  characters outside the pattern's substituted spans, `Pattern::bound`)
-  holds a letter or digit must have at least one letter or digit of that
-  wording matched against literal text of the other side, not taken by one
-  of its variables. A segment that is only separators, or only a substituted
-  value, is exempt. A match failing this is not a match, and the matcher goes
-  on to the next way of matching. With either side concrete the rule does
-  not apply.
+- **Wording must correspond** (added after the first round; confirmed by the
+  owner as it stands, known limit included, #85). Free-text variables make
+  almost any two patterns unify: `{{replica}} is healthy` and `placed for
+  {{team}}` share the instance `placed for is healthy`, which is not what an
+  author means; left alone, a contract's own promises answered its conditions
+  with such values, and the goals they spawned grew until the depth cap. So
+  when both sides hold variables, each literal segment whose wording (its
+  characters outside the pattern's substituted spans, `Pattern::bound`) holds
+  a letter or digit must have at least one letter or digit of that wording
+  matched against literal text of the other side, not taken by one of its
+  variables. A segment that is only separators, or only a substituted value,
+  is exempt. A match failing this is not a match, and the matcher goes on to
+  the next way of matching. With either side concrete the rule does not apply.
   - Consequences: `{{replica}} is healthy` does not match `placed for
     {{team}}`; `sampleapp deploys to {{kc}}` does not match `{{appname}}
     gateway is configured`; `{{kc}} deploys {{appname}} gateway` does not
