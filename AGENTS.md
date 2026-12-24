@@ -116,7 +116,7 @@ just dev-leptos       # Run frontend dev server
   `docs/design/contract-reading.md`). `SetProblem` is a problem the loaded
   contracts have together, of six kinds (membership cycle, dangling base,
   non-ground want, unnamable variable, dependency loop, work limit); its
-  `Display` is the sentence
+  `Display` is the sentence and `heading(n)` its kind's heading
 - `components/` - Domain models: `Agent`, `Behavior`, `SuperAgent`, `Item`
 
 ### API Server (`api/`)
@@ -155,7 +155,8 @@ just dev-leptos       # Run frontend dev server
   expanded error. The graph and the card's names take the `items`. Stored
   cards are read again on load
 - `cycle_banner.rs`: the strip above each view reads `Tracker::problems()`:
-  the two loop blocks, then a block for each other kind
+  the two loop blocks, then a block for each other kind in the list, under
+  the core's heading (a new kind needs no edit here)
 
 ### CLI (`cli/`)
 Commands: `agents`, `behavior`, `check-unsatisfied`, `provides` (alias

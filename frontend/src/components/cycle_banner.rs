@@ -17,62 +17,56 @@
 //! The strip reads the one list of problems the loaded contracts have
 //! together, `Tracker::problems()`, and asks no check itself
 //! (`docs/design/contract-reading.md` decision 4). Under the two loop blocks
-//! each of the other four kinds gets a block of the same weight: a heading,
-//! then the core's sentences.
+//! each other kind in the list gets a block of the same weight: the core's
+//! heading, then the core's sentences. No kind but the loops is named here,
+//! so a kind added in the core shows with no edit.
 
 use leptos::prelude::*;
 use promise_tracker::contract::SetProblem;
 use promise_tracker::marks::Marks;
 use promise_tracker::Tracker;
+use std::mem::{discriminant, Discriminant};
 
 /// How many loops, or sentences, to name before summarizing the rest.
 const SHOWN: usize = 5;
 
-/// The blocks of the strip, in the order they are shown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Block {
-    MembershipCycle,
-    DependencyLoop,
-    DanglingBase,
-    NonGroundWant,
-    UnnamableVariable,
-    OverWorkLimit,
+/// Which kind of problem a sentence block lists.
+type Kind = Discriminant<SetProblem>;
+
+/// The problems of one kind: their heading, and what is listed under it.
+/// With no problems both are empty.
+#[derive(Clone, Debug, PartialEq)]
+struct Listed<T> {
+    heading: String,
+    items: Vec<T>,
 }
 
-/// A block's heading, for `n` problems of its kind (`n` is at least one).
-fn heading(block: Block, n: usize) -> String {
-    let (one, more) = match block {
-        Block::MembershipCycle => (
-            "Collectives contain each other",
-            "sets of collectives contain each other",
-        ),
-        Block::DependencyLoop => ("Circular dependency", "circular dependencies"),
-        Block::DanglingBase => ("Instance base not found", "Instance bases not found"),
-        Block::NonGroundWant => ("Want names no one behavior", "wants name no one behavior"),
-        Block::UnnamableVariable => ("Variable can be anything", "variables can be anything"),
-        Block::OverWorkLimit => (
-            "Behavior not resolved in full",
-            "behaviors not resolved in full",
-        ),
-    };
-    if n == 1 {
-        one.to_string()
-    } else {
-        format!("{} {}", n, more)
+impl<T> Default for Listed<T> {
+    fn default() -> Self {
+        Listed {
+            heading: String::new(),
+            items: vec![],
+        }
+    }
+}
+
+impl<T> Listed<T> {
+    /// Lists `problem` as `item`, and counts it in the heading.
+    fn push(&mut self, problem: &SetProblem, item: T) {
+        self.items.push(item);
+        self.heading = problem.heading(self.items.len());
     }
 }
 
 /// The problems sorted into the strip's blocks. The loop blocks keep their
-/// cycles, to be written as chains; the others keep the core's sentences.
-/// Each keeps the order of `problems()`.
+/// cycles, to be written as chains. Every other kind has a block of the
+/// core's sentences, the kinds in the order they first come in `problems()`.
+/// Each block keeps the order of `problems()`.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Blocks {
-    membership: Vec<Vec<String>>,
-    dependency: Vec<Vec<String>>,
-    dangling: Vec<String>,
-    non_ground: Vec<String>,
-    unnamable: Vec<String>,
-    over_work: Vec<String>,
+    membership: Listed<Vec<String>>,
+    dependency: Listed<Vec<String>>,
+    others: Vec<(Kind, Listed<String>)>,
 }
 
 impl Blocks {
@@ -80,26 +74,42 @@ impl Blocks {
         let mut blocks = Blocks::default();
         for problem in problems {
             match problem {
-                SetProblem::MembershipCycle(cycle) => blocks.membership.push(cycle.clone()),
-                SetProblem::DependencyLoop(cycle) => blocks.dependency.push(cycle.clone()),
-                SetProblem::DanglingBase { .. } => blocks.dangling.push(problem.to_string()),
-                SetProblem::NonGroundWant { .. } => blocks.non_ground.push(problem.to_string()),
-                SetProblem::UnnamableVariable(_) => blocks.unnamable.push(problem.to_string()),
-                SetProblem::OverWorkLimit(_) => blocks.over_work.push(problem.to_string()),
+                SetProblem::MembershipCycle(cycle) => {
+                    blocks.membership.push(problem, cycle.clone())
+                }
+                SetProblem::DependencyLoop(cycle) => blocks.dependency.push(problem, cycle.clone()),
+                _ => blocks
+                    .other(discriminant(problem))
+                    .push(problem, problem.to_string()),
             }
         }
         blocks
     }
 
-    /// The sentences of one of the four blocks that list sentences.
-    fn sentences(&self, block: Block) -> &[String] {
-        match block {
-            Block::DanglingBase => &self.dangling,
-            Block::NonGroundWant => &self.non_ground,
-            Block::UnnamableVariable => &self.unnamable,
-            Block::OverWorkLimit => &self.over_work,
-            Block::MembershipCycle | Block::DependencyLoop => &[],
-        }
+    /// The sentence block of a kind, added at the end if there is none yet.
+    fn other(&mut self, kind: Kind) -> &mut Listed<String> {
+        let at = match self.others.iter().position(|(k, _)| *k == kind) {
+            Some(at) => at,
+            None => {
+                self.others.push((kind, Listed::default()));
+                self.others.len() - 1
+            }
+        };
+        &mut self.others[at].1
+    }
+
+    /// The kinds that have a sentence block, in order.
+    fn kinds(&self) -> Vec<Kind> {
+        self.others.iter().map(|(kind, _)| *kind).collect()
+    }
+
+    /// What the sentence block of a kind lists; empty when it has none.
+    fn sentences(&self, kind: Kind) -> Listed<String> {
+        self.others
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, listed)| listed.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -170,21 +180,18 @@ fn SentenceList(#[prop(into)] sentences: Signal<Vec<String>>) -> impl IntoView {
     }
 }
 
-/// One of the four blocks that list the core's sentences: a heading, then
-/// the sentences. Renders nothing when there are none.
+/// The block of one kind that lists the core's sentences: a heading, then
+/// the sentences.
 #[component]
-fn SentenceBlock(block: Block, blocks: Memo<Blocks>) -> impl IntoView {
-    let sentences = Memo::new(move |_| blocks.with(|b| b.sentences(block).to_vec()));
+fn SentenceBlock(kind: Kind, blocks: Memo<Blocks>) -> impl IntoView {
+    let listed = Memo::new(move |_| blocks.with(|b| b.sentences(kind)));
+    let sentences = Memo::new(move |_| listed.with(|l| l.items.clone()));
 
     view! {
-        <Show when=move || !sentences.get().is_empty()>
-            <div class="alert alert-danger py-2 px-2 mb-2" role="alert" style="font-size: 0.85em;">
-                <div style="font-weight: bold;">
-                    {move || heading(block, sentences.get().len())}
-                </div>
-                <SentenceList sentences=sentences />
-            </div>
-        </Show>
+        <div class="alert alert-danger py-2 px-2 mb-2" role="alert" style="font-size: 0.85em;">
+            <div style="font-weight: bold;">{move || listed.with(|l| l.heading.clone())}</div>
+            <SentenceList sentences=sentences />
+        </div>
     }
 }
 
@@ -206,8 +213,11 @@ pub fn CycleBanner(
     // against the tracker rather than asked per render.
     let blocks =
         Memo::new(move |_| Blocks::of(&tracker.get().map(|t| t.problems()).unwrap_or_default()));
-    let membership = Memo::new(move |_| blocks.with(|b| b.membership.clone()));
-    let dependency = Memo::new(move |_| blocks.with(|b| b.dependency.clone()));
+    let membership = Memo::new(move |_| blocks.with(|b| b.membership.items.clone()));
+    let dependency = Memo::new(move |_| blocks.with(|b| b.dependency.items.clone()));
+    // Apart from what each block lists, so a block is drawn anew only when
+    // its kind comes or goes.
+    let kinds = Memo::new(move |_| blocks.with(|b| b.kinds()));
     // What the loops are shown as. Nothing to mark without a loop, so the
     // marks are only read when there is one.
     // The switch arrives derived from the whole options value; memoized so
@@ -237,7 +247,7 @@ pub fn CycleBanner(
         <Show when=move || !membership.get().is_empty()>
             <div class="alert alert-danger py-2 px-2 mb-2" role="alert" style="font-size: 0.85em;">
                 <div style="font-weight: bold;">
-                    {move || heading(Block::MembershipCycle, membership.get().len())}
+                    {move || blocks.with(|b| b.membership.heading.clone())}
                 </div>
                 <div style="margin-bottom: 0.25rem;">
                     "A collective folded into another describes it rather than being it, \
@@ -251,7 +261,7 @@ pub fn CycleBanner(
         <Show when=move || !dependency.get().is_empty()>
             <div class="alert alert-danger py-2 px-2 mb-2" role="alert" style="font-size: 0.85em;">
                 <div style="font-weight: bold;">
-                    {move || heading(Block::DependencyLoop, dependency.get().len())}
+                    {move || blocks.with(|b| b.dependency.heading.clone())}
                 </div>
                 <div style="margin-bottom: 0.25rem;">
                     "These promises depend on themselves, so nothing can keep them. \
@@ -262,11 +272,12 @@ pub fn CycleBanner(
             </div>
         </Show>
 
-        // The other four kinds, in the order of `problems()`.
-        <SentenceBlock block=Block::DanglingBase blocks=blocks />
-        <SentenceBlock block=Block::NonGroundWant blocks=blocks />
-        <SentenceBlock block=Block::UnnamableVariable blocks=blocks />
-        <SentenceBlock block=Block::OverWorkLimit blocks=blocks />
+        // Every other kind, in the order of `problems()`.
+        <For
+            each=move || kinds.get()
+            key=|kind| *kind
+            children=move |kind| view! { <SentenceBlock kind=kind blocks=blocks /> }
+        />
     }
 }
 
@@ -341,16 +352,39 @@ mod tests {
             SetProblem::OverWorkLimit("g-a".into()),
             SetProblem::OverWorkLimit("g-b".into()),
         ];
-        let sentence = |i: usize| problems[i].to_string();
+        let listed = |heading: &str, at: &[usize]| Listed {
+            heading: heading.to_string(),
+            items: at.iter().map(|&i| problems[i].to_string()).collect(),
+        };
         assert_eq!(
             Blocks::of(&problems),
             Blocks {
-                membership: vec![s(&["sa1", "sa2"]), s(&["sa3"])],
-                dependency: vec![s(&["b1", "b2"])],
-                dangling: vec![sentence(2), sentence(3)],
-                non_ground: vec![sentence(4)],
-                unnamable: vec![sentence(5)],
-                over_work: vec![sentence(7), sentence(8)],
+                membership: Listed {
+                    heading: "2 sets of collectives contain each other".into(),
+                    items: vec![s(&["sa1", "sa2"]), s(&["sa3"])],
+                },
+                dependency: Listed {
+                    heading: "Circular dependency".into(),
+                    items: vec![s(&["b1", "b2"])],
+                },
+                others: vec![
+                    (
+                        discriminant(&problems[2]),
+                        listed("2 Instance bases not found", &[2, 3]),
+                    ),
+                    (
+                        discriminant(&problems[4]),
+                        listed("Want names no one behavior", &[4]),
+                    ),
+                    (
+                        discriminant(&problems[5]),
+                        listed("Variable can be anything", &[5]),
+                    ),
+                    (
+                        discriminant(&problems[7]),
+                        listed("2 behaviors not resolved in full", &[7, 8]),
+                    ),
+                ],
             }
         );
         assert_eq!(Blocks::of(&[]), Blocks::default());
@@ -358,23 +392,28 @@ mod tests {
 
     #[test]
     fn each_sentence_block_lists_its_own_kind() {
-        let blocks = Blocks {
-            membership: vec![s(&["m"])],
-            dependency: vec![s(&["d"])],
-            dangling: s(&["dangling"]),
-            non_ground: s(&["non-ground"]),
-            unnamable: s(&["unnamable"]),
-            over_work: s(&["over-work"]),
+        let dangling = SetProblem::DanglingBase {
+            instance: "i".into(),
+            base: "missing".into(),
         };
-        assert_eq!(blocks.sentences(Block::DanglingBase), s(&["dangling"]));
-        assert_eq!(blocks.sentences(Block::NonGroundWant), s(&["non-ground"]));
+        let over_work = SetProblem::OverWorkLimit("g".into());
+        let cycle = SetProblem::DependencyLoop(s(&["b"]));
+        // Not the order of `problems()`: the strip has no order of its own.
+        let blocks = Blocks::of(&[over_work.clone(), cycle.clone(), dangling.clone()]);
         assert_eq!(
-            blocks.sentences(Block::UnnamableVariable),
-            s(&["unnamable"])
+            blocks.kinds(),
+            vec![discriminant(&over_work), discriminant(&dangling)]
         );
-        assert_eq!(blocks.sentences(Block::OverWorkLimit), s(&["over-work"]));
-        assert!(blocks.sentences(Block::MembershipCycle).is_empty());
-        assert!(blocks.sentences(Block::DependencyLoop).is_empty());
+        for problem in [&over_work, &dangling] {
+            assert_eq!(
+                blocks.sentences(discriminant(problem)),
+                Listed {
+                    heading: problem.heading(1),
+                    items: vec![problem.to_string()],
+                }
+            );
+        }
+        assert_eq!(blocks.sentences(discriminant(&cycle)), Listed::default());
     }
 
     #[test]
@@ -387,46 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn headings_for_one_and_for_several() {
-        let cases = [
-            (
-                Block::MembershipCycle,
-                "Collectives contain each other",
-                "3 sets of collectives contain each other",
-            ),
-            (
-                Block::DependencyLoop,
-                "Circular dependency",
-                "3 circular dependencies",
-            ),
-            (
-                Block::DanglingBase,
-                "Instance base not found",
-                "3 Instance bases not found",
-            ),
-            (
-                Block::NonGroundWant,
-                "Want names no one behavior",
-                "3 wants name no one behavior",
-            ),
-            (
-                Block::UnnamableVariable,
-                "Variable can be anything",
-                "3 variables can be anything",
-            ),
-            (
-                Block::OverWorkLimit,
-                "Behavior not resolved in full",
-                "3 behaviors not resolved in full",
-            ),
-        ];
-        for (block, one, three) in cases {
-            assert_eq!(heading(block, 1), one);
-            assert_eq!(heading(block, 3), three);
-        }
-    }
-
-    #[test]
     fn the_loop_blocks_get_the_cycles_the_checks_give() {
         let t = tracker(
             "kind: SuperAgent\nname: sa1\nagents: [sa2]\n---\nkind: SuperAgent\nname: sa2\nagents: [sa1]\n---\n\
@@ -435,10 +434,10 @@ mod tests {
              kind: Instance\nname: i\nbase: missing\n",
         );
         let blocks = Blocks::of(&t.problems());
-        assert_eq!(blocks.membership, t.membership_cycles());
-        assert_eq!(blocks.dependency, t.resolved().loops());
-        assert_eq!(blocks.membership.len(), 2, "{:?}", blocks);
-        assert_eq!(blocks.dependency.len(), 2, "{:?}", blocks);
-        assert_eq!(blocks.dangling.len(), 1, "{:?}", blocks);
+        assert_eq!(blocks.membership.items, t.membership_cycles());
+        assert_eq!(blocks.dependency.items, t.resolved().loops());
+        assert_eq!(blocks.membership.items.len(), 2, "{:?}", blocks);
+        assert_eq!(blocks.dependency.items.len(), 2, "{:?}", blocks);
+        assert_eq!(blocks.others.len(), 1, "{:?}", blocks);
     }
 }

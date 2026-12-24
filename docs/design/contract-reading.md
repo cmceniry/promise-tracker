@@ -143,7 +143,8 @@ One list in the core holds six kinds, in this order:
 
 The list is `Tracker::problems()`. It asks the six checks in the order of
 the table, and keeps each check's own order. Each entry is a `SetProblem`,
-whose `Display` is the sentence:
+whose `Display` is the sentence and whose `heading(n)` is the heading for `n`
+problems of its kind:
 
 ```rust
 // src/contract.rs
@@ -156,14 +157,21 @@ pub enum SetProblem {
     OverWorkLimit(String),
 }
 
+impl SetProblem {
+    pub fn heading(&self, n: usize) -> String;
+}
+
 // src/tracker.rs
 impl Tracker {
     pub fn problems(&self) -> Vec<SetProblem>;
 }
 ```
 
-Adding a check means a variant, its sentence and its line in `problems()`.
-Since #18 and #20, no caller names a check.
+Adding a check means a variant, its sentence, its heading and its line in
+`problems()`. No caller has to be edited: the CLI prints the sentences, and
+the strip (decision 4) shows a block for whatever kinds the list holds. Only
+the two loop kinds are named by a caller, the strip, which writes their
+explanations and chains.
 
 Issue #4 lists four; the last was added by #23, and the fifth is decided
 here.
@@ -189,10 +197,10 @@ The checks themselves do not move.
 ### 4. Where the editor shows them
 
 In the strip above the views that holds the two loop blocks today. Those two
-blocks keep their headings and explanations. Each of the other four kinds
-gets a red block of the same weight: a heading, then the core's sentences,
-five shown and "and N more" after that. The strip reads the core's list and
-asks no check itself.
+blocks keep their headings and explanations. Each other kind in the list
+gets a red block of the same weight: its heading, then the core's sentences,
+five shown and "and N more" after that. The strip reads the core's list,
+asks no check itself and names no kind but the two loops.
 
 ### 5. What the server does with them
 
@@ -313,7 +321,8 @@ name is now drawn and listed, under the name the reader gives it (`5`,
 card is valid.
 
 The strip's four new blocks (decision 4) have counted headings, as the loop
-blocks do, in the order of `problems()`:
+blocks do, in the order of `problems()`. The core gives every heading
+(decision 3):
 
 | Kind | One | More |
 |---|---|---|

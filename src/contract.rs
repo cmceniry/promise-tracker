@@ -46,7 +46,8 @@
 //! Some problems need every loaded file to answer, so reading one contract
 //! cannot find them. [`SetProblem`] is one of those, and
 //! [`Tracker::problems`](crate::Tracker::problems) is the one list of them
-//! (decision 3). Its `Display` is the sentence.
+//! (decision 3). Its `Display` is the sentence, and [`SetProblem::heading`] is
+//! what a list of its kind goes under.
 
 use crate::components::Item;
 use crate::resolve::UnnamableVariable;
@@ -257,6 +258,38 @@ fn closed_chain(names: &[String]) -> String {
         ring.push(first);
     }
     ring.join(" -> ")
+}
+
+impl SetProblem {
+    /// The heading for `n` problems of this one's kind (`n` is at least one).
+    /// No wildcard: a new kind does not compile without a heading.
+    pub fn heading(&self, n: usize) -> String {
+        let (one, more) = match self {
+            SetProblem::MembershipCycle(_) => (
+                "Collectives contain each other",
+                "sets of collectives contain each other",
+            ),
+            SetProblem::DanglingBase { .. } => {
+                ("Instance base not found", "Instance bases not found")
+            }
+            SetProblem::NonGroundWant { .. } => {
+                ("Want names no one behavior", "wants name no one behavior")
+            }
+            SetProblem::UnnamableVariable(_) => {
+                ("Variable can be anything", "variables can be anything")
+            }
+            SetProblem::DependencyLoop(_) => ("Circular dependency", "circular dependencies"),
+            SetProblem::OverWorkLimit(_) => (
+                "Behavior not resolved in full",
+                "behaviors not resolved in full",
+            ),
+        };
+        if n == 1 {
+            one.to_string()
+        } else {
+            format!("{} {}", n, more)
+        }
+    }
 }
 
 impl fmt::Display for SetProblem {
@@ -1190,6 +1223,57 @@ wants:
         ];
         for (text, expected) in cases {
             assert_eq!(load(text).problems(), vec![expected], "{}", text);
+        }
+    }
+
+    #[test]
+    fn headings_for_one_and_for_several() {
+        let cases = [
+            (
+                SetProblem::MembershipCycle(vec![]),
+                "Collectives contain each other",
+                "3 sets of collectives contain each other",
+            ),
+            (
+                SetProblem::DependencyLoop(vec![]),
+                "Circular dependency",
+                "3 circular dependencies",
+            ),
+            (
+                SetProblem::DanglingBase {
+                    instance: "i".into(),
+                    base: "missing".into(),
+                },
+                "Instance base not found",
+                "3 Instance bases not found",
+            ),
+            (
+                SetProblem::NonGroundWant {
+                    agent: "w".into(),
+                    want: "{{v}} is wanted".into(),
+                },
+                "Want names no one behavior",
+                "3 wants name no one behavior",
+            ),
+            (
+                SetProblem::UnnamableVariable(UnnamableVariable {
+                    agent: "p".into(),
+                    promise: "{{n}} is ready".into(),
+                    variable: "x".into(),
+                    holders: vec![],
+                }),
+                "Variable can be anything",
+                "3 variables can be anything",
+            ),
+            (
+                SetProblem::OverWorkLimit("a".into()),
+                "Behavior not resolved in full",
+                "3 behaviors not resolved in full",
+            ),
+        ];
+        for (problem, one, three) in cases {
+            assert_eq!(problem.heading(1), one);
+            assert_eq!(problem.heading(3), three);
         }
     }
 
