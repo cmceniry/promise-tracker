@@ -146,21 +146,12 @@ impl Agent {
         &self.wants
     }
 
-    pub fn is_wants_empty(&self) -> bool {
-        self.wants.len() == 0
-    }
-
     pub fn add_provide(&mut self, p: Behavior) {
         self.provides.push(p)
     }
 
     pub fn add_want(&mut self, w: Behavior) {
         self.wants.push(w)
-    }
-
-    pub fn has_behavior(&self, behavior_name: &String) -> bool {
-        self.provides.iter().any(|x| x.has_behavior(behavior_name))
-            || self.wants.iter().any(|x| x.get_name() == behavior_name)
     }
 
     pub fn get_conditions(&self) -> HashSet<String> {
@@ -252,8 +243,7 @@ impl Agent {
     /// Could this agent take part in answering the concrete `behavior_name` —
     /// by promising it, needing it, or depending on it?
     ///
-    /// A pattern that covers the name counts, which is what separates this from
-    /// [`Agent::has_behavior`] and its literal reading.
+    /// A pattern that covers the name counts.
     pub fn has_ground_behavior(&self, behavior_name: &str) -> bool {
         self.provides.iter().any(|p| {
             p.match_goal(behavior_name).is_some()
@@ -454,12 +444,10 @@ mod tests {
         assert_eq!(a.name, "foo");
         assert_eq!(a.comment, "");
         assert_eq!(a.get_name(), "foo");
-        assert!(a.is_wants_empty());
 
         a.add_want(Behavior::new(String::from("w1")));
         assert_eq!(a.wants, vec!(Behavior::new(String::from("w1"))));
         assert_eq!(a.get_wants(), HashSet::from([String::from("w1")]));
-        assert!(!a.is_wants_empty());
 
         assert_eq!(a.provides, vec!());
         a.add_provide(Behavior::new(String::from("p1")));
@@ -467,13 +455,6 @@ mod tests {
             String::from("p2"),
             vec![String::from("c1"), String::from("c2")],
         ));
-        assert!(a.has_behavior(&String::from("p1")));
-        assert!(a.has_behavior(&String::from("p2")));
-        assert!(a.has_behavior(&String::from("c1")));
-        assert!(a.has_behavior(&String::from("c2")));
-        assert!(!a.has_behavior(&String::from("c3")));
-        assert!(a.has_behavior(&String::from("w1")));
-        assert!(!a.has_behavior(&String::from("w2")));
         assert_eq!(
             a.provides,
             vec!(

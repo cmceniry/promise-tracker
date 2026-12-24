@@ -405,6 +405,9 @@ cosmetic. `wpt/src/lib.rs:87` re-exports `has_behavior` to the legacy WASM
 bindings and should gain the new method alongside it. (`wpt` was removed in
 #21.)
 
+*Amended (issue #40).* `Tracker::has_behavior` and `Agent::has_behavior` are
+removed. With `wpt` gone, nothing but tests called them.
+
 ### 5.6 Validation
 
 *Amended in two ways: where the pass lives, and which checks it can make.*

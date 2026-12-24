@@ -337,17 +337,12 @@ mod tests {
         t.add_agent(Agent::new(String::from("abcd")));
         assert!(t.has_agent(String::from("abcd")));
         assert!(!t.has_agent(String::from("efgh")));
-        assert!(t.is_agent_wants_empty(String::from("abcd")));
 
         t.add_agent(Agent::new(String::from("efgh")));
         assert!(t.has_agent(String::from("efgh")));
         let mut efgh = Agent::new(String::from("efgh"));
         efgh.add_want(Behavior::new(String::from("efgh_want1")));
         t.add_agent(efgh);
-        assert!(!t.is_agent_wants_empty(String::from("efgh")));
-
-        assert!(t.has_behavior(String::from("efgh_want1")));
-        assert!(!t.has_behavior(String::from("missing_want")));
     }
 
     #[test]

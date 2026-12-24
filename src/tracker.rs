@@ -608,19 +608,13 @@ impl Tracker {
         self.working_agents.contains_key(&agent_name)
     }
 
-    pub fn has_behavior(&self, behavior_name: String) -> bool {
-        self.working_agents
-            .iter()
-            .any(|(_, variants)| variants.iter().any(|a| a.has_behavior(&behavior_name)))
-    }
-
     /// Is `behavior_name` a concrete behavior something here could answer, ask
     /// for, or depend on — matching a plain declaration, or a pattern covering it?
     ///
-    /// [`Tracker::has_behavior`] asks the narrower question of whether that
-    /// exact text was written down anywhere. Once names can be parameterized
-    /// the two answers diverge, and anything guarding a call to
-    /// [`Resolved::goal`](crate::resolve::Resolved::goal) wants this one.
+    /// Anything guarding a call to
+    /// [`Resolved::goal`](crate::resolve::Resolved::goal) wants this: once
+    /// names can be parameterized, a name need not be written down anywhere to
+    /// have an answer.
     pub fn has_ground_behavior(&self, behavior_name: &str) -> bool {
         self.working_agents.iter().any(|(_, variants)| {
             variants
@@ -799,13 +793,6 @@ impl Tracker {
             }
         }
         Some(ret)
-    }
-
-    pub fn is_agent_wants_empty(&self, agent_name: String) -> bool {
-        let Some(&ref varients) = self.working_agents.get(&agent_name) else {
-            todo!()
-        };
-        varients.iter().all(|a| a.is_wants_empty())
     }
 
     pub fn get_working_agent_names(&self) -> Vec<&String> {

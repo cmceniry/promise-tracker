@@ -231,8 +231,6 @@ Key concepts:
 
 ## Known Issues
 
-- `todo!()` panic in `Tracker::is_agent_wants_empty` (`src/tracker.rs`), for an
-  agent that does not exist
 - Limited test coverage (basic unit tests only)
 - No integration tests
 
