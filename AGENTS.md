@@ -256,8 +256,10 @@ Key concepts:
 
 ## Known Issues
 
-- Limited test coverage (basic unit tests only)
-- No integration tests
+- Nothing tests what the page draws: the frontend's tests cover functions.
+  Components, layout and how the graph is drawn are only checked by hand in a
+  browser (#91)
+- No integration tests: every test is inline in a source file
 
 ## Testing
 
