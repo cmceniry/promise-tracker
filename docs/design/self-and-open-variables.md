@@ -580,8 +580,8 @@ command.
   own name and the variable name it wrote, never as the collective or a
   renamed `db_2`. The search itself runs against the working agents, so a
   holder may be named as a collective. Its `Display` is the message. CLI `validate` reports it with
-  the other tracker-level checks; that is the only place those are reported
-  (the API and the editor run the per-document pass only).
+  the other tracker-level checks, and so does the editor's strip
+  (`Tracker::problems()`); the API runs the per-document pass only.
 - SuperAgent folding: `reduce_one` (`src/components/agent.rs`) declares an
   inner promise's `forSome` names on the outer promise when it hoists the
   inner conditions, renaming one already in use there (the outer name's

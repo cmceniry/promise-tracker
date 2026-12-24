@@ -250,7 +250,7 @@ Tests are inline in source files using `#[cfg(test)]` modules.
 ## Data Flow
 
 ```
-YAML Contract → Tracker.add_contract() → Agent/SuperAgent creation
+YAML Contract → contract::read() → Tracker.add_items() → Agent/SuperAgent creation
              → tracker.resolved().goal() → Resolution (who provides what)
              → Diagrams/Queries
 ```

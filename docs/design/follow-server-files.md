@@ -1,6 +1,6 @@
 # Follow server files
 
-**Status**: Agreed design, implementing on branch `follow-server-files`
+**Status**: Implemented, on `main` since 2026-11-17
 **Date**: 2026-11-16
 
 ## Goal

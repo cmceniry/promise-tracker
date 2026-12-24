@@ -16,12 +16,13 @@ out of `SuperAgent` where it currently hides.
 
 ## 1. Problem
 
-A behavior's identity is its name, globally. `Tracker::resolve()` (`src/resolve/descent.rs`)
-walks every working agent, string-compares `behavior_name`, and recurses into
-`Behavior::get_conditions()` — also plain strings. Nothing about a promise is
-scoped to who is receiving it.
+When this was written, a behavior's identity was its name, globally. Resolution
+(today `Tracker::resolve_goal` in `src/resolve/descent.rs`, reached through
+`tracker.resolved().goal(..)`) walked every working agent, string-compared
+`behavior_name`, and recursed into `Behavior::get_conditions()` — also plain
+strings. Nothing about a promise was scoped to who was receiving it.
 
-This is fine until one agent needs to make the *same* promise to several other
+That was fine until one agent needed to make the *same* promise to several other
 agents on *different terms*. The motivating case:
 
 ```yaml
@@ -410,9 +411,10 @@ bindings and should gain the new method alongside it. (`wpt` was removed in
 
 A semantic pass runs after parsing. It lives in the **library**, at
 `src/validate.rs`, not in `api/src/validation.rs` as first planned: the frontend
-keeps its own separate copy of `validate_contract`, so putting the rules in the
-API module would have meant maintaining them twice. The CLI `validate`, the API
-`PUT` and the editor all call the one implementation.
+then kept its own separate copy of `validate_contract` (removed in #20), so
+putting the rules in the API module would have meant maintaining them twice.
+The CLI `validate`, the API `PUT` and the editor all call the one
+implementation.
 
 What one document can be judged on:
 

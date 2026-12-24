@@ -972,7 +972,7 @@ mod tests {
 
             assert!(!batched.is_empty());
             // Same inputs kept, and the same working agents built from them
-            // (compared in name order: working_agents is a HashMap).
+            // (compared in name order: working_agents is a BTreeMap).
             let view = |t: &Tracker| {
                 let mut working: Vec<String> = t
                     .working_agents
