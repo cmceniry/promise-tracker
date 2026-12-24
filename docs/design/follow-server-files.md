@@ -78,6 +78,18 @@ New localStorage keys:
 - `follow_exclusions: Vec<String>` — global set of server paths excluded from
   *all* directory follows.
 
+A stored list that does not read in full is *held*: the entries that read are
+shown, and nothing is written over the stored text until the user says so.
+Only a key with nothing stored starts from the list's default without being
+held; text that is not a JSON list, or a list none of whose entries read,
+starts from it too, but is held. While `followed_dirs` is held, no `ViaDir`
+card is released for want of a directory: the one that covers it may not have
+read. While any list is held, a strip at the top of the page says which lists
+did not read. It offers the stored text as a download, and discarding what
+could not be read, which releases the lists and saves what is on screen. The
+rule is the same for every list the editor stores: these two, the cards, the
+simulations and the scratch groups (`frontend/src/utils/stored.rs`).
+
 ### Following a single contract
 
 - Only cards with a `server_path` (came from / pushed to the server) show the

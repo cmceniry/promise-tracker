@@ -1,4 +1,3 @@
-use gloo_storage::{LocalStorage, Storage};
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 use promise_tracker::components::Item;
@@ -12,6 +11,7 @@ use std::rc::Rc;
 use crate::follow::{blocks_graph, in_graph};
 use crate::models::Contract;
 use crate::utils::generate_unique_random_filename;
+use crate::utils::stored::{load, save, HeldLists, StoredList};
 use crate::utils::superagent::{declared_names, instance_names, superagent_from};
 
 // Import real components
@@ -24,7 +24,10 @@ use super::promise_graph_view::PromiseGraphView;
 use super::simulation_controls::SimulationControls;
 use super::trace_view::TraceView;
 
-const GROUPS_STORAGE_KEY: &str = "scratch_groups";
+const GROUPS: StoredList = StoredList {
+    key: "scratch_groups",
+    entries: "scratch groups",
+};
 
 /// Build a Tracker from contract contents. `fold_collectives` chooses whether
 /// a SuperAgent stands as one agent or as its members.
@@ -102,13 +105,9 @@ pub fn ContractGrapher(
 
     // Scratch groups the reader drew on the overview. They are how the reader
     // is looking, not what the contract says, so they live in this browser.
-    let (groups, set_groups) =
-        signal::<Vec<GroupSpec>>(LocalStorage::get(GROUPS_STORAGE_KEY).unwrap_or_default());
-    Effect::new(move |_| {
-        if let Err(e) = LocalStorage::set(GROUPS_STORAGE_KEY, groups.get()) {
-            web_sys::console::error_1(&format!("Failed to save scratch groups: {:?}", e).into());
-        }
-    });
+    let held = expect_context::<HeldLists>();
+    let (groups, set_groups) = signal::<Vec<GroupSpec>>(load(held, GROUPS, vec![]));
+    Effect::new(move |_| groups.with(|g| save(held, GROUPS, g)));
     let on_groups_change = Callback::new(move |next: Vec<GroupSpec>| set_groups.set(next));
 
     let effective_fold = Signal::derive(move || overview_fold(view_options.get(), groups.get()));

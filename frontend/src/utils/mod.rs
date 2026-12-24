@@ -4,6 +4,7 @@ pub mod download;
 pub mod export;
 pub mod reasons;
 pub mod search;
+pub mod stored;
 pub mod superagent;
 pub mod validation;
 

@@ -160,7 +160,10 @@ just dev-leptos       # Run frontend dev server
 
 ### Frontend (`frontend/`)
 - Leptos 0.7 reactive framework
-- Browser localStorage for contract persistence
+- Browser localStorage for contract persistence. Every stored list is loaded
+  and saved through `utils/stored.rs`: one that does not read in full is held,
+  not written over until the user discards what could not be read in the strip
+  at the top of the page (`held_strip.rs`)
 - Key components: `contract_browser.rs`, `contract_edit_modal.rs`, `contract_grapher.rs`
 - Reads contract text only through `contract::read`. `utils/validation.rs`
   writes what `reported()` gives, one problem per line:

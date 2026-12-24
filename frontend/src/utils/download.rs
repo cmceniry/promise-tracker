@@ -4,13 +4,19 @@ use gloo_timers::callback::Timeout;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Blob, BlobPropertyBag, HtmlElement, Url};
 
-/// Save `html` as `filename` through the browser's download machinery.
+/// Save `html` as `filename`.
+pub fn download_html(filename: &str, html: &str) {
+    download_file(filename, "text/html", html);
+}
+
+/// Save `text`, of the given MIME type, as `filename` through the browser's
+/// download machinery.
 ///
 /// Built on demand rather than through a reactive `Memo` of an object URL: an
 /// export is expensive to generate and depends on the view's current state, and
 /// minting one URL per state change would leak all but the last.
-pub fn download_html(filename: &str, html: &str) {
-    let Some(url) = object_url(html) else {
+pub fn download_file(filename: &str, mime: &str, text: &str) {
+    let Some(url) = object_url(mime, text) else {
         web_sys::console::error_1(&"Failed to build the download".into());
         return;
     };
@@ -28,12 +34,12 @@ pub fn download_html(filename: &str, html: &str) {
     .forget();
 }
 
-fn object_url(html: &str) -> Option<String> {
+fn object_url(mime: &str, text: &str) -> Option<String> {
     let parts = js_sys::Array::new();
-    parts.push(&JsValue::from_str(html));
+    parts.push(&JsValue::from_str(text));
 
     let options = BlobPropertyBag::new();
-    options.set_type("text/html");
+    options.set_type(mime);
 
     Blob::new_with_str_sequence_and_options(&parts, &options)
         .ok()

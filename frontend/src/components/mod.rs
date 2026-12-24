@@ -7,6 +7,7 @@ mod contract_grapher;
 mod contract_text;
 mod cycle_banner;
 mod display_options;
+mod held_strip;
 mod inventory_view;
 mod promise_graph_view;
 mod simulation_controls;
@@ -20,6 +21,7 @@ pub(crate) use contract_card::broadcast_icon;
 pub use contract_carder::ContractCarder;
 pub use contract_edit_modal::ContractEditModal;
 pub use contract_grapher::ContractGrapher;
+pub use held_strip::HeldStrip;
 
 // Internal components - not exported publicly
 #[allow(unused_imports)]

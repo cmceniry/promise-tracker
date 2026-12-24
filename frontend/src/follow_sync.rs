@@ -76,12 +76,14 @@ pub struct FollowSync {
 
 impl FollowSync {
     /// Set up following for these cards: initial fetches and the stream.
+    /// `dirs_held` when the stored directories did not read in full.
     pub fn start(
         contracts: ReadSignal<Vec<Contract>>,
         set_contracts: WriteSignal<Vec<Contract>>,
         simulations: ReadSignal<Vec<String>>,
         followed_dirs: RwSignal<Vec<String>>,
         exclusions: RwSignal<Vec<String>>,
+        dirs_held: bool,
     ) -> Self {
         let sync = FollowSync {
             contracts,
@@ -97,12 +99,14 @@ impl FollowSync {
         };
 
         // A `ViaDir` card no followed directory covers (storage edited, or
-        // saved mid-unfollow) is an ordinary card.
+        // saved mid-unfollow) is an ordinary card. Not while the stored
+        // directories are held: the one that covers it may not have read.
         let dirs = followed_dirs.get_untracked();
-        if contracts
-            .get_untracked()
-            .iter()
-            .any(|c| c.follow == FollowState::ViaDir)
+        if !dirs_held
+            && contracts
+                .get_untracked()
+                .iter()
+                .any(|c| c.follow == FollowState::ViaDir)
         {
             let mut list = contracts.get_untracked();
             if release_uncovered(&mut list, &dirs) > 0 {

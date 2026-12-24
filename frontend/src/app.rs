@@ -1,102 +1,78 @@
-use gloo_storage::{LocalStorage, Storage};
 use leptos::prelude::*;
 
-use crate::components::{ContractCarder, ContractGrapher};
+use crate::components::{ContractCarder, ContractGrapher, HeldStrip};
 use crate::follow_sync::FollowSync;
 use crate::models::Contract;
+use crate::utils::stored::{load, save, HeldLists, StoredList};
 
-const CONTRACTS_STORAGE_KEY: &str = "contracts";
-const SIMULATIONS_STORAGE_KEY: &str = "simulations";
-const FOLLOWED_DIRS_STORAGE_KEY: &str = "followed_dirs";
-const FOLLOW_EXCLUSIONS_STORAGE_KEY: &str = "follow_exclusions";
-
-/// Load a list of server paths from localStorage (empty if absent)
-fn load_paths_from_storage(key: &str) -> Vec<String> {
-    LocalStorage::get(key).unwrap_or_default()
-}
-
-/// Save a list of server paths to localStorage
-fn save_paths_to_storage(key: &str, paths: &[String]) {
-    if let Err(e) = LocalStorage::set(key, paths) {
-        web_sys::console::error_1(&format!("Failed to save {}: {:?}", key, e).into());
-    }
-}
+const CONTRACTS: StoredList = StoredList {
+    key: "contracts",
+    entries: "contracts",
+};
+const SIMULATIONS: StoredList = StoredList {
+    key: "simulations",
+    entries: "simulations",
+};
+const FOLLOWED_DIRS: StoredList = StoredList {
+    key: "followed_dirs",
+    entries: "followed directories",
+};
+const FOLLOW_EXCLUSIONS: StoredList = StoredList {
+    key: "follow_exclusions",
+    entries: "excluded files",
+};
 
 /// Load contracts from localStorage. Each is read again: its stored error is
 /// what the build that saved it said.
-fn load_contracts_from_storage() -> Vec<Contract> {
-    let mut contracts: Vec<Contract> = LocalStorage::get(CONTRACTS_STORAGE_KEY).unwrap_or_default();
+fn load_contracts(held: HeldLists) -> Vec<Contract> {
+    let mut contracts: Vec<Contract> = load(held, CONTRACTS, vec![]);
     crate::follow::recheck_stored(&mut contracts);
     contracts
 }
 
-/// Save contracts to localStorage
-fn save_contracts_to_storage(contracts: &[Contract]) {
-    if let Err(e) = LocalStorage::set(CONTRACTS_STORAGE_KEY, contracts) {
-        web_sys::console::error_1(&format!("Failed to save contracts: {:?}", e).into());
-    }
-}
-
-/// Load simulations from localStorage, defaults to ["A", "B"]
-fn load_simulations_from_storage() -> Vec<String> {
-    LocalStorage::get(SIMULATIONS_STORAGE_KEY)
-        .unwrap_or_else(|_| vec!["A".to_string(), "B".to_string()])
-}
-
-/// Save simulations to localStorage
-fn save_simulations_to_storage(simulations: &[String]) {
-    if let Err(e) = LocalStorage::set(SIMULATIONS_STORAGE_KEY, simulations) {
-        web_sys::console::error_1(&format!("Failed to save simulations: {:?}", e).into());
-    }
-}
-
 #[component]
 pub fn App() -> impl IntoView {
-    // Load initial simulations from localStorage
-    let initial_simulations = load_simulations_from_storage();
+    // Stored lists that did not read in full. Loading a list holds it before
+    // the effect that saves it can run.
+    let held: HeldLists = RwSignal::new(vec![]);
+    provide_context(held);
+
+    // Load initial simulations from localStorage, defaults to ["A", "B"]
+    let initial_simulations = load(held, SIMULATIONS, vec!["A".to_string(), "B".to_string()]);
 
     // Create simulations state signal
     let (simulations, set_simulations) = signal(initial_simulations);
 
     // Load initial contracts from localStorage
-    let initial_contracts = load_contracts_from_storage();
+    let initial_contracts = load_contracts(held);
 
     // Create contract state signals
     let (contracts, set_contracts) = signal(initial_contracts);
 
     // Following server files: fetches followed cards now and keeps the event
     // stream open while anything is followed. Cards reach it through context.
-    let followed_dirs = RwSignal::new(load_paths_from_storage(FOLLOWED_DIRS_STORAGE_KEY));
-    let follow_exclusions =
-        RwSignal::new(load_paths_from_storage(FOLLOW_EXCLUSIONS_STORAGE_KEY));
+    let followed_dirs = RwSignal::new(load(held, FOLLOWED_DIRS, vec![]));
+    let follow_exclusions = RwSignal::new(load(held, FOLLOW_EXCLUSIONS, vec![]));
+    let dirs_held = held.with_untracked(|h| h.iter().any(|h| h.list == FOLLOWED_DIRS));
     let follow = FollowSync::start(
         contracts,
         set_contracts,
         simulations,
         followed_dirs,
         follow_exclusions,
+        dirs_held,
     );
     provide_context(follow);
 
     // Persist followed directories and exclusions whenever they change
-    Effect::new(move |_| {
-        save_paths_to_storage(FOLLOWED_DIRS_STORAGE_KEY, &followed_dirs.get());
-    });
-    Effect::new(move |_| {
-        save_paths_to_storage(FOLLOW_EXCLUSIONS_STORAGE_KEY, &follow_exclusions.get());
-    });
+    Effect::new(move |_| followed_dirs.with(|d| save(held, FOLLOWED_DIRS, d)));
+    Effect::new(move |_| follow_exclusions.with(|e| save(held, FOLLOW_EXCLUSIONS, e)));
 
     // Persist simulations to localStorage whenever they change
-    Effect::new(move |_| {
-        let current_simulations = simulations.get();
-        save_simulations_to_storage(&current_simulations);
-    });
+    Effect::new(move |_| simulations.with(|s| save(held, SIMULATIONS, s)));
 
     // Persist contracts to localStorage whenever they change
-    Effect::new(move |_| {
-        let current_contracts = contracts.get();
-        save_contracts_to_storage(&current_contracts);
-    });
+    Effect::new(move |_| contracts.with(|c| save(held, CONTRACTS, c)));
 
     // Add simulation callback
     let add_simulation = move |_| {
@@ -163,6 +139,7 @@ pub fn App() -> impl IntoView {
     view! {
         <div class="App">
             <div class="container-fluid">
+                <HeldStrip held=held />
                 <div class="row app-row">
                     <div class="col-md-3 app-column">
                         <ContractCarder
