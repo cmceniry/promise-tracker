@@ -119,6 +119,7 @@ simulations and the scratch groups (`frontend/src/utils/stored.rs`).
   error and is left out of the graph.
 - A broken followed card **never blocks** the graph rebuild (today any
   non-empty `err` blocks it; that behavior is unchanged for unfollowed cards).
+  While an unfollowed card in error does, a strip above the views names it.
 
 ### Card status
 

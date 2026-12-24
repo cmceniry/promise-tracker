@@ -128,6 +128,9 @@ fn PromiseGraphLegend() -> impl IntoView {
 #[component]
 pub fn PromiseGraphView(
     #[prop(into)] tracker: Signal<Option<Tracker>>,
+    /// Whether a card in error is why there is no tracker yet
+    #[prop(into)]
+    blocked: Signal<bool>,
     sim_id: String,
     /// Which folding rules to apply before drawing
     #[prop(into)]
@@ -462,7 +465,9 @@ pub fn PromiseGraphView(
         >
         <div class="promise-network-container card-body">
             <Show when=move || state.get() == "loading">
-                <div style="padding: 2rem; text-align: center; color: #666;">"Loading..."</div>
+                <div style="padding: 2rem; text-align: center; color: #666;">
+                    {move || if blocked.get() { "Not drawn while a card is in error." } else { "Loading..." }}
+                </div>
             </Show>
 
             <Show when=move || state.get() == "empty">

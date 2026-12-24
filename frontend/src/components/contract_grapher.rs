@@ -15,6 +15,7 @@ use crate::utils::stored::{load, save, HeldLists, StoredList};
 use crate::utils::superagent::{declared_names, instance_names, superagent_from};
 
 // Import real components
+use super::blocked_strip::BlockedStrip;
 use super::contract_graph::ContractGraph;
 use super::contract_text::ContractText;
 use super::cycle_banner::CycleBanner;
@@ -201,6 +202,9 @@ pub fn ContractGrapher(
 
         *debounce_handle_clone.borrow_mut() = Some(handle);
     });
+
+    // Whether a card in error is what the views wait for
+    let blocked = Memo::new(move |_| contracts.with(|c| blocks_graph(c)));
 
     // Get component names from the main tracker
     let components = move || {
@@ -432,6 +436,9 @@ pub fn ContractGrapher(
                 </li>
             </ul>
 
+            // A card in error holds back every view, so it is said above them all
+            <BlockedStrip contracts=contracts />
+
             // Tab Content
             <div class="tab-content grapher-tabs">
                 // Overview Tab
@@ -463,6 +470,7 @@ pub fn ContractGrapher(
                                             />
                                             <PromiseGraphView
                                                 tracker=tracker_signal
+                                                blocked=blocked
                                                 sim_id=sim_id
                                                 fold_options=effective_fold
                                                 fold_alternatives=Signal::derive(move || view_options.get().fold_alternatives)

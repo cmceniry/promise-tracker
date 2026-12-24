@@ -1,3 +1,4 @@
+mod blocked_strip;
 mod contract_browser;
 mod contract_card;
 mod contract_carder;

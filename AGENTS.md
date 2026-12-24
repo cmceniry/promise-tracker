@@ -176,6 +176,8 @@ just dev-leptos       # Run frontend dev server
   the two loop blocks, then a block for each other kind in the list, under
   the core's heading (a new kind needs no edit here); a note's block is in a
   calmer colour
+- `blocked_strip.rs`: the strip under the tabs that names the cards holding
+  back the graph (`follow::blocking_cards`: in error and not followed)
 
 ### CLI (`cli/`)
 Commands: `agents`, `behavior`, `check-unsatisfied`, `provides` (alias

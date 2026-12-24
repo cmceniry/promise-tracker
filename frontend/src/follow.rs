@@ -532,9 +532,16 @@ pub fn in_graph(contract: &Contract) -> bool {
 /// Whether the cards as a whole hold back a graph rebuild. Only an unfollowed
 /// card in error does that (as it always has); a followed card never does.
 pub fn blocks_graph(contracts: &[Contract]) -> bool {
+    !blocking_cards(contracts).is_empty()
+}
+
+/// The filenames of the cards that hold back a graph rebuild, in card order.
+pub fn blocking_cards(contracts: &[Contract]) -> Vec<String> {
     contracts
         .iter()
-        .any(|c| c.follow == FollowState::Off && !c.err.is_empty())
+        .filter(|c| c.follow == FollowState::Off && !c.err.is_empty())
+        .map(|c| c.filename.clone())
+        .collect()
 }
 
 /// What a followed card knows about its server copy this session. Runtime
@@ -909,7 +916,9 @@ mod tests {
         assert!(!blocks_graph(&[followed_broken.clone(), fine.clone()]));
 
         let local_broken = card("3", None, FollowState::Off, BAD);
-        assert!(blocks_graph(&[followed_broken, fine, local_broken]));
+        let cards = [followed_broken, fine, local_broken];
+        assert!(blocks_graph(&cards));
+        assert_eq!(blocking_cards(&cards), [cards[2].filename.clone()]);
     }
 
     #[test]
