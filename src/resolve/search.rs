@@ -1,15 +1,6 @@
-use super::descent::{below, Memo, Stored, MAX_QUESTION_WORK, MAX_RESOLVE_DEPTH};
+use super::descent::{below, Memo, Stored, MAX_GOAL_LEN, MAX_QUESTION_WORK, MAX_RESOLVE_DEPTH};
 use crate::components::{Bindings, Pattern};
 use std::collections::BTreeMap;
-
-/// The longest goal the candidate search reads, in bytes, its variables
-/// renamed ([`Pattern::canonical`]). A goal's text can double at each step
-/// down (a promise whose condition repeats one of its name's variables), so
-/// a chain to the depth cap would build names no machine can hold, and
-/// matching one such name costs more than all the rest of the search. A
-/// longer goal is refused as if the search's work had run out
-/// ([`Proposals::over_work_limit`]).
-const MAX_SEARCH_GOAL_LEN: usize = 4096;
 
 /// What the candidate search proposes for the variables of one goal
 /// (resolution's own readings ask it, and so do the view's `unnamable`
@@ -26,7 +17,7 @@ pub struct Proposals {
     pub any: Vec<HoldsForAny>,
     /// The search ran out of work before it finished
     /// ([`crate::MAX_QUESTION_WORK`]), or met a goal too long to read
-    /// (`MAX_SEARCH_GOAL_LEN`): there may be values, and promises holding
+    /// (`MAX_GOAL_LEN`): there may be values, and promises holding
     /// for any value, that it did not reach.
     pub over_work_limit: bool,
 }
@@ -144,7 +135,7 @@ impl crate::Tracker {
     /// stored, as a question may descents. Past that, every node entered is
     /// refused and proposes nothing, and the answer says the search ran out
     /// ([`Proposals::over_work_limit`]). A goal longer than
-    /// `MAX_SEARCH_GOAL_LEN` is refused the same way. The count is the same
+    /// `MAX_GOAL_LEN` is refused the same way. The count is the same
     /// whatever the memo held before, so the answer is too.
     pub(super) fn search(&self, goal: &Pattern, memo: &mut Memo) -> Proposals {
         let mut work = SearchWork::default();
@@ -176,7 +167,7 @@ impl crate::Tracker {
         work: &mut SearchWork,
     ) -> (Proposals, Option<usize>) {
         let (canonical, renaming) = goal.canonical();
-        if work.count >= MAX_QUESTION_WORK || canonical.source().len() > MAX_SEARCH_GOAL_LEN {
+        if work.count >= MAX_QUESTION_WORK || canonical.source().len() > MAX_GOAL_LEN {
             work.ran_out = true;
             return (Proposals::default(), None);
         }
@@ -280,9 +271,9 @@ impl crate::Tracker {
 
 #[cfg(test)]
 mod tests {
-    use super::{SearchWork, MAX_SEARCH_GOAL_LEN};
+    use super::SearchWork;
     use crate::components::{Agent, Behavior, Pattern};
-    use crate::resolve::descent::{Memo, MAX_QUESTION_WORK, MAX_RESOLVE_DEPTH};
+    use crate::resolve::descent::{Memo, MAX_GOAL_LEN, MAX_QUESTION_WORK, MAX_RESOLVE_DEPTH};
     use crate::Tracker;
 
     /// `{{w}} p {{v}}` with `conditions`, as agent `ag`.
@@ -390,7 +381,7 @@ mod tests {
         // length is the renamed text's (`{{_0}}`), whatever the variable is
         // called.
         let t = self_matching(&[]);
-        let x = "x".repeat(MAX_SEARCH_GOAL_LEN - " p {{_0}}".len());
+        let x = "x".repeat(MAX_GOAL_LEN - " p {{_0}}".len());
         for variable in ["a", "_0", "a_much_longer_name"] {
             let at_limit = format!("{} p {{{{{}}}}}", x, variable);
             let read = t.resolved().propose(&at_limit);

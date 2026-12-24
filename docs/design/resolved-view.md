@@ -210,7 +210,8 @@ gathered row. Once that many have finished, the next descent is refused: it
 returns the goal with no offers, marked, and is not stored. The goals under
 way at that moment, at most one per level of the depth cap, still finish.
 
-Only the descents that are not stored are counted, for two reasons. They are
+Only the descents that are not stored are counted (and, since #29, the goals
+refused as too long), for two reasons. They are
 the only ones the memo cannot save, so they are where the time goes. And
 their number is the same whatever was resolved before: a subtree that can be
 stored costs nothing when it is already in the memo, and counts nothing when
@@ -272,6 +273,38 @@ not list it and `validate` passes it. Its answer is right; the alternatives
 shown for it, and the loops met from it, may be fewer than there are, and
 nothing says so.
 
+### A goal too long to read (#29)
+
+A goal longer than 4096 bytes (`MAX_GOAL_LEN`) is refused as one met out of
+work is: no offers, marked, `Gap::WorkLimit`, whoever promises it. The check
+sits beside the work check, before the cycle guard, the depth cap and the
+memo. A gathered row is measured by its text with the variables renamed, as
+the search measures a goal.
+
+The count of descents does not bound this on its own. A condition that writes
+one of its name's variables twice makes the name about twice as long every two
+steps down. Nothing repeats, so the cycle guard never fires, and a descent is
+counted only when it finishes: a single chain builds names no machine can hold
+before the first one is. `{{w}} p {{v}}` needing `{{v}} p {{w}} q {{w}}`, asked
+for `1 p 2`, took 7.6 GB in five seconds. It is now refused at once.
+
+- The length of a goal does not depend on what was asked before, so neither
+  does the answer.
+- It does not end the question. The conditions beside the one refused are
+  still resolved, and a goal something else keeps is kept, and not marked.
+- It counts as one of the question's 256, though it is never descended. The
+  answer holds the long name, and without this a contract of a few kilobytes
+  could have a question refuse tens of thousands of them.
+- A goal refused is not stored, and nor is anything above it. So every descent
+  above it counts too, and a promise whose conditions branch into ever new
+  long names runs out of work instead of filling the memo. It is also why the
+  count is the same cold or warm.
+- The mark carries up to the want as a search's does. `over_work_limit()` and
+  the unsatisfied report name the want.
+
+The check is written at each of the walks. Whether the guards become one is
+#30.
+
 ### The candidate search's allowance (#28)
 
 Until #28 the search had no limit. A promise that answers the search for
@@ -296,16 +329,16 @@ the working agents. A descent that used it is stored exactly as before,
 and no descent's work count changes. The answer says it ran out
 (`Proposals::over_work_limit`).
 
-A goal the search reads is also refused, the same way, when its text, with
-its variables renamed as the memo's key has them, is longer than 4096 bytes
-(`MAX_SEARCH_GOAL_LEN`). So the same question under other variable names is
-treated alike. The node count does not bound the issue's contract on its
-own: a condition that writes one of its name's variables twice doubles the
-goal's text every few levels, so a single chain to the depth cap builds
-names no machine can hold, and matching one such name costs more than the
-rest of the search. That search stops after 19 nodes finished unstored, at
-a name of 5,124 bytes. The length of a goal does not depend on what was
-asked before, so the answer does not either.
+A goal the search reads is also refused, the same way, when its text, with its
+variables renamed as the memo's key has them, is longer than 4096 bytes
+(`MAX_GOAL_LEN`, the descent's limit too since #29). So the same question
+under other variable names is treated alike. The node count does not bound the
+issue's contract on its own: a condition that writes one of its name's
+variables twice doubles the goal's text every few levels, so a single chain to
+the depth cap builds names no machine can hold, and matching one such name
+costs more than the rest of the search. That search stops after 19 nodes
+finished unstored, at a name of 5,124 bytes. The length of a goal does not
+depend on what was asked before, so the answer does not either.
 
 The search is not charged to the question's allowance. A stored descent
 skips its searches when asked warm, so the count would differ cold and
@@ -327,9 +360,10 @@ What a goal that relied on a search that ran out looks like:
   where one of them ran out: that search may not have reached the promise
   that names it.
 
-Before a question itself runs out, a mark comes only from a search, which
-answers the same whatever was asked first. Stored answers never carry a
-question's mark, but they can carry a search's.
+Before a question itself runs out, a mark comes only from a search or from a
+goal too long to read, and both are the same whatever was asked first. Stored
+answers never carry a question's mark, nor one from a goal too long, but they
+can carry a search's.
 
 The most any search in the tests from before #28 finishes unstored is 64,
 a single chain down to the depth cap, and the longest goal one reads is 82
@@ -343,6 +377,12 @@ resolution is a tree, so a contract whose goals share conditions many levels
 deep (each of 24 goals needing the next twice) has an answer of millions of
 nodes, and building it takes as long as it did before the limit. That is a
 different cause from the one in #23, and it is not addressed here.
+
+Nor does it bound the text held for one promise. Reading a promise puts the
+values found into every condition before any length is checked, and an offer
+is made per reading, each with its own copy of the conditions beside it. A
+promise with tens of long conditions beside a variable with 256 values can
+still take more than a gigabyte. Found in #29, and not addressed there.
 
 `validate` asks `over_work_limit()`, which resolves every root, so
 `validate` now takes as long on such a contract as `check-unsatisfied`

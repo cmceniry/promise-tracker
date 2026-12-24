@@ -75,8 +75,10 @@ just dev-leptos       # Run frontend dev server
   by then is marked (`Resolution::is_over_work_limit`), a kept one never.
   The check comes before the memo lookup, so the answer is the same cold or
   warm. Each candidate search (empty stack) has its own allowance by the
-  same rule, and refuses a goal over 4096 bytes (variables renamed); a
-  goal not kept that relied on a search that ran out is marked too.
+  same rule; a goal not kept that relied on a search that ran out is marked
+  too. Both walks refuse, first, a goal over 4096 bytes (`MAX_GOAL_LEN`,
+  variables renamed): it is marked, not stored, counts as one of the 256,
+  and its siblings are still resolved.
   `over_work_limit()` lists the marked behaviors and wants; `loops()`
   gives the loops met before the limit (see `docs/design/resolved-view.md`)
   `Resolution::without_unneeded_alternatives` is the one rule behind the

@@ -238,15 +238,17 @@ question can run out and still keep its goal, and then nothing is marked
 over the limit (`resolved-view.md`), so `validate` passing does not by
 itself mean the path was not taken.
 
-A candidate search that ran out is not a reason (#33). It sets the same mark
-with no question running out, and it runs out the same way wherever it is
-asked from. So resolving the conditions apart gets no further with it, and
-loses what the chain knows of the others: a sibling held only by way of the
-behavior the promise keeps would read as held. The Inventory therefore asks
+A candidate search that ran out is not a reason (#33), nor is a goal too long
+to read (#29). Each sets the same mark with no question running out, and stops
+the same way wherever it is asked from. So resolving the conditions apart gets
+no further, and loses what the chain knows of the others: a sibling held only
+by way of the behavior the promise keeps would read as held. The Inventory therefore asks
 whether the question ran out (`Resolved::goal_and_ran_out`), and does not
 take it from the mark alone. Once the question has run out, the mark on a
-condition does not say which of the two set it, and either sends the promise
-apart.
+condition does not say what set it, and any of them sends the promise apart.
+
+A behavior whose own name is too long to read has no offers at all, so its
+promises' conditions are judged apart as well.
 
 Known limit: a question can run out inside a condition that is kept all the
 same, and a kept goal is never marked. If the promise had further readings,
@@ -277,7 +279,7 @@ crate's tests (`with_gap`). A resolution with offers never carries one.
 
 | Where | Reason |
 |---|---|
-| `descend` and `resolve_gathered`, refused at the work limit | `WorkLimit`, with the mark |
+| `descend` and `resolve_gathered`, refused at the work limit or as too long (#29) | `WorkLimit`, with the mark |
 | `descend`, already in progress | `Loop` |
 | `descend` at the depth cap | `Unpromised` when no promise of any working agent matches the goal, else `TooDeep`; not descended, not stored |
 | `resolve_gathered`, the same row (text and filled-in parts) already in progress | `Loop`: a row in progress has names; not descended, not stored |

@@ -29,6 +29,18 @@ pub(crate) const MAX_RESOLVE_DEPTH: usize = 64;
 /// on a search that ran out is marked too.
 pub const MAX_QUESTION_WORK: usize = 256;
 
+/// The longest goal the descent and the candidate search read, in bytes; a
+/// gathered row's or a searched goal's length is that of its text with the
+/// variables renamed ([`Pattern::canonical`]). A goal's text can double at
+/// each step down (a promise whose condition repeats one of its name's
+/// variables), so a single chain to the depth cap would build names no
+/// machine can hold, before any of it finishes and counts as work. A longer
+/// goal is refused, as one met out of work is
+/// ([`Resolution::is_over_work_limit`]). A question goes on after it, with
+/// one less of its work left; a search says it ran out.
+/// See `docs/design/resolved-view.md`.
+pub(super) const MAX_GOAL_LEN: usize = 4096;
+
 impl crate::Tracker {
     /// `want` as `agent` wrote it, when the agent wants it and a
     /// substitution filled part of it in.
@@ -95,7 +107,8 @@ impl crate::Tracker {
     /// The second return value says whether the answer stands on its own. It is
     /// false when the subtree was cut short by the cycle guard or the depth cap,
     /// because such an answer depends on the path it was reached by and must not
-    /// be reused for the same goal elsewhere.
+    /// be reused for the same goal elsewhere; and when something in it was
+    /// refused, out of work or too long ([`MAX_GOAL_LEN`]).
     ///
     /// A goal found on the in-progress stack closes a loop, which is recorded
     /// in `state` ([`DescentState`]) as it is met.
@@ -117,10 +130,10 @@ impl crate::Tracker {
         goal: &str,
         state: &mut DescentState,
     ) -> (Resolution, Option<usize>) {
-        // Out of work: refused, before anything else is looked at. Before
-        // the memo above all, so that a question runs out at the same place
-        // whatever the memo already holds.
-        if state.refuses() {
+        // Out of work, or too long to read: refused, before anything else is
+        // looked at. Before the memo above all, so that a question runs out
+        // at the same place whatever the memo already holds.
+        if state.refuses() || state.is_too_long(goal.len()) {
             return (refused(goal), None);
         }
         // A promise that depends on itself, however far around, keeps nothing.
@@ -230,7 +243,8 @@ impl crate::Tracker {
         // Not kept, and resting on a candidate search that ran out, or on a
         // condition marked so: what was not reached could have kept it.
         // Before the question itself runs out this mark comes only from a
-        // search, which answers the same whatever was asked first.
+        // search, or from a goal too long to read. Both are the same
+        // whatever was asked first.
         let condition_marked = r.get_unsatisfying_offers().iter().any(|o| {
             o.get_resolved_conditions()
                 .iter()
@@ -264,8 +278,8 @@ impl crate::Tracker {
     }
 }
 
-/// A goal or gathered row the work limit refused: no offers, marked, and
-/// [`Gap::WorkLimit`].
+/// A goal or gathered row refused, out of work or too long to read
+/// ([`MAX_GOAL_LEN`]): no offers, marked, and [`Gap::WorkLimit`].
 pub(super) fn refused(name: &str) -> Resolution {
     Resolution::new(name)
         .with_over_work_limit()
@@ -304,7 +318,7 @@ pub(super) struct DescentState {
     /// its smallest rotation ([`rotate_to_first`]), so each is held once.
     pub(super) loops: BTreeSet<Vec<String>>,
     /// The descents finished in this question whose answer was not stored
-    /// (counted towards [`MAX_QUESTION_WORK`]).
+    /// (counted towards [`MAX_QUESTION_WORK`]), or were refused as too long.
     pub(super) work: usize,
     /// Some descent of this question was refused: the work ran out.
     pub(super) ran_out: bool,
@@ -459,6 +473,20 @@ impl DescentState {
             self.ran_out = true;
         }
         self.work >= MAX_QUESTION_WORK
+    }
+
+    /// Is a goal or gathered row of `len` bytes too long to read
+    /// ([`MAX_GOAL_LEN`])? Asked right after [`DescentState::refuses`]. A
+    /// yes counts as work but does not end the question: the answer keeps
+    /// the long name, and one question may not hold any number of those.
+    /// The count is the same whatever the memo holds, since nothing above a
+    /// refusal is stored.
+    pub(super) fn is_too_long(&mut self, len: usize) -> bool {
+        let too_long = len > MAX_GOAL_LEN;
+        if too_long {
+            self.work += 1;
+        }
+        too_long
     }
 
     /// The way out of a descent's body: one that will not be stored (no
@@ -792,6 +820,7 @@ provides:
 
     // --- Why a goal has no offers (`Resolution::gap`) -------------------
 
+    use crate::resolve::descent::MAX_GOAL_LEN;
     use crate::resolve::{Gap, HoldsForAny, Resolution};
 
     /// Every resolution in `r` with no offers, outermost first, as (name,
@@ -1659,5 +1688,175 @@ provides:
                 holds_for_any: vec![],
             })
         );
+    }
+
+    /// A promise whose conditions each write one of its name's variables
+    /// twice, and a want for it: `a` (#29).
+    fn doubler(conditions: &[&str]) -> Agent {
+        Agent::build("a")
+            .with_provides(vec![Behavior::build("{{w}} p {{v}}")
+                .with_conditions(conditions.iter().map(|c| c.to_string()).collect())])
+            .with_wants(vec![Behavior::build("1 p 2")])
+    }
+
+    #[test]
+    fn a_goal_whose_name_doubles_is_refused_by_its_length() {
+        // One chain of ever longer names. It stops at the first one over the
+        // limit, long before the depth cap.
+        let build = || {
+            let mut t = Tracker::new();
+            t.add_agent(doubler(&["{{v}} p {{w}} q {{w}}"]));
+            t
+        };
+        let t = build();
+        let (goal, ran_out) = t.resolved().goal_and_ran_out("1 p 2");
+        assert!(!goal.is_satisfied());
+        assert!(goal.is_over_work_limit());
+        assert!(!ran_out, "a length refusal does not end the question");
+        let ends = gaps(&goal);
+        assert_eq!(ends.len(), 1);
+        let (name, gap, marked) = &ends[0];
+        assert!(name.len() > MAX_GOAL_LEN && name.len() < 4 * MAX_GOAL_LEN);
+        assert_eq!((gap, marked), (&Some(Gap::WorkLimit), &true));
+
+        // Named by `validate`, and the want's first cause.
+        assert_eq!(t.resolved().over_work_limit(), vec!["1 p 2"]);
+        assert_eq!(
+            t.problems(),
+            vec![crate::contract::SetProblem::OverWorkLimit("1 p 2".into())]
+        );
+        let rows = crate::query::unsatisfied(&t, crate::query::QueryOptions::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].causes[0].kind,
+            crate::query::CauseKind::WorkLimit,
+            "{:?}",
+            rows[0].causes
+        );
+
+        // The same whatever was asked first.
+        let warm = build();
+        warm.resolved().goal("2 p 1 q 1");
+        warm.resolved().goal("1 q 1 p 2 q 2");
+        let again = warm.resolved().goal("1 p 2");
+        assert_eq!(again, goal);
+        assert_eq!(gaps(&again), ends);
+    }
+
+    #[test]
+    fn names_that_double_two_ways_stop_at_the_work_limit() {
+        // Each name needs two longer ones, all different. None of them is
+        // stored, so each counts as work and the question ends.
+        let mut t = Tracker::new();
+        t.add_agent(doubler(&["{{v}} p {{w}} q {{w}}", "{{v}} p {{w}} r {{w}}"]));
+        let mut state = resolve::DescentState::default();
+        let (goal, stands_alone) = t.resolve_goal("1 p 2", &mut state);
+        assert!(!stands_alone);
+        assert!(goal.is_over_work_limit());
+        assert!(state.ran_out);
+        assert!(state.work <= super::MAX_QUESTION_WORK + super::MAX_RESOLVE_DEPTH);
+    }
+
+    #[test]
+    fn a_question_holds_only_so_many_names_too_long() {
+        // One promise needing more too-long names than a question has work:
+        // each refusal counts, and the rest are refused for the work. A
+        // sibling after them is not reached.
+        let mut conditions: Vec<String> = (0..2 * super::MAX_QUESTION_WORK)
+            .map(|i| format!("{} {}", i, "x".repeat(MAX_GOAL_LEN)))
+            .collect();
+        conditions.push(String::from("b"));
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("a")
+                .with_provides(vec![Behavior::build("top").with_conditions(conditions)]),
+        );
+        t.add_agent(Agent::build("z").with_provides(vec![Behavior::build("b")]));
+        let ask = |t: &Tracker| {
+            let mut state = resolve::DescentState::default();
+            let (top, _) = t.resolve_goal("top", &mut state);
+            (gaps(&top), state.work, state.ran_out)
+        };
+        let (ends, work, ran_out) = ask(&t);
+        assert!(ran_out);
+        // The refusals, and `top` itself on the way out.
+        assert_eq!(work, super::MAX_QUESTION_WORK + 1);
+        assert_eq!(ends.last().unwrap().0, "b");
+        // The same once `b` is stored.
+        assert!(t.resolved().goal("b").is_satisfied());
+        let (top, warm_out) = t.resolved().goal_and_ran_out("top");
+        assert!(warm_out);
+        assert_eq!(gaps(&top), ends);
+    }
+
+    #[test]
+    fn a_goal_just_at_the_length_limit_is_read() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![Behavior::build("{{x}} up")]));
+        let at_limit = format!("{} up", "x".repeat(MAX_GOAL_LEN - " up".len()));
+        assert_eq!(at_limit.len(), MAX_GOAL_LEN);
+        assert!(t.resolved().goal(&at_limit).is_satisfied());
+        // One byte more is refused, whoever promises it.
+        let refused = t.resolved().goal(&format!("x{}", at_limit));
+        assert!(!refused.is_satisfied());
+        assert!(refused.is_over_work_limit());
+        assert_eq!(refused.gap(), Some(&Gap::WorkLimit));
+    }
+
+    #[test]
+    fn a_goal_too_long_does_not_stop_its_siblings() {
+        let long = "x".repeat(MAX_GOAL_LEN + 1);
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("kept").with_conditions(vec![long.clone(), String::from("b")]),
+            Behavior::build("not kept").with_conditions(vec![long.clone(), String::from("b")]),
+        ]));
+        t.add_agent(
+            Agent::build("z").with_provides(vec![Behavior::build("b"), Behavior::build("kept")]),
+        );
+        let goal = t.resolved().goal("not kept");
+        assert!(goal.is_over_work_limit());
+        let conditions = goal.get_unsatisfying_offers()[0].get_resolved_conditions();
+        assert_eq!(conditions[0].gap(), Some(&Gap::WorkLimit));
+        assert!(conditions[1].is_satisfied());
+
+        // Kept by another promise, a goal is never marked.
+        let kept = t.resolved().goal("kept");
+        assert!(kept.is_satisfied());
+        assert!(!kept.is_over_work_limit());
+        // The long name is a behavior of its own, written as a condition.
+        assert_eq!(
+            t.resolved().over_work_limit(),
+            vec!["not kept".to_string(), long]
+        );
+    }
+
+    #[test]
+    fn a_gathered_row_is_measured_with_its_variables_renamed() {
+        // Renamed, `{{_0}}`, whatever the variable is called.
+        for variable in ["a", "_0", "a_much_longer_name"] {
+            for (extra, gap) in [
+                (
+                    0,
+                    Gap::Unfound {
+                        variables: vec![variable.to_string()],
+                        holds_for_any: vec![],
+                    },
+                ),
+                (1, Gap::WorkLimit),
+            ] {
+                let text = "x".repeat(MAX_GOAL_LEN - "{{_0}} ".len() + extra);
+                let mut t = Tracker::new();
+                t.add_agent(
+                    Agent::build("p").with_provides(vec![Behavior::build("top")
+                        .with_for_some(vec![variable.to_string()])
+                        .with_conditions(vec![format!("{{{{{}}}}} {}", variable, text)])]),
+                );
+                let top = t.resolved().goal("top");
+                let row = &top.get_unsatisfying_offers()[0].get_resolved_conditions()[0];
+                assert_eq!(row.gap(), Some(&gap), "{} {}", variable, extra);
+                assert_eq!(top.is_over_work_limit(), extra == 1);
+            }
+        }
     }
 }

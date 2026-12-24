@@ -628,7 +628,8 @@ command.
   reading the promise in full does it resolve them itself, as it did
   before: each on its own, or with `Resolved::conditions(promise)` where
   the promise declares variables. A candidate search that ran out is not a
-  reason to, unless the question ran out as well. See `self-explaining-resolution.md`.
+  reason to, unless the question ran out as well; nor is a goal too long to
+  read, unless it is that behavior itself. See `self-explaining-resolution.md`.
 
 Loops through a variable, as `Resolved::loops` sees them:
 

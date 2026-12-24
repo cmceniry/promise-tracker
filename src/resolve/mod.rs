@@ -51,9 +51,10 @@ pub struct Resolution {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cut_short: bool,
     /// Not kept, but the question, or a candidate search it relied on, ran
-    /// out of work (`MAX_QUESTION_WORK`) before it had tried everything, so
-    /// what was never tried could have kept it. Also set on a goal that was
-    /// refused outright, which then has no offers at all. Never set on a
+    /// out of work (`MAX_QUESTION_WORK`) or met a goal too long to read
+    /// (`MAX_GOAL_LEN`) before it had tried everything, so what was never
+    /// tried could have kept it. Also set on a goal that was refused
+    /// outright, which then has no offers at all. Never set on a
     /// goal that is kept. Like `cut_short`, left out of equality and
     /// `Debug`, and serialized only when set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -76,8 +77,9 @@ pub enum Gap {
     /// The chain reached the depth cap, and some promise matches it.
     TooDeep,
     /// The question, or a candidate search it relied on, ran out of work
-    /// before anything kept it ([`crate::MAX_QUESTION_WORK`]); the
-    /// resolution is marked ([`Resolution::is_over_work_limit`]).
+    /// before anything kept it ([`crate::MAX_QUESTION_WORK`]), or it is too
+    /// long to read (`MAX_GOAL_LEN`, 4096 bytes); the resolution is marked
+    /// ([`Resolution::is_over_work_limit`]).
     WorkLimit,
     /// A condition still holding declared variables, and nothing names a
     /// value for `variables` (in name order). `holds_for_any` lists the
@@ -172,7 +174,8 @@ impl Resolution {
 
     /// Is this goal not kept only as far as resolution went before the
     /// work limit (`MAX_QUESTION_WORK`) stopped it: the question, or a
-    /// candidate search it relied on, ran out of work?
+    /// candidate search it relied on, ran out of work, or met a goal too
+    /// long to read (`MAX_GOAL_LEN`)?
     pub fn is_over_work_limit(&self) -> bool {
         self.over_work_limit
     }

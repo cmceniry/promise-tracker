@@ -106,10 +106,11 @@ impl<'a> Resolved<'a> {
     /// finished answer is kept in the memo.
     ///
     /// Each root has its own work allowance ([`crate::MAX_QUESTION_WORK`]).
-    /// A root that runs out stops there, so these are the loops met before
-    /// the limit, not necessarily all of them.
-    /// [`Resolved::over_work_limit`] names the roots that ran out and are
-    /// not kept; a root that ran out but is kept is not named anywhere.
+    /// A root that runs out stops there, and nothing below a goal too long
+    /// to read (`MAX_GOAL_LEN`) is looked at, so these are the loops met
+    /// before the limit, not necessarily all of them.
+    /// [`Resolved::over_work_limit`] names the roots so stopped that are
+    /// not kept; one that is kept is not named anywhere.
     pub fn loops(&self) -> Vec<Vec<String>> {
         let tracker = self.tracker;
         let mut roots: Vec<String> = tracker.get_working_behaviors().into_iter().collect();
@@ -132,7 +133,8 @@ impl<'a> Resolved<'a> {
     /// each want whose resolution stopped at the work limit
     /// ([`crate::MAX_QUESTION_WORK`]) before it was kept
     /// ([`Resolution::is_over_work_limit`]), because its question or a
-    /// candidate search it relied on ran out of work. Sorted, each once.
+    /// candidate search it relied on ran out of work or met a goal too long
+    /// to read (`MAX_GOAL_LEN`). Sorted, each once.
     /// Empty for any contract resolution gets through.
     ///
     /// Each is asked as a question of its own, as [`Resolved::goal`] asks

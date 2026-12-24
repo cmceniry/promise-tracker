@@ -2,7 +2,8 @@
 
 use promise_tracker::HoldsForAny;
 
-/// Resolution, or a candidate search, ran out of work.
+/// Resolution, or a candidate search, ran out of work or met a name too long
+/// to read.
 pub const WORK_LIMIT: &str =
     "not resolved in full: resolution, or a search for values, stopped before it finished";
 

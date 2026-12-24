@@ -152,9 +152,9 @@ pub enum CauseKind {
     /// The want is not kept, but it was not resolved in full: resolution
     /// stopped at the work limit ([`crate::MAX_QUESTION_WORK`]), after that
     /// many descents a loop or the depth cap kept it from reusing, or a
-    /// candidate search it needed stopped after that many search nodes or
-    /// at a goal too long to read (`docs/design/resolved-view.md`), with
-    /// promises still untried. Reported for the want itself, first; the
+    /// candidate search it needed stopped after that many search nodes, or
+    /// either met a goal too long to read (`docs/design/resolved-view.md`),
+    /// with promises still untried. Reported for the want itself, first; the
     /// other causes are only as far as resolution went.
     WorkLimit,
     /// A condition still holding a declared (`forSome`) variable that no
@@ -463,8 +463,8 @@ fn leaf_causes(resolution: &Resolution, needed_by: Option<CauseSite>, out: &mut 
                 variables: variables.clone(),
                 holds_for_any: holds_for_any.clone(),
             },
-            // Waiting on a sibling, which is the cause; or never descended
-            // for the work limit, which the want says.
+            // Waiting on a sibling, which is the cause; or never descended,
+            // for the work limit or its length, which the want says.
             Some(Gap::Waiting | Gap::WorkLimit) => return,
             // A tree resolution did not make says nothing about why.
             None => return,
@@ -565,14 +565,16 @@ fn conditions(
         // question ran out of work before or while reading it: the promise
         // then has no offer, or one resting on a condition marked over the
         // work limit, and resolved apart, with an allowance of its own, it
-        // may get further. A candidate search that ran out sets the same
-        // mark and is no reason to resolve apart: it runs out the same way
-        // there, and apart a sibling condition held only by way of `kept`
-        // would read as held. Known limit: a question that ran out inside a
-        // condition kept all the same leaves no mark to see here.
-        let read_in_full = !ran_out
-            || (!offers.is_empty()
-                && !offers
+        // may get further. A candidate search that ran out, or a goal too
+        // long to read, sets the same mark and is no reason to resolve
+        // apart: it stops the same way there, and apart a sibling condition
+        // held only by way of `kept` would read as held. Known limit: a
+        // question that ran out inside a condition kept all the same leaves
+        // no mark to see here. With no question running out, only `kept`
+        // itself being too long to read leaves the promise with no offer.
+        let read_in_full = !offers.is_empty()
+            && (!ran_out
+                || !offers
                     .iter()
                     .flat_map(|o| o.get_resolved_conditions())
                     .any(|c| !c.is_satisfied() && c.is_over_work_limit()));
@@ -2508,6 +2510,22 @@ provides:
                 assert!(!row.held);
             }
         }
+    }
+
+    #[test]
+    fn a_promise_whose_own_name_is_too_long_is_judged_apart() {
+        // The behavior is refused by its length, so it has no offers, with
+        // no question run out. Its condition is kept all the same.
+        let long = "x".repeat(4097);
+        let t = tracker(vec![
+            agent("a", vec![bc(&long, &["c"])], &[]),
+            agent("z", vec![b("c")], &[]),
+        ]);
+        let (goal, ran_out) = t.resolved().goal_and_ran_out(&long);
+        assert!(!goal.is_satisfied());
+        assert!(!ran_out);
+        let provides = agent_provides(&t, "a", PLAIN).unwrap().provides;
+        assert_eq!(provides[0].conditions, vec![cond("c", true)]);
     }
 
     #[test]

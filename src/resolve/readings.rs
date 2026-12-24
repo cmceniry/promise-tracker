@@ -1,5 +1,6 @@
 use super::descent::{
-    below, deepest, has_offers, refused, DescentState, InProgress, Memo, Stored, MAX_RESOLVE_DEPTH,
+    below, deepest, has_offers, refused, DescentState, InProgress, Memo, Stored, MAX_GOAL_LEN,
+    MAX_RESOLVE_DEPTH,
 };
 use super::search::HoldsForAny;
 use super::{settle_offer, Gap, Resolution};
@@ -589,8 +590,9 @@ impl crate::Tracker {
         state: &mut DescentState,
     ) -> (Resolution, Option<usize>) {
         let text = pattern.source();
-        // Out of work: refused first, as a goal is (`Tracker::descend`).
-        if state.refuses() {
+        // Out of work, or too long: refused first, as a goal is
+        // (`Tracker::descend`).
+        if state.refuses() || state.is_too_long(row_len(pattern)) {
             return (refused(text), None);
         }
         // At both guards the answer is cut short. A row is stopped only by
@@ -623,7 +625,8 @@ impl crate::Tracker {
         let mut gathered_cut_short = false;
         let (names, searched_out) = self.gathered_names(pattern, &mut state.memo);
         // Not kept, the row is marked over the work limit when its search
-        // ran out, or when a name it descended is so marked.
+        // ran out, or when a name it descended is so marked (one too long to
+        // read among them).
         let mut over_work_limit = searched_out;
         // Why the first name descended has no offers, if it has none.
         let mut first_gap: Option<Option<Gap>> = None;
@@ -731,6 +734,19 @@ impl crate::Tracker {
             // a row whose search ran out is not asked here.
             Unbound::OverWorkLimit => Gap::WorkLimit,
         }
+    }
+}
+
+/// A gathered row's length, for [`DescentState::is_too_long`]: that of its
+/// text with the variables renamed, as the search measures it. Renaming never
+/// doubles a text (`{{a}}` becomes `{{_0}}`), so a row of up to half the
+/// limit is not renamed to find out, and has the length of its text.
+fn row_len(pattern: &Pattern) -> usize {
+    let written = pattern.source().len();
+    if written > MAX_GOAL_LEN / 2 {
+        pattern.canonical().0.source().len()
+    } else {
+        written
     }
 }
 

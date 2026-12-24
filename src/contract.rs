@@ -246,8 +246,8 @@ pub enum SetProblem {
     /// Promises that depend on themselves
     /// ([`Resolved::loops`](crate::resolve::Resolved::loops)).
     DependencyLoop(Vec<String>),
-    /// A goal not resolved in full
-    /// ([`Resolved::over_work_limit`](crate::resolve::Resolved::over_work_limit)).
+    /// A goal not resolved in full: the work ran out, or a goal was too long
+    /// to read ([`Resolved::over_work_limit`](crate::resolve::Resolved::over_work_limit)).
     OverWorkLimit(String),
 }
 
