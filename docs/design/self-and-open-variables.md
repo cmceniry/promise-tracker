@@ -213,7 +213,11 @@ An optional marking wraps substituted values in `<>`: `<A1> reads R1`.
   match's own marks show (`<appname> has IAM role <approle>`). Bundled into
   one row per provider, the need reads `need → behavior kept`.
 - CLI `agents`, `behavior`, `simulate` and `check-unsatisfied` carry no
-  marking.
+  marking. (`display.md` decides that `check-unsatisfied` gains it, and that
+  `simulate` accepts the flag and changes nothing.)
+- The marks are written last, after every fold: names are compared plain, and
+  what is merged has its spans merged. The Sequence and Text views do not do
+  this yet (`display.md`, Marking is last).
 
 Where each view takes its label from, with the option on:
 

@@ -55,7 +55,8 @@ chain views say: `Q2`'s row for `q` is not held, `p` broken, and with this
 option on it is dropped, as `Q2`'s offer is under `q`.
 
 It runs first, on the tree; Self promises and Bundle then apply to what is
-left, as they always have.
+left, as they always have. `display.md` has the whole order, and the one
+module that is to apply it.
 
 ### Example
 
@@ -76,6 +77,12 @@ b1 |-> aforb1
 ```
 
 ## Where it applies
+
+As the code is now. `display.md` decides that one module does the folding for
+every row of this table, that the sequence diagram and the text view are
+walked from the folded resolution as the trace is, and that `unused` accepts
+the flag, which changes nothing there. What each row shows stays as it is
+here.
 
 | View / command | Effect |
 |---|---|

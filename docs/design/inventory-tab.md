@@ -119,6 +119,10 @@ With Self on, self-promises disappear entirely:
 - **Unused**: self-promises are *not* reported as unused — they are folded
   away, not unused.
 
+The other views' rule is another one: an offer from the agent that needs it.
+`display.md` keeps both under the one switch, and names this one
+`kept_only_for_itself` in the code.
+
 ### Unneeded alternatives (`fold_alternatives`)
 
 Added later; see `fold-alternatives.md`. **Agents** and **Behaviors** drop a
