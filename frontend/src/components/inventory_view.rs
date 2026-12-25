@@ -832,6 +832,19 @@ fn status_strip(held: bool, text: String) -> impl IntoView {
     }
 }
 
+/// What stands in for an agent's provides when there are none to list. It says
+/// which fold may have emptied the list, so that it does not read as "declares
+/// no promises".
+fn provides_nothing(agent: &str, fold_self: bool, fold_alternatives: bool) -> String {
+    let once = match (fold_self, fold_alternatives) {
+        (true, true) => " once self promises and unneeded alternatives are folded",
+        (true, false) => " once self promises are folded",
+        (false, true) => " once unneeded alternatives are folded",
+        (false, false) => "",
+    };
+    format!("{} provides nothing{}.", agent, once)
+}
+
 /// The Agents tab's right side.
 fn agents_detail(
     panel: Panel,
@@ -875,20 +888,7 @@ fn agents_detail(
             let broken = p.provides.iter().filter(|r| !r.held).count();
             let count = plural(p.provides.len(), "provide", "provides");
             let summary = if p.provides.is_empty() {
-                format!(
-                    "{} provides nothing{}.",
-                    p.agent,
-                    // Say which fold may have emptied the list, so it does
-                    // not read as "declares no promises".
-                    match (fold_self, fold_alternatives) {
-                        (true, true) => {
-                            " once self-promises and unneeded alternatives are folded"
-                        }
-                        (true, false) => " once self-promises are folded",
-                        (false, true) => " once unneeded alternatives are folded",
-                        (false, false) => "",
-                    }
-                )
+                provides_nothing(&p.agent, fold_self, fold_alternatives)
             } else if broken == 0 {
                 format!("{}: {}, all held.", p.agent, count)
             } else {
@@ -988,10 +988,7 @@ fn behaviors_detail(panel: Panel, view: Option<BehaviorView>, fold_self: bool) -
             // any of them substituted.
             let title = panel.any(&u.behavior);
             if fold_self && u.providers.is_empty() && u.consumers.is_empty() {
-                return empty_note(format!(
-                    "{} is only a self-promise, folded away.",
-                    title
-                ));
+                return empty_note(format!("{} is only a self promise, folded away.", title));
             }
             let summary = format!(
                 "{}: {}.",
@@ -1235,6 +1232,26 @@ mod tests {
         match member {
             "web-1" => vec!["web".to_string(), "zone".to_string()],
             _ => vec![],
+        }
+    }
+
+    #[test]
+    fn an_empty_list_names_the_folds_that_are_on() {
+        for (fold_self, fold_alternatives, said) in [
+            (false, false, "a provides nothing."),
+            (true, false, "a provides nothing once self promises are folded."),
+            (
+                false,
+                true,
+                "a provides nothing once unneeded alternatives are folded.",
+            ),
+            (
+                true,
+                true,
+                "a provides nothing once self promises and unneeded alternatives are folded.",
+            ),
+        ] {
+            assert_eq!(provides_nothing("a", fold_self, fold_alternatives), said);
         }
     }
 

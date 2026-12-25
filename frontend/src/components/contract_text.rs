@@ -154,7 +154,7 @@ pub fn ContractText(
         if rows.is_empty() {
             return view! {
                 <div class="text-muted p-3">
-                    "Nothing to show: this behavior is self-provided, and self-fulfilling promises are hidden"
+                    "Nothing to show: this behavior is self-provided, and self promises are folded"
                 </div>
             }
             .into_any();
@@ -188,8 +188,7 @@ pub fn ContractText(
 mod tests {
     use super::*;
     use promise_tracker::components::{Agent, Behavior};
-    use promise_tracker::display::shown_want;
-    use promise_tracker::text::view_rows;
+    use promise_tracker::display::{shown, shown_want};
 
     /// The rows as indented text, the way the view nests them.
     fn outline(rows: &[Row]) -> String {
@@ -230,7 +229,7 @@ mod tests {
             fold_self: true,
             ..ViewOptions::PLAIN
         };
-        let rows = view_rows("b", &tracker.resolved().goal("pa"), fold_self);
+        let rows = shown::<Tree>(Some("b"), &tracker.resolved().goal("pa"), fold_self);
 
         assert_eq!(
             rows_to_html(&rows),
@@ -254,7 +253,8 @@ mod tests {
         tracker.add_agent(Agent::build("b").with_wants(vec![Behavior::build("pa")]));
         tracker.add_agent(Agent::build("a<b> & \"c\"").with_provides(vec![Behavior::build("pa")]));
 
-        let rows = view_rows("b", &tracker.resolved().goal("pa"), ViewOptions::PLAIN);
+        let pa = tracker.resolved().goal("pa");
+        let rows = shown::<Tree>(Some("b"), &pa, ViewOptions::PLAIN);
         let html = rows_to_html(&rows);
 
         assert!(
@@ -268,7 +268,8 @@ mod tests {
     #[test]
     fn export_page_is_offline_and_points_nowhere() {
         let tracker = self_condition_tracker();
-        let rows = view_rows("b", &tracker.resolved().goal("pa"), ViewOptions::PLAIN);
+        let pa = tracker.resolved().goal("pa");
+        let rows = shown::<Tree>(Some("b"), &pa, ViewOptions::PLAIN);
         let page = text_export_html("Text View - Simulation A", "b -> pa", &rows);
 
         assert!(page.starts_with("<!DOCTYPE html>"));

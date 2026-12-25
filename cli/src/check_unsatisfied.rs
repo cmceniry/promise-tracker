@@ -1,5 +1,5 @@
 use clap::Parser;
-use promise_tracker::display::{folded, marks_for, walked, ViewOptions};
+use promise_tracker::display::{folded, marks_for, walked};
 use promise_tracker::marks::Marks;
 use promise_tracker::query::{self, Cause, CauseKind, UnsatisfiedRow};
 use promise_tracker::resolve::Resolution;
@@ -182,7 +182,7 @@ fn unfound(variables: &[String], holds_for_any: &[HoldsForAny]) -> String {
 mod tests {
     use super::*;
     use promise_tracker::components::{Agent, Behavior};
-    use promise_tracker::display::displayed;
+    use promise_tracker::display::{displayed, ViewOptions};
     use promise_tracker::resolve::Offer;
 
     fn bc(name: &str, conditions: &[&str]) -> Behavior {
@@ -613,14 +613,14 @@ wants:
     /// drawn are off the Overview graph, and on it with the option off.
     #[test]
     fn samples_lose_the_agents_only_an_unneeded_alternative_reached() {
-        use promise_tracker::promise_graph::{promise_graph, promise_graph_with};
+        use promise_tracker::promise_graph::promise_graph_with;
 
         let dir = std::env::temp_dir().join(format!("pt-sample-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("kube.yaml"), SAMPLE).unwrap();
         let tracker = cli::load_tracker(&vec![dir.to_str().unwrap().to_string()], false);
         std::fs::remove_dir_all(&dir).unwrap();
-        let plain = promise_graph(&tracker);
+        let plain = promise_graph_with(&tracker, ViewOptions::PLAIN);
         let alternatives = ViewOptions {
             fold_alternatives: true,
             ..ViewOptions::PLAIN

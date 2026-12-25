@@ -369,30 +369,9 @@ pub fn PromiseGraphView(
     let sim_for_file = sim_label.clone();
     let frame_title = Signal::derive(move || format!("Overview - Simulation {}", sim_for_title));
     let frame_subtitle = Signal::derive(move || {
-        let opts = options.get();
-        let mut rules: Vec<&str> = vec![];
-        if opts.collectives {
-            rules.push("SuperAgents folded");
-        }
-        if opts.fold_self {
-            rules.push("self promises inside");
-        }
-        if opts.bundle {
-            rules.push("bundled");
-        }
-        // Said only when on, so an export without it reads as it always has.
-        if opts.fold_alternatives {
-            rules.push("unneeded alternatives folded");
-        }
-        let folded = if rules.is_empty() {
-            "nothing folded".to_string()
-        } else {
-            rules.join(", ")
-        };
         format!(
-            "{}{} - generated {}",
-            folded,
-            if opts.mark_bound { ", bound values marked" } else { "" },
+            "{} - generated {}",
+            options.get().describe(),
             generated_at()
         )
     });

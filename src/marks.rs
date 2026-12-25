@@ -29,8 +29,8 @@
 //! A listing whose row is one want, one promise or one condition of one
 //! promise reads the fine one ([`Marks::want`], [`Marks::made`],
 //! [`Marks::condition`]), so a row shows only what its own declaration
-//! substituted. A trail reads neither: it carries its own spans
-//! ([`crate::trace::Trail::labels`]).
+//! substituted. A trail reads neither: it carries its own spans, and marks
+//! its cards from those ([`crate::trace::CardLabels`]).
 
 use crate::components::{mark_spans, merge_spans, Behavior, Pattern};
 use crate::resolve::{is_too_long, Resolution, Spans};

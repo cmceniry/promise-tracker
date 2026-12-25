@@ -1,5 +1,6 @@
-use crate::components::{mark_spans, merge_spans, Behavior};
-use crate::text;
+#[cfg(test)]
+use crate::components::mark_spans;
+use crate::components::{merge_spans, Behavior};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -261,8 +262,10 @@ impl Resolution {
 
     /// The name as whoever needs it wrote it, substituted values in `<>`:
     /// `<A1> reads R1`. The plain name when nothing was substituted. Display
-    /// only; never a behavior name.
-    pub fn marked_name(&self) -> String {
+    /// only; never a behavior name. For the tests, as are the two below: a
+    /// view keeps the spans beside the plain name until its labels are written.
+    #[cfg(test)]
+    pub(crate) fn marked_name(&self) -> String {
         mark_spans(&self.behavior_name, &self.bound)
     }
 
@@ -270,11 +273,14 @@ impl Resolution {
     /// in [`Resolution::marked_name`], and every promise that names it
     /// through a variable. An offer answering a gathered row keeps a behavior
     /// of its own and adds nothing here.
-    pub fn marked_name_with_offers(&self) -> String {
+    #[cfg(test)]
+    pub(crate) fn marked_name_with_offers(&self) -> String {
         mark_spans(&self.behavior_name, &self.spans_with_offers())
     }
 
-    /// The parts of the name [`Resolution::marked_name_with_offers`] marks.
+    /// The parts of the name either side filled in: whoever needs it
+    /// ([`Resolution::get_bound`]), and every promise that names it through a
+    /// variable.
     pub(crate) fn spans_with_offers(&self) -> Spans {
         let mut spans = self.bound.clone();
         for offer in self
@@ -292,7 +298,8 @@ impl Resolution {
     /// The behavior `offer` keeps for this resolution, with what both sides
     /// filled in marked. For a gathered row that is the concrete behavior the
     /// offer matched, marked where the goal's variables fell.
-    pub fn marked_offer(&self, offer: &Offer) -> String {
+    #[cfg(test)]
+    pub(crate) fn marked_offer(&self, offer: &Offer) -> String {
         mark_spans(self.kept_by(offer), &offer.kept_spans(&self.bound))
     }
 
@@ -309,13 +316,14 @@ impl Resolution {
     ///
     /// Equality and `Debug` leave the display-only spans out, so this is how
     /// a test says what they are.
-    #[doc(hidden)]
-    pub fn marked_outline(&self) -> Vec<String> {
+    #[cfg(test)]
+    pub(crate) fn marked_outline(&self) -> Vec<String> {
         let mut out = vec![];
         self.outline_into(0, &mut out);
         out
     }
 
+    #[cfg(test)]
     fn outline_into(&self, depth: usize, out: &mut Vec<String>) {
         out.push(format!("{}{}", "  ".repeat(depth), self.marked_name()));
         for offer in self
@@ -424,13 +432,10 @@ impl Resolution {
         &self.unsatisfying_offers
     }
 
-    /// The tree as the CLI prints it, a line per path
-    /// (`b1 |-> a1 &-> c1 |-> ?`), what is held in green and what is not in
-    /// red: the Text view's rows in another notation.
-    pub fn to_colorized_compressed_strings(&self) -> Vec<String> {
-        text::colorized(self, true)
-    }
-
+    /// The tree as plain text, a line per path (`b1 |-> a1 &-> c1 |-> ?`), for
+    /// tests to compare. What the CLI prints is
+    /// [`Tree::colorized`](crate::text::Tree::colorized). With `use_color`
+    /// the arrows to the offers are colored.
     pub fn to_strings_compressed(&self, use_color: bool) -> Vec<String> {
         if self.satisfying_offers.len() == 0 && self.unsatisfying_offers.len() == 0 {
             return vec![format!(
@@ -481,11 +486,6 @@ impl Resolution {
         }
         ret[0].replace_range(0..self.behavior_name.len(), &self.behavior_name);
         ret
-    }
-
-    /// [`Resolution::to_colorized_compressed_strings`] with a line per name.
-    pub fn to_colorized_strings(&self) -> Vec<String> {
-        text::colorized(self, false)
     }
 }
 
@@ -987,6 +987,7 @@ impl Offer {
         &self.resolved_conditions
     }
 
+    /// As [`Resolution::to_strings_compressed`], for one offer.
     pub fn to_strings_compressed(&self, use_color: bool) -> Vec<String> {
         if self.resolved_conditions.len() == 0 {
             return vec![format!("{}", self.agent_name)];
@@ -1002,16 +1003,6 @@ impl Offer {
         }
         ret[0].replace_range(0..self.agent_name.len(), &self.agent_name);
         ret
-    }
-
-    /// As [`Resolution::to_colorized_compressed_strings`], for one offer.
-    pub fn to_colorized_compressed_strings(&self) -> Vec<String> {
-        text::colorized_offer(self, true)
-    }
-
-    /// As [`Resolution::to_colorized_strings`], for one offer.
-    pub fn to_colorized_strings(&self) -> Vec<String> {
-        text::colorized_offer(self, false)
     }
 }
 
@@ -1242,131 +1233,5 @@ mod tests_offer {
                 )
             ],
         )
-    }
-
-    #[test]
-    fn test_to_colorized_compressed_string() {
-        assert_eq!(
-            Offer::new("a1").to_colorized_compressed_strings(),
-            vec![format!("{}", "a1".green(),)]
-        );
-
-        assert_eq!(
-            Resolution::new("b1").to_colorized_compressed_strings(),
-            vec![format!("{} {} {}", "b1".red(), "|->".red(), "?".red())],
-        );
-
-        assert_eq!(
-            Offer::new_conditional("a1", vec![Resolution::new("b1")])
-                .to_colorized_compressed_strings(),
-            vec![format!(
-                "{} {} {} {} {}",
-                "a1".red(),
-                "&->".red(),
-                "b1".red(),
-                "|->".red(),
-                "?".red()
-            )],
-        );
-
-        assert_eq!(
-            Offer::new_conditional(
-                "a1",
-                vec![Resolution::new("b1").add_satisfying_offer(Offer::new("a2"))]
-            )
-            .to_colorized_compressed_strings(),
-            vec![format!(
-                "{} {} {} {} {}",
-                "a1".green(),
-                "&->".green(),
-                "b1".green(),
-                "|->".green(),
-                "a2".green(),
-            )],
-        );
-
-        assert_eq!(
-            Offer::new_conditional(
-                "a1",
-                vec![
-                    Resolution::new("b2").add_satisfying_offer(Offer::new("a2")),
-                    Resolution::new("b3"),
-                ]
-            )
-            .to_colorized_compressed_strings(),
-            vec![
-                format!(
-                    "{} {} {} {} {}",
-                    "a1".red(),
-                    "&->".green(),
-                    "b2".green(),
-                    "|->".green(),
-                    "a2".green(),
-                ),
-                format!(
-                    "{} {} {} {} {}",
-                    "  ".red(),
-                    "&->".red(),
-                    "b3".red(),
-                    "|->".red(),
-                    "?".red()
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn test_to_colorized_string() {
-        assert_eq!(
-            Offer::new("a1").to_colorized_strings(),
-            vec!["a1".green().to_string(),],
-        );
-
-        assert_eq!(
-            Resolution::new("b1").to_colorized_strings(),
-            vec![
-                "b1".red().to_string(),
-                format!("  {} {}", "|->".red(), "?".red())
-            ],
-        );
-
-        assert_eq!(
-            Offer::new_conditional("a1", vec![Resolution::new("b2")]).to_colorized_strings(),
-            vec![
-                "a1".red().to_string(),
-                format!("  {} {}", "&->".red(), "b2".red()),
-                format!("    {} {}", "|->".red(), "?".red()),
-            ],
-        );
-
-        assert_eq!(
-            Offer::new_conditional("a1", vec![Resolution::new("b2"), Resolution::new("b3")])
-                .to_colorized_strings(),
-            vec![
-                "a1".red().to_string(),
-                format!("  {} {}", "&->".red(), "b2".red()),
-                format!("    {} {}", "|->".red(), "?".red()),
-                format!("  {} {}", "&->".red(), "b3".red()),
-                format!("    {} {}", "|->".red(), "?".red()),
-            ],
-        );
-
-        assert_eq!(
-            Offer::new_conditional(
-                "a1",
-                vec![
-                    Resolution::new("b2").add_satisfying_offer(Offer::new("a2")),
-                    Resolution::new("b3"),
-                ]
-            )
-            .to_colorized_strings(),
-            vec![
-                "a1".red().to_string(),
-                format!("  {} {}", "&->".green(), "b2".green()),
-                format!("    {} {}", "|->".green(), "a2".green()),
-                format!("  {} {}", "&->".red(), "b3".red()),
-                format!("    {} {}", "|->".red(), "?".red()),
-            ],
-        );
     }
 }

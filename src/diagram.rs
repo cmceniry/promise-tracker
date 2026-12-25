@@ -1,10 +1,11 @@
 //! Sequence diagram generation for Mermaid visualization.
 //!
 //! Generates Mermaid sequence diagram DSL showing promise resolution flows
-//! between components and behaviors.
+//! between components and behaviors. A [`Sequence`] is asked for through
+//! [`crate::display`], which has the options and their order.
 
 use crate::components::mark_spans_with;
-use crate::display::{self, is_self_offer, ChainView, Name, ViewOptions};
+use crate::display::{is_self_offer, ChainView, Name};
 use crate::resolve::{Offer, Resolution};
 
 /// The sequence diagram of one resolution, as the tree of steps it is before
@@ -377,39 +378,29 @@ impl ChainView for Sequence {
     }
 }
 
-/// Generate a Mermaid sequence diagram DSL string from resolution data.
-///
-/// # Arguments
-/// * `component` - The component (agent) requesting the behavior
-/// * `behavior` - The behavior being resolved
-/// * `resolution` - The resolution data from the tracker
-///
-/// # Returns
-/// A string containing the complete Mermaid sequence diagram DSL.
-pub fn diagram(component: &str, behavior: &str, resolution: &Resolution) -> String {
-    diagram_with(component, behavior, resolution, ViewOptions::PLAIN)
-}
-
-/// Generate a Mermaid sequence diagram DSL string, choosing what to draw.
-///
-/// See [`diagram`] for the default rendering, and [`display::shown`], which
-/// this is for a [`Sequence`], for what the options do. `behavior` is the
-/// resolution's own name.
-pub fn diagram_with(
-    component: &str,
-    behavior: &str,
-    resolution: &Resolution,
-    options: ViewOptions,
-) -> String {
-    debug_assert_eq!(behavior, resolution.get_behavior_name());
-    display::shown::<Sequence>(Some(component), resolution, options)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::components::{Agent, Behavior};
+    use crate::display::{self, ViewOptions};
     use crate::Tracker;
+
+    /// The diagram of `resolution`, which is of `behavior`, as `component`
+    /// needs it.
+    fn diagram_with(
+        component: &str,
+        behavior: &str,
+        resolution: &Resolution,
+        options: ViewOptions,
+    ) -> String {
+        assert_eq!(behavior, resolution.get_behavior_name());
+        display::shown::<Sequence>(Some(component), resolution, options)
+    }
+
+    /// [`diagram_with`], with no option on.
+    fn diagram(component: &str, behavior: &str, resolution: &Resolution) -> String {
+        diagram_with(component, behavior, resolution, ViewOptions::PLAIN)
+    }
 
     /// Mermaid will not render a rect that was opened around nothing.
     fn assert_no_empty_rect(dsl: &str) {
@@ -540,10 +531,6 @@ mod tests {
                 "        end\n",
                 "    end",
             )
-        );
-        assert_eq!(
-            diagram("c1", "b1", &resolution),
-            diagram_with("c1", "b1", &resolution, ViewOptions::PLAIN)
         );
     }
 

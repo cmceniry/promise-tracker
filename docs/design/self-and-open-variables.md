@@ -222,10 +222,10 @@ Where each view takes its label from, with the option on:
 | View | Label |
 |---|---|
 | Overview graph | `fold::mark`, as the last of the Overview's stages (`display::graph_labelled`): each promise on a line by `Marks::edge(source, target, behavior)`; a missing behavior's node by `Marks::needed`; each want on the unsatisfied strip by `Marks::want(agent, want)`, as its agent wrote it |
-| Detailed, Text | the spans of the resolution itself, kept beside each row's plain name: the heading as `Resolution::marked_name` (from `Resolved::want`), each behavior row under it as `marked_name_with_offers`, an offer's row under a gathered row as `Resolution::marked_offer` |
+| Detailed, Text | the spans of the resolution itself, kept beside each row's plain name: the heading by what the want's agent filled in (`Resolution::get_bound`, from `Resolved::want`); each behavior row under it by that together with what the promises for it name through a variable (`Resolution::spans_with_offers`); an offer's row under a gathered row by both sides' spans (`Offer::kept_spans`) |
 | Detailed, Sequence | the spans of the resolution itself, kept beside each step's plain name: each arrow by the offer's and the needing side's spans together; the marks are written `#lt;` `#gt;` so Mermaid draws them rather than reading markup |
 | Detailed, behavior select and frame subtitle | `Tracker::marked_want(component, want)` (`ViewOptions::want_label`) |
-| Trace | wants list and frame title `Tracker::marked_want(agent, want)`; cards and their needs `Trail::labels_when`, from the spans the trail took from its own resolution, with no whole-tracker `Marks` built: the want card as its agent wrote it; a need row as the one condition it stands for filled it in, with what the answering promise names through a variable; a promise card by its own promise and every need reaching it on the trail; a missing card by the needs reaching it |
+| Trace | wants list and frame title `Tracker::marked_want(agent, want)`; cards and their needs `CardLabels`, written in the last stage (`display::labelled`) from the spans the trail took from its own resolution, with no whole-tracker `Marks` built: the want card as its agent wrote it; a need row as the one condition it stands for filled it in, with what the answering promise names through a variable; a promise card by its own promise and every need reaching it on the trail; a missing card by the needs reaching it |
 | Inventory, Agents | a promise `Marks::made(agent, promise, promise)`; its conditions `Marks::condition(agent, promise, …)` |
 | Inventory, Behaviors | list and heading `Marks::any`; a provider's pattern and a consumer's promise `made_by(row agents, …)`; a provider's conditions `condition_by(row agents, the behavior, …)` |
 | Inventory, Unsatisfied | the want `want_by(row agents, …)`; a cause `Marks::condition(site agent, site promise, cause)`; the promise it is a condition of `Marks::promise(site agent, …)` |
@@ -327,9 +327,8 @@ As built:
   moves a folded promise's rows, spans and all, to the card that takes them
   over; `bundled()` merges the spans of the rows it merges into one, and of
   no others. What a promise names through a variable is kept by (agent,
-  behavior). `Trail::labels_when(options)` builds the labels from those;
-  `Trail::labels(marks)` is the same with marking taken from whether the
-  tracker substitutes anything at all. Not serialized.
+  behavior). None of it is serialized. The trail's last stage
+  (`display::labelled`) writes the labels (`CardLabels`) from it.
 - Views that already walk a resolution — the text view, the sequence
   diagram — take the spans off it with the names, and mark from them when the
   labels are written.

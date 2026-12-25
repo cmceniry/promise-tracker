@@ -1,6 +1,6 @@
 # A simulation as displayed
 
-**Status**: Decided; #45 to #48 are in, issue #49 implements the rest
+**Status**: Implemented, in issues #43 to #49
 **Date**: 2026-12-24
 
 ## Goal
@@ -10,9 +10,8 @@ options, owns the order the options apply in, and hands each view and each
 CLI command finished data. A view maps nothing and orders nothing.
 
 This records what issue #43 decided, so that the parts that follow do not
-reopen it. Where the code does something else today, the text says so. Names
-of functions may change; what they take, what they give and their order do
-not.
+reopen it. Names of functions may change; what they take, what they give and
+their order do not.
 
 ## Where it lives
 
@@ -28,9 +27,9 @@ applying the options by itself.
 ## One options type
 
 `ViewOptions` is in the core, with `describe` and `want_label`, and is what
-every entry point takes. It replaced `QueryOptions`, `DiagramOptions`,
-`FoldOptions` and the bare `bool`s on `promise_graph_with`, `trail_with` and
-`Trail::labels_when`.
+every entry point takes. It replaced three structs, one each for the queries,
+the diagram and the Overview's fold, and the bare `bool`s the graph and the
+trail took.
 
 | Switch | Field | Says |
 |---|---|---|
@@ -50,9 +49,9 @@ every entry point takes. It replaced `QueryOptions`, `DiagramOptions`,
 - **The reader's groups do not ride along.** They are a drawing kept in the
   browser, not an option. The Overview's fold takes `&[GroupSpec]` as an
   argument of its own, and still folds the groups before the other rules.
-- **Older options still read.** `ViewOptions` is serialized as `QueryOptions`
-  was, and a field that is absent takes its value from `PLAIN`. Nothing but a
-  test reads one today, and nothing stored a `FoldOptions`.
+- **Older options still read.** `ViewOptions` is serialized as the queries' own
+  options were, and a field that is absent takes its value from `PLAIN`.
+  Nothing but a test reads one today, and nothing stored the Overview's.
 
 Dropped: *a `Default` equal to `PLAIN`*, which the UI would have to remember
 not to use; and *keeping the three structs behind one mapping*, which leaves
@@ -166,7 +165,8 @@ function that the view puts in a memo of its own:
 - The Text view's export reads the memo the view is drawn from, so it has
   nothing to give while a message stands in for the rows.
 - For a caller with nothing to memoize, the module gives the three in one
-  call.
+  call (`shown`, `shown_want`). The calls each chain view had of its own are
+  gone (#49).
 
 The self fold is the second stage in the Sequence and Text views too, where it
 was part of the walk. Steps and rows therefore keep who needs and who offers,
@@ -260,13 +260,14 @@ Dropped: *no new flags*, each command setting the flags it has on top of
 > unneeded alternatives folded, bound values marked
 
 Each is said only when on, and "nothing folded" when no fold is. Every frame
-subtitle and export uses it. This changes text that is exported:
-"self-fulfilling promises folded" in the Detailed and Trace views, "self
-promises inside" and "bundled" in the Overview.
+subtitle and export uses it. Until #49 a self promise was "self-fulfilling" in
+the Detailed and Trace views, and the Overview had words of its own.
 
-The Inventory's sentence for an empty list ("provides nothing once …") says
-why that list is empty, not how the view is folded. It stays a sentence of
-its own, naming the switches the same way.
+A sentence that says why something is empty, and not how the view is folded,
+stays a sentence of its own and names the switches the same way: the
+Inventory's "provides nothing once self promises and unneeded alternatives are
+folded" and "is only a self promise, folded away", and the Text view's "self
+promises are folded" where no row is left.
 
 ## Staying as they are
 
@@ -277,6 +278,9 @@ too:
   deeper indent. Mermaid does not read indentation.
 - A behavior's consumers in the Inventory still name a promise that is folded
   away ("needed for templates by web").
+
+The Sequence's note when nothing is left stays as well, "… is self-provided and
+hidden": it is part of the diagram's text and keeps its words.
 
 ## What each part takes from this
 

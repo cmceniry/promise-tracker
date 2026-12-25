@@ -1,9 +1,10 @@
 //! The Text view: a resolution tree as nested lines, each saying what it is.
 //! [`Tree`] is what the view is until its labels are written, [`Row`] what is
 //! drawn. Drawing is left to the caller. The CLI prints the same tree in a
-//! notation of its own ([`Tree::colorized`]).
+//! notation of its own ([`Tree::colorized`]). A tree is asked for through
+//! [`crate::display`], which has the options and their order.
 
-use crate::display::{self, is_self_offer, ChainView, Name, ViewOptions};
+use crate::display::{is_self_offer, ChainView, Name};
 use crate::marks::Marks;
 use crate::resolve::{Offer, Resolution};
 use colored::{ColoredString, Colorize};
@@ -626,27 +627,17 @@ impl Tree {
     }
 }
 
-/// `resolution` as [`Tree::colorized`] prints it, with nothing folded.
-pub(crate) fn colorized(resolution: &Resolution, compressed: bool) -> Vec<String> {
-    Tree::walk(None, resolution).colorized(compressed, None)
-}
-
-/// One offer as [`Tree::colorized`] prints it, with nothing folded.
-pub(crate) fn colorized_offer(offer: &Offer, compressed: bool) -> Vec<String> {
-    offer_node(offer, true).colorized(offer.get_agent_name(), compressed, false)
-}
-
-/// The rows of the Text view for one resolution: [`display::shown`] for a
-/// [`Tree`].
-pub fn view_rows(component: &str, resolution: &Resolution, options: ViewOptions) -> Vec<Row> {
-    display::shown::<Tree>(Some(component), resolution, options)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::components::{Agent, Behavior};
+    use crate::display::{self, ViewOptions};
     use crate::Tracker;
+
+    /// The rows of the view for `resolution`, as `component` needs it.
+    fn view_rows(component: &str, resolution: &Resolution, options: ViewOptions) -> Vec<Row> {
+        display::shown::<Tree>(Some(component), resolution, options)
+    }
 
     const FOLD_SELF: ViewOptions = ViewOptions {
         fold_self: true,
@@ -1465,7 +1456,7 @@ provides:
             "OPTION: z \u{2014} {{v}} is up \u{2192} <b> is up, \
              {{v}} is up \u{2192} <abc> is up, z is ok \u{00d7}3"
         );
-        let sequence = crate::diagram::diagram_with("w", "page", &page, options(false));
+        let sequence = display::shown::<crate::diagram::Sequence>(Some("w"), &page, options(false));
         assert!(
             sequence.contains("web ->> z: b is up, abc is up, z is ok \u{00d7}3\n"),
             "{}",
@@ -1681,26 +1672,48 @@ provides:
     /// Set for the process that prints in color.
     const COLORED: &str = "PRINTED_TREE_COLORED";
 
-    /// Whether to color is one setting for the whole process, so this runs in
-    /// one of its own: this test binary, started again for this test alone.
+    /// Whether this process prints in color, for the test `name` of this
+    /// module. That is one setting for the whole process, so the test runs in
+    /// one of its own: this test binary, started again for that test alone.
+    /// Where this is false, that has run and passed.
+    fn in_color(name: &str) -> bool {
+        if std::env::var(COLORED).is_ok() {
+            colored::control::set_override(true);
+            return true;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(format!("text::tests::{}", name))
+            .env(COLORED, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        let failed = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success(), "{}\n{}", said, failed);
+        assert!(said.contains("1 passed"), "the test did not run: {}", said);
+        false
+    }
+
+    /// `text` in green, for what is held.
+    fn g(text: &str) -> String {
+        format!("\u{1b}[32m{}\u{1b}[0m", text)
+    }
+
+    /// `text` in red, for what is not.
+    fn r(text: &str) -> String {
+        format!("\u{1b}[31m{}\u{1b}[0m", text)
+    }
+
+    /// `resolution` as the CLI prints it, with nothing folded.
+    fn printed(resolution: &Resolution, compressed: bool) -> Vec<String> {
+        Tree::walk(None, resolution).colorized(compressed, None)
+    }
+
     #[test]
     fn a_printed_tree_is_green_where_it_is_held_and_red_where_it_is_not() {
-        if std::env::var(COLORED).is_err() {
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "--nocapture"])
-                .arg("text::tests::a_printed_tree_is_green_where_it_is_held_and_red_where_it_is_not")
-                .env(COLORED, "1")
-                .output()
-                .unwrap();
-            let said = String::from_utf8_lossy(&child.stdout);
-            let failed = String::from_utf8_lossy(&child.stderr);
-            assert!(child.status.success(), "{}\n{}", said, failed);
-            assert!(said.contains("1 passed"), "the test did not run: {}", said);
+        if !in_color("a_printed_tree_is_green_where_it_is_held_and_red_where_it_is_not") {
             return;
         }
-        colored::control::set_override(true);
-        let g = |text: &str| format!("\u{1b}[32m{}\u{1b}[0m", text);
-        let r = |text: &str| format!("\u{1b}[31m{}\u{1b}[0m", text);
 
         // An offer's arrow says whether it is held, its name whether its
         // conditions are: a1 is not held with nothing wrong under it.
@@ -1712,7 +1725,7 @@ provides:
                 vec![c1(), Resolution::new("c2")],
             ));
         assert_eq!(
-            b1.to_colorized_strings(),
+            printed(&b1, false),
             vec![
                 r("b1"),
                 format!("  {} {}", r("|->"), g("a1")),
@@ -1728,7 +1741,7 @@ provides:
         let c1_line = format!("{} {} {}", g("c1"), g("|->"), g("p"));
         let c2_line = format!("{} {} {}", r("c2"), r("|->"), r("?"));
         assert_eq!(
-            b1.to_colorized_compressed_strings(),
+            printed(&b1, true),
             vec![
                 format!("{} {} {} {} {}", r("b1"), r("|->"), g("a1"), g("&->"), c1_line),
                 format!("{} {} {} {} {}", r("  "), r("|->"), r("a2"), g("&->"), c1_line),
@@ -1751,6 +1764,137 @@ provides:
                 format!("    {} {}", g("&->"), g("x")),
                 format!("      {} {}", g("|->"), g("b")),
                 format!("    {} {}", r("&->"), r("y")),
+                format!("      {} {}", r("|->"), r("?")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_printed_tree_has_a_line_per_path_when_compressed() {
+        if !in_color("a_printed_tree_has_a_line_per_path_when_compressed") {
+            return;
+        }
+        // One offer that asks for nothing, and none at all.
+        assert_eq!(
+            printed(&sole("b1", true, Offer::new("a1")), true),
+            vec![format!("{} {} {}", g("b1"), g("|->"), g("a1"))]
+        );
+        assert_eq!(
+            printed(&Resolution::new("b1"), true),
+            vec![format!("{} {} {}", r("b1"), r("|->"), r("?"))]
+        );
+
+        // An offer on one condition, not held and held.
+        let unmet = Offer::new_conditional("a1", vec![Resolution::new("b2")]);
+        assert_eq!(
+            printed(&sole("b1", false, unmet), true),
+            vec![format!(
+                "{} {} {} {} {} {} {}",
+                r("b1"),
+                r("|->"),
+                r("a1"),
+                r("&->"),
+                r("b2"),
+                r("|->"),
+                r("?")
+            )]
+        );
+        let b2 = || sole("b2", true, Offer::new("a2"));
+        assert_eq!(
+            printed(
+                &sole("b1", true, Offer::new_conditional("a1", vec![b2()])),
+                true
+            ),
+            vec![format!(
+                "{} {} {} {} {} {} {}",
+                g("b1"),
+                g("|->"),
+                g("a1"),
+                g("&->"),
+                g("b2"),
+                g("|->"),
+                g("a2")
+            )]
+        );
+
+        // On one of each: the second line has blanks for what the first says.
+        let mixed = Offer::new_conditional("a1", vec![b2(), Resolution::new("b3")]);
+        assert_eq!(
+            printed(&sole("b1", false, mixed), true),
+            vec![
+                format!(
+                    "{} {} {} {} {} {} {}",
+                    r("b1"),
+                    r("|->"),
+                    r("a1"),
+                    g("&->"),
+                    g("b2"),
+                    g("|->"),
+                    g("a2")
+                ),
+                format!(
+                    "{} {} {} {} {} {} {}",
+                    r("  "),
+                    r("   "),
+                    r("  "),
+                    r("&->"),
+                    r("b3"),
+                    r("|->"),
+                    r("?")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_printed_tree_has_a_line_per_name_otherwise() {
+        if !in_color("a_printed_tree_has_a_line_per_name_otherwise") {
+            return;
+        }
+        assert_eq!(
+            printed(&sole("b1", true, Offer::new("a1")), false),
+            vec![g("b1"), format!("  {} {}", g("|->"), g("a1"))]
+        );
+        assert_eq!(
+            printed(&Resolution::new("b1"), false),
+            vec![r("b1"), format!("  {} {}", r("|->"), r("?"))]
+        );
+
+        let a1_on = |conditions: Vec<Resolution>| {
+            let offer = Offer::new_conditional("a1", conditions);
+            printed(&sole("b1", false, offer), false)
+        };
+        assert_eq!(
+            a1_on(vec![Resolution::new("b2")]),
+            vec![
+                r("b1"),
+                format!("  {} {}", r("|->"), r("a1")),
+                format!("    {} {}", r("&->"), r("b2")),
+                format!("      {} {}", r("|->"), r("?")),
+            ]
+        );
+        assert_eq!(
+            a1_on(vec![Resolution::new("b2"), Resolution::new("b3")]),
+            vec![
+                r("b1"),
+                format!("  {} {}", r("|->"), r("a1")),
+                format!("    {} {}", r("&->"), r("b2")),
+                format!("      {} {}", r("|->"), r("?")),
+                format!("    {} {}", r("&->"), r("b3")),
+                format!("      {} {}", r("|->"), r("?")),
+            ]
+        );
+        assert_eq!(
+            a1_on(vec![
+                sole("b2", true, Offer::new("a2")),
+                Resolution::new("b3")
+            ]),
+            vec![
+                r("b1"),
+                format!("  {} {}", r("|->"), r("a1")),
+                format!("    {} {}", g("&->"), g("b2")),
+                format!("      {} {}", g("|->"), g("a2")),
+                format!("    {} {}", r("&->"), r("b3")),
                 format!("      {} {}", r("|->"), r("?")),
             ]
         );

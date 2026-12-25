@@ -10,10 +10,12 @@
 //!
 //! Depth is a column in the view: the want, who promises it, what that rests
 //! on, and so on to the right.
+//!
+//! A [`Trail`] is asked for through [`crate::display`], which has the options
+//! and their order.
 
 use crate::components::{mark_spans, merge_spans};
-use crate::display::{self, ChainView, ViewOptions};
-use crate::marks::Marks;
+use crate::display::{is_self_offer, ChainView};
 use crate::resolve::{Gap, Offer, Resolution, Spans};
 use crate::Tracker;
 use serde::{Deserialize, Serialize};
@@ -58,8 +60,8 @@ pub struct TrailCard {
     pub agent: Option<String>,
     pub satisfied: bool,
     pub needs: Vec<Need>,
-    /// The promises a bundled card stands for, in trail order; see
-    /// [`Trail::bundled`]. Empty on a card that stands for one promise.
+    /// The promises a bundled card stands for, in trail order. Empty on a
+    /// card that stands for one promise.
     #[serde(default)]
     pub promises: Vec<BundledPromise>,
     /// Why a missing card's behavior has no offers, as resolution gave it
@@ -113,8 +115,8 @@ pub struct Trail {
     /// depth first through the resolution, so within a column the cards hanging
     /// under one parent sit together.
     pub cards: Vec<TrailCard>,
-    /// Where substituted values sit in the names on this trail, for
-    /// [`Trail::labels`]. Display only: the cards keep plain names. Not
+    /// Where substituted values sit in the names on this trail, for its
+    /// labels ([`CardLabels`]). Display only: the cards keep plain names. Not
     /// serialized, so a trail read back is labelled plainly.
     #[serde(skip)]
     spans: TrailSpans,
@@ -266,7 +268,7 @@ impl Trail {
     /// the same bundle become one need naming both behaviors. Want and missing
     /// cards are never merged. Columns do not move, references are re-marked
     /// in card order, and ids are positions again.
-    pub fn bundled(self) -> Trail {
+    fn bundled(self) -> Trail {
         // Which bundle each card falls in, bundles in order of first card.
         let mut bundle_of: Vec<usize> = Vec::with_capacity(self.cards.len());
         let mut bundles: Vec<Vec<usize>> = vec![];
@@ -389,7 +391,7 @@ impl Trail {
     /// under the holder instead. Cards nothing reaches any more are dropped,
     /// depths are re-measured from the want, and references are re-marked, so
     /// the result reads the same as a trail built that way from the start.
-    pub fn without_own_promises(self) -> Trail {
+    fn without_own_promises(self) -> Trail {
         if self.cards.is_empty() {
             return self;
         }
@@ -496,23 +498,6 @@ impl Trail {
     }
 }
 
-impl Trail {
-    /// [`Trail::labels_when`], marking unless `marks` is empty: the option
-    /// is off, or the contract substitutes nothing anywhere.
-    pub fn labels(&self, marks: &Marks) -> Vec<CardLabels> {
-        self.labels_when(ViewOptions {
-            mark_bound: !marks.is_empty(),
-            ..ViewOptions::PLAIN
-        })
-    }
-
-    /// What every card says, by card id: the last stage of
-    /// [`crate::display`] alone.
-    pub fn labels_when(&self, options: ViewOptions) -> Vec<CardLabels> {
-        display::labelled(self, options)
-    }
-}
-
 /// What one card says when substituted values are marked.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CardLabels {
@@ -557,7 +542,7 @@ impl Trail {
     /// way down from this want, and nothing another want or another promise
     /// did with the same text. Not `marking`, every label is the plain
     /// name. The trail needs nothing else to mark itself, so a view has no
-    /// whole-tracker [`Marks`] to build for it.
+    /// whole-tracker [`Marks`](crate::marks::Marks) to build for it.
     ///
     /// - The want card: as its agent wrote the want.
     /// - A need: what the condition it stands for filled in, together with
@@ -772,7 +757,7 @@ impl TrailBuilder {
                 behavior: behavior.to_string(),
                 card,
                 reference,
-                own: display::is_self_offer(holder.as_deref(), agent),
+                own: is_self_offer(holder.as_deref(), agent),
             });
             self.spans.needs[under].push(filled);
             if !reference {
@@ -784,24 +769,15 @@ impl TrailBuilder {
     }
 }
 
-/// The trail for one agent's want.
-///
-/// The agent names the want card and says how the want was written
-/// ([`Resolved::want`](crate::resolve::Resolved::want)); resolution is by behavior, so two agents
-/// wanting the same thing get the same cards under different headers.
-pub fn trail(tracker: &Tracker, agent: &str, want: &str) -> Trail {
-    trail_with(tracker, agent, want, ViewOptions::PLAIN)
-}
-
-/// [`trail`] with display options: the first stage of [`crate::display`]
-/// alone, which reads [`ViewOptions::for_walk`].
-pub fn trail_with(tracker: &Tracker, agent: &str, want: &str, options: ViewOptions) -> Trail {
-    display::walked_want(tracker, agent, want, options)
-}
-
 impl ChainView for Trail {
+    /// What every card says, by card id.
     type Shown = Vec<CardLabels>;
 
+    /// The agent names the want card. How it wrote the want comes with the
+    /// resolution, which should come from
+    /// [`Resolved::want`](crate::resolve::Resolved::want). The rest goes by
+    /// behavior, so two agents wanting the same thing get the same cards under
+    /// different headers.
     fn walk(agent: Option<&str>, resolution: &Resolution) -> Trail {
         let want = resolution.get_behavior_name();
         let mut builder = TrailBuilder::new();
@@ -834,6 +810,8 @@ impl ChainView for Trail {
 mod tests {
     use super::*;
     use crate::components::{Agent, Behavior};
+    use crate::display::{self, ViewOptions};
+    use crate::marks::Marks;
 
     const ALTERNATIVES: ViewOptions = ViewOptions {
         fold_alternatives: true,
@@ -843,6 +821,16 @@ mod tests {
         mark_bound: true,
         ..ViewOptions::PLAIN
     };
+
+    /// The trail for what `agent` wants, after the first stage alone.
+    fn trail_with(tracker: &Tracker, agent: &str, want: &str, options: ViewOptions) -> Trail {
+        display::walked_want(tracker, agent, want, options)
+    }
+
+    /// [`trail_with`], with no option on.
+    fn trail(tracker: &Tracker, agent: &str, want: &str) -> Trail {
+        trail_with(tracker, agent, want, ViewOptions::PLAIN)
+    }
 
     fn card<'a>(t: &'a Trail, behavior: &str, agent: Option<&str>) -> &'a TrailCard {
         t.cards
@@ -1158,10 +1146,9 @@ mod tests {
     #[test]
     fn labels_mark_each_card_and_each_need() {
         let tracker = crate::marks::tracker(crate::marks::IAM);
-        let marks = Marks::new(&tracker);
         let want = "Read Secret Contents appsecret by appname";
         let t = trail(&tracker, "appname", want);
-        let labels = t.labels(&marks);
+        let labels = display::labelled(&t, MARKED);
         assert_eq!(labels.len(), t.cards.len());
 
         let label = |behavior: &str, agent: &str| -> &CardLabels {
@@ -1219,10 +1206,9 @@ mod tests {
             Behavior::build("a2 is fed"),
             Behavior::build("a2 is up, mostly"),
         ]));
-        let marks = Marks::new(&tracker);
 
         let t = trail(&tracker, "a1", "b1").bundled();
-        let labels = t.labels(&marks);
+        let labels = display::labelled(&t, MARKED);
         let a3 = t
             .cards
             .iter()
@@ -1247,7 +1233,7 @@ mod tests {
         plain.add_agent(Agent::build("a1").with_wants(vec![Behavior::build("b1")]));
         plain.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b1")]));
         let t = trail(&plain, "a1", "b1");
-        for (card, labels) in t.cards.iter().zip(t.labels(&Marks::new(&plain))) {
+        for (card, labels) in t.cards.iter().zip(display::labelled(&t, MARKED)) {
             assert_eq!(labels.behavior, card.behavior);
             assert_eq!(
                 labels.needs,
@@ -1286,14 +1272,13 @@ mod tests {
     #[test]
     fn labels_are_the_trails_own_not_another_wants() {
         let tracker = written_out_and_through_a_variable();
-        let marks = Marks::new(&tracker);
-        assert!(!marks.is_empty());
+        assert!(!Marks::new(&tracker).is_empty());
 
         // From w's want, a1 names the behavior outright and a3 promises it
         // outright: nothing on this trail was substituted, whatever a2 does
         // with the same text elsewhere.
         let t = trail(&tracker, "w", "mid1");
-        let labels = t.labels(&marks);
+        let labels = display::labelled(&t, MARKED);
         let a1 = card(&t, "mid1", Some("a1"));
         let a3 = card(&t, "a2 is up", Some("a3"));
         assert_eq!(labels[a1.id].needs, vec!["a2 is up"]);
@@ -1304,7 +1289,7 @@ mod tests {
 
         // From a2's own want, it is a2's name all the way.
         let t = trail(&tracker, "a2", "a2 is up");
-        let labels = t.labels(&marks);
+        let labels = display::labelled(&t, MARKED);
         assert_eq!(labels[0].behavior, "<a2> is up");
         assert_eq!(labels[0].needs, vec!["<a2> is up"]);
         assert_eq!(
@@ -1315,15 +1300,16 @@ mod tests {
         // Asked for the same text by an agent that does not want it that
         // way, the want card is plain too.
         let t = trail(&tracker, "w", "a2 is up");
-        assert!(t.labels(&marks).iter().all(|l| !l.behavior.contains('<')));
+        assert!(display::labelled(&t, MARKED)
+            .iter()
+            .all(|l| !l.behavior.contains('<')));
     }
 
     #[test]
     fn a_card_reached_by_several_needs_shows_what_each_filled_in() {
         let tracker = written_out_and_through_a_variable();
-        let marks = Marks::new(&tracker);
         let t = trail(&tracker, "w", "top");
-        let labels = t.labels(&marks);
+        let labels = display::labelled(&t, MARKED);
         // Each need as its own holder has it ...
         assert_eq!(
             labels[card(&t, "mid1", Some("a1")).id].needs,
@@ -1345,7 +1331,7 @@ mod tests {
         let tracker = crate::marks::tracker(crate::marks::IAM);
         let t = trail(&tracker, "appname", "Read Secret Contents appsecret by appname");
         for shown in [t.clone(), t.clone().bundled(), t.without_own_promises()] {
-            let labels = shown.labels(&Marks::default());
+            let labels = display::labelled(&shown, ViewOptions::PLAIN);
             assert_eq!(labels.len(), shown.cards.len());
             for (card, said) in shown.cards.iter().zip(labels) {
                 assert_eq!(said.behavior, card.behavior);
@@ -1383,10 +1369,9 @@ mod tests {
             Behavior::build("inner").with_conditions(vec!["{{!self}} is fed".into()]),
         ]));
         tracker.add_agent(Agent::build("a3").with_provides(vec![Behavior::build("a2 is fed")]));
-        let marks = Marks::new(&tracker);
 
         let full = trail(&tracker, "w", "b1");
-        let labels = full.labels(&marks);
+        let labels = display::labelled(&full, MARKED);
         assert_eq!(
             labels[card(&full, "inner", Some("a2")).id].needs,
             vec!["<a2> is fed"]
@@ -1398,7 +1383,7 @@ mod tests {
             full.clone().without_own_promises().bundled(),
             full.clone().bundled().without_own_promises(),
         ] {
-            let labels = t.labels(&marks);
+            let labels = display::labelled(&t, MARKED);
             let b1 = card(&t, "b1", Some("a2"));
             assert_eq!(b1.needs.len(), 1);
             assert_eq!(b1.needs[0].behavior, "a2 is fed");
@@ -1411,7 +1396,7 @@ mod tests {
 
         // Folding does not hand the marks to a holder that never had them.
         let other = trail(&tracker, "w", "b0").without_own_promises();
-        let labels = other.labels(&marks);
+        let labels = display::labelled(&other, MARKED);
         assert_eq!(
             labels[card(&other, "b0", Some("a1")).id].needs,
             vec!["a2 is fed"]
@@ -1447,11 +1432,10 @@ provides: [{name: z is up}]
     #[test]
     fn a_need_folded_in_beside_the_holders_own_keeps_to_its_own_row() {
         let tracker = crate::marks::tracker(FOLDED_BESIDE_WRITTEN_OUT);
-        let marks = Marks::new(&tracker);
         let full = trail(&tracker, "w", "top");
 
         // Unfolded: each card has its own need.
-        let labels = full.labels(&marks);
+        let labels = display::labelled(&full, MARKED);
         assert_eq!(
             labels[card(&full, "top", Some("a")).id].needs,
             vec!["z is up", "inner"]
@@ -1473,7 +1457,7 @@ provides: [{name: z is up}]
             full.clone().without_own_promises().bundled(),
             full.clone().bundled().without_own_promises(),
         ] {
-            let labels = t.labels(&marks);
+            let labels = display::labelled(&t, MARKED);
             let top = card(&t, "top", Some("a"));
             let rows: Vec<(&str, bool)> = top
                 .needs
@@ -1489,14 +1473,9 @@ provides: [{name: z is up}]
             );
         }
 
-        // Off, nothing is marked either way.
+        // Off, nothing is marked.
         let folded = full.without_own_promises();
-        assert_eq!(folded.labels_when(MARKED), folded.labels(&marks));
-        assert_eq!(
-            folded.labels_when(ViewOptions::PLAIN),
-            folded.labels(&Marks::default())
-        );
-        let labels = folded.labels_when(ViewOptions::PLAIN);
+        let labels = display::labelled(&folded, ViewOptions::PLAIN);
         assert_eq!(
             labels[card(&folded, "top", Some("a")).id].needs,
             vec!["z is up", "z is up"]
@@ -1524,9 +1503,8 @@ name: "é"
 provides: [{name: "é is up"}]
 "#,
         );
-        let marks = Marks::new(&tracker);
         let t = trail(&tracker, "w", "top");
-        let labels = t.labels(&marks);
+        let labels = display::labelled(&t, MARKED);
         assert_eq!(
             labels[card(&t, "top", Some("a")).id].needs,
             vec!["\u{e9} is up", "<\u{e9}> is up"]
@@ -1570,9 +1548,8 @@ name: z
 provides: [{name: z is up}]
 "#,
         );
-        let marks = Marks::new(&tracker);
         let b = trail(&tracker, "w", "top").bundled();
-        let labels = b.labels(&marks);
+        let labels = display::labelled(&b, MARKED);
         let bundle = card(&b, "m1, m2", Some("h"));
         // One row for both of h's needs: what either filled in.
         assert_eq!(bundle.needs.len(), 1);
@@ -1600,10 +1577,9 @@ provides: [{name: z is up}]
         ]));
         tracker
             .add_agent(Agent::build("\u{e9}9").with_provides(vec![Behavior::build("\u{e9}9 is up")]));
-        let marks = Marks::new(&tracker);
 
         let t = trail(&tracker, "w", "b1");
-        let labels = t.labels(&marks);
+        let labels = display::labelled(&t, MARKED);
         assert_eq!(
             labels[card(&t, "x1", Some("a3")).id].needs,
             vec!["\u{e9}9 is up"]
@@ -1618,7 +1594,7 @@ provides: [{name: z is up}]
         );
 
         let b = t.bundled();
-        let labels = b.labels(&marks);
+        let labels = display::labelled(&b, MARKED);
         let bundle = card(&b, "x1, x2", Some("a3"));
         assert_eq!(labels[bundle.id].behavior, "x1, x2");
         // x1's need and x2's are one need now: what either filled in.
@@ -1637,13 +1613,14 @@ provides: [{name: z is up}]
     #[test]
     fn a_trail_read_back_is_labelled_plainly() {
         let tracker = crate::marks::tracker(crate::marks::IAM);
-        let marks = Marks::new(&tracker);
         let t = trail(&tracker, "appname", "Read Secret Contents appsecret by appname");
         let json = serde_json::to_string(&t).unwrap();
         assert!(!json.contains("spans"), "{}", json);
         let back: Trail = serde_json::from_str(&json).unwrap();
         assert_eq!(back.cards, t.cards);
-        assert!(back.labels(&marks).iter().all(|l| !l.behavior.contains('<')));
+        assert!(display::labelled(&back, MARKED)
+            .iter()
+            .all(|l| !l.behavior.contains('<')));
     }
 
     // --- Fold: Unneeded alternatives ---------------------------------------
@@ -1665,7 +1642,6 @@ provides: [{name: z is up}]
         tracker.add_agent(Agent::build("cprov").with_provides(vec![Behavior::build("c")]));
 
         let full = trail_with(&tracker, "x", "b1", ViewOptions::PLAIN);
-        assert_eq!(full, trail(&tracker, "x", "b1"));
         assert_eq!(full.promise_count(), 4);
         assert_eq!(full.broken_count(), 2);
 

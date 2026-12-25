@@ -65,7 +65,8 @@ just test-page        # Test what the page draws, in headless Chrome
   against a concrete name) and `unify` (two-sided, for declared variables,
   with the "wording must correspond" rule in one private type)
 - `resolve/` - Resolution logic (who provides what). `mod.rs` holds the result
-  types (`Resolution`, `Offer`) and the text printers, `descent.rs` the descent
+  types (`Resolution`, `Offer`) and the plain-text printer the tests compare
+  with (`to_strings_compressed`), `descent.rs` the descent
   (`resolve_goal`, cycles), `readings.rs` a promise's conditions read as
   groups of readings, `search.rs` the candidate search. `tracker.resolved()`
   (`view.rs`) is the one way to ask: `goal(name)`, `want(agent, want)`,
@@ -133,8 +134,7 @@ just test-page        # Test what the page draws, in headless Chrome
   name for the Overview graph, and by want, by one promise and by one
   promise's condition for the Inventory and CLI rows, from the promises that
   made each goal's offers. A trace carries its own
-  spans (`Trail::labels`); the text and sequence views take them off the
-  resolution
+  spans; the text and sequence views take them off the resolution
 - `display.rs` - `ViewOptions`, and the one place that orders what the options
   do. The views of one resolution (`diagram.rs` `Sequence`, `text.rs` `Tree`,
   `trace.rs` `Trail`) are `ChainView`s, taken through `walked`, `folded` and
@@ -145,6 +145,19 @@ just test-page        # Test what the page draws, in headless Chrome
   `graph_labelled`; `marks_for` gives the `Marks` it and the Inventory's rows
   are labelled from, None while marking is off. The Inventory's lists keep
   their own order, in `query.rs` (see `docs/design/display.md`)
+- `promise_graph.rs` - The Overview's graph before any fold but the
+  alternatives: every want of the tracker followed down, with a line for each
+  promise from the agent that needs it to the one that makes it, a "missing"
+  node for a behavior with no offers, and the unsatisfied wants
+- `fold.rs` - What takes lines off that graph: the groups the reader drew
+  (`GroupSpec`), self promises, then bundles, and how much it took
+  (`FoldStats`). `mark` writes the marked labels
+- `diagram.rs` - The Sequence view: a resolution as arrows in red and green
+  boxes, written out as Mermaid
+- `text.rs` - The Text view: a resolution as nested rows. `Tree::colorized`
+  prints the same tree for the CLI's `check-unsatisfied`
+- `trace.rs` - The Trace: a want's resolution with each promise placed once, as
+  cards in columns by depth. `wants` is the list to pick from
 - `contract.rs` - The one reader of contract text: `contract::read(text)`
   gives a `Reading` of the items that read and located `Problem`s (document,
   line, column, snippet; `Syntax`, `NotAnItem`, `Semantic`). Empty documents

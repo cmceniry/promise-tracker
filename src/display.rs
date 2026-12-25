@@ -129,7 +129,8 @@ impl ViewOptions {
         }
     }
 
-    /// What is folded, for an export's subtitle.
+    /// What is folded, in the switches' own names, for the subtitle of every
+    /// frame and export.
     pub fn describe(&self) -> String {
         let mut folded: Vec<&str> = vec![];
         if self.collectives {
@@ -139,7 +140,7 @@ impl ViewOptions {
             folded.push("parallel promises bundled");
         }
         if self.fold_self {
-            folded.push("self-fulfilling promises folded");
+            folded.push("self promises folded");
         }
         // Said only when on, like the mark below.
         if self.fold_alternatives {
@@ -502,7 +503,7 @@ mod tests {
         };
         assert_eq!(
             all.describe(),
-            "SuperAgents folded, parallel promises bundled, self-fulfilling promises folded, \
+            "SuperAgents folded, parallel promises bundled, self promises folded, \
              unneeded alternatives folded, bound values marked"
         );
         // alone, it is still something folded

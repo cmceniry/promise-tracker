@@ -16,10 +16,10 @@
 
 use crate::components::{Agent, Behavior, Item, SuperAgent};
 use crate::contract::{self, SetProblem};
-use crate::display::ViewOptions;
+use crate::display::{walked_want, ViewOptions};
 use crate::promise_graph::promise_graph_with;
 use crate::query;
-use crate::trace::trail_with;
+use crate::trace::Trail;
 use crate::Tracker;
 use std::fmt::Write;
 use std::process::{Command, Stdio};
@@ -219,7 +219,8 @@ fn an_answer_of_any_size_is_resolved_and_read_once_per_goal() {
     for options in [ViewOptions::PLAIN, ALTERNATIVES] {
         let graph = promise_graph_with(&t, options);
         assert_eq!(graph.edges.len(), promises);
-        assert_eq!(trail_with(&t, "w", "a0", options).promise_count(), promises);
+        let trail: Trail = walked_want(&t, "w", "a0", options);
+        assert_eq!(trail.promise_count(), promises);
     }
 
     // Not kept: the one cause, by both ways into it.

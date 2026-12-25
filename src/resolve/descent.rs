@@ -53,8 +53,8 @@ impl crate::Tracker {
     }
 
     /// `want` as `agent` wants it, with what the agent's own `{{!self}}` or
-    /// Instance binding filled in wrapped in `<>`: `<A1> reads R1`. The same
-    /// text as [`super::Resolved::want`]'s [`Resolution::marked_name`],
+    /// Instance binding filled in wrapped in `<>`: `<A1> reads R1`. The
+    /// same parts as [`super::Resolved::want`]'s [`Resolution::get_bound`],
     /// without resolving anything.
     ///
     /// Only the want counts: a promise or condition of the same agent that

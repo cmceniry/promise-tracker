@@ -72,7 +72,7 @@ impl<'a> Resolved<'a> {
     /// [`Resolved::goal`] for a want as `agent` declares it, so that the
     /// answer also knows which parts of the want the agent's own
     /// `{{!self}}` or Instance binding filled in
-    /// ([`Resolution::marked_name`]). The offers are the same either way.
+    /// ([`Resolution::get_bound`]). The offers are the same either way.
     pub fn want(&self, agent: &str, want: &str) -> Resolution {
         let resolved = self.goal(want);
         match self.tracker.declared_want(agent, want) {

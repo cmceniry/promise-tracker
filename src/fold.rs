@@ -153,7 +153,8 @@ fn edge_label(promises: &[FoldedPromise], unsatisfied: usize) -> String {
 ///   counted. Whether a collective is folded at all is the tracker's choice
 ///   ([`Tracker::set_fold_collectives`]); this only labels what it folded.
 /// - `fold_self`: promises an agent makes to itself stay inside the node as
-///   a count.
+///   a count. What they rest on from other agents keeps its line, which starts
+///   at the node; and a node with no other lines stays on the canvas.
 /// - `bundle`: one line per ordered pair of agents, labelled with the count.
 ///
 /// `groups` are the ones the reader drew. A folded one becomes a node before
@@ -474,6 +475,95 @@ mod tests {
         assert_eq!(p.own_unsatisfied, 0);
         // p is leaned on for b1 x4, b2 x1 and own x1 from others.
         assert_eq!(p.incoming, 6);
+    }
+
+    /// a1 wants b1 and keeps it itself, on b2.
+    fn keeps_its_own_want() -> Tracker {
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("a1")
+                .with_wants(vec![Behavior::build("b1")])
+                .with_provides(vec![
+                    Behavior::build("b1").with_conditions(vec!["b2".into()])
+                ]),
+        );
+        t
+    }
+
+    #[test]
+    fn what_a_folded_own_promise_rests_on_keeps_its_line() {
+        let mut t = keeps_its_own_want();
+        t.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b2")]));
+        let g = fold(&promise_graph(&t), &t, FOLDED, &[]);
+        assert_eq!(node(&g, "a1").own, 1);
+        assert_eq!(g.edges.len(), 1);
+        assert_eq!(
+            edge(&g, "a1", "a2").promises,
+            vec![FoldedPromise {
+                behavior: "b2".into(),
+                kind: PromiseKind::Condition,
+                satisfied: true,
+                label: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_want_only_a_broken_own_promise_meets_is_still_said_to_be_unsatisfied() {
+        // Nobody promises b2.
+        let t = keeps_its_own_want();
+        let g = fold(&promise_graph(&t), &t, FOLDED, &[]);
+        let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["a1", "missing:b2"]);
+        let a1 = node(&g, "a1");
+        assert_eq!((a1.own, a1.own_unsatisfied), (1, 1));
+        assert_eq!(g.edges.len(), 1);
+        assert_eq!(edge(&g, "a1", "missing:b2").unsatisfied, 1);
+        assert_eq!(
+            g.unsatisfied,
+            vec![FoldedWant {
+                agent: "a1".into(),
+                behavior: "b1".into(),
+                label: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn folding_own_promises_changes_nothing_where_there_are_none() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a1").with_wants(vec![Behavior::build("b1")]));
+        t.add_agent(Agent::build("a2").with_provides(vec![
+            Behavior::build("b1").with_conditions(vec!["b2".into()]),
+        ]));
+        t.add_agent(Agent::build("a3").with_provides(vec![Behavior::build("b2")]));
+        let raw = promise_graph(&t);
+        let folding = ViewOptions {
+            fold_self: true,
+            ..ViewOptions::PLAIN
+        };
+        // Equal is what keeps the page from laying the graph out again when
+        // the switch can change nothing.
+        assert_eq!(
+            fold(&raw, &t, folding, &[]),
+            fold(&raw, &t, ViewOptions::PLAIN, &[])
+        );
+    }
+
+    #[test]
+    fn a_collective_that_only_serves_itself_stays_with_no_line() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a1").with_wants(vec![Behavior::build("b1")]));
+        t.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b1")]));
+        t.add_superagent(
+            SuperAgent::new("sa1".into())
+                .with_agent("a1")
+                .with_agent("a2"),
+        );
+        let g = fold(&promise_graph(&t), &t, FOLDED, &[]);
+        assert!(g.edges.is_empty());
+        assert_eq!(g.nodes.len(), 1);
+        assert_eq!(node(&g, "sa1").own, 1);
     }
 
     #[test]

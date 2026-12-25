@@ -91,7 +91,7 @@ have a reading of their own, in `src/query.rs`.
 | CLI `providers` | provider rows not held are dropped when another is held |
 | CLI `provides` | the agent's rows not held are dropped when the behavior is kept anyway |
 | CLI `unused` | flag accepted, changes nothing |
-| Overview graph | drawn from the folded resolutions (`promise_graph_with`); agents left with no promise are not drawn |
+| Overview graph | drawn from the folded resolutions, in the first of the Overview's stages (`display::graph_walked`, which calls `promise_graph_with`); agents left with no promise are not drawn |
 | Detailed: sequence diagram | walked from the folded resolution |
 | Detailed: text view and its export | walked from the folded resolution |
 | Trace | walked from the folded resolution; counts in the status strip follow |

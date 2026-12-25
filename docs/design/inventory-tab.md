@@ -147,15 +147,19 @@ No linking to the Overview graph in this round.
 
 The queries live in a new core module, `src/query.rs`, with unit tests, used
 by both the UI and the CLI so the two cannot drift. The module takes the
-tracker plus the options that affect lists (self folding, bundling);
-SuperAgent folding is already a property of the tracker.
+tracker and the display options (`ViewOptions`), of which it reads
+`fold_self`, `bundle` and `fold_alternatives`. SuperAgent folding is already a
+property of the tracker, and substituted values are marked by whoever writes a
+row.
 
 CLI:
 
 - `who-provides` is renamed `provides` (`who-provides` kept as an alias).
 - New `providers <behavior>` and `unused` commands.
 - Flags matching the UI toggles, defaulting to today's CLI behaviour:
-  `--unfold` (show SuperAgent members), `--fold-self`, `--bundle`.
+  `--unfold` (show SuperAgent members), `--fold-self`, `--bundle`. They have
+  since become one set for every command that shows a simulation
+  (`display.md`, The CLI).
 
 ## Out of scope
 
