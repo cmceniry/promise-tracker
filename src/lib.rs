@@ -25,6 +25,7 @@ pub use resolve::{
     HoldsForAny, Proposals, UnnamableVariable, MAX_CONDITION_READINGS, MAX_QUESTION_WORK,
 };
 pub mod validate;
+pub use assembly::Writers;
 pub use tracker::Tracker;
 
 /// Contracts the tests of more than one module load.

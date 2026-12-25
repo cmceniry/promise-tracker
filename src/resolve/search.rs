@@ -172,63 +172,61 @@ impl crate::Tracker {
         let mut found = Proposals::default();
         let mut height = Some(0);
 
-        for (agent_name, variants) in self.each_working_agent() {
-            for variant in variants {
-                for promise in variant.provides() {
-                    let Some(unifier) = canonical.unify(promise.get_name_pattern()) else {
-                        continue;
-                    };
-                    let taken = unifier.left_values();
-                    let aligned = unifier.aligned();
-                    if aligned.is_empty() {
-                        found.push_value(taken);
-                        continue;
+        for (agent_name, agent) in self.each_working_agent() {
+            for promise in agent.provides() {
+                let Some(unifier) = canonical.unify(promise.get_name_pattern()) else {
+                    continue;
+                };
+                let taken = unifier.left_values();
+                let aligned = unifier.aligned();
+                if aligned.is_empty() {
+                    found.push_value(taken);
+                    continue;
+                }
+                let known = unifier.right_values();
+                let conditions: Vec<Condition> = promise
+                    .get_condition_patterns()
+                    .iter()
+                    .map(|c| Condition::fill(c, &known))
+                    .collect();
+                let mentions = |c: &Condition, v: &str| c.vars().contains(v);
+                for (ours, theirs) in &aligned {
+                    if !conditions.iter().any(|c| mentions(c, theirs)) {
+                        found.push_any(HoldsForAny {
+                            variable: ours.clone(),
+                            agent: agent_name.to_string(),
+                            promise: promise.get_name().clone(),
+                        });
                     }
-                    let known = unifier.right_values();
-                    let conditions: Vec<Condition> = promise
-                        .get_condition_patterns()
-                        .iter()
-                        .map(|c| Condition::fill(c, &known))
-                        .collect();
-                    let mentions = |c: &Condition, v: &str| c.vars().contains(v);
-                    for (ours, theirs) in &aligned {
-                        if !conditions.iter().any(|c| mentions(c, theirs)) {
+                }
+                let asking: Vec<&Condition> = conditions
+                    .iter()
+                    .filter(|c| aligned.iter().any(|(_, theirs)| mentions(c, theirs)))
+                    .collect();
+                if asking.is_empty() {
+                    found.push_value(taken);
+                    continue;
+                }
+                for condition in asking {
+                    let (deeper, child) = self.search_from(condition, stack, memo, work);
+                    height = below(height, child);
+                    for value in deeper.values {
+                        let mut proposal = taken.clone();
+                        for (ours, theirs) in &aligned {
+                            if let Some(v) = value.get(theirs) {
+                                proposal.insert(ours.clone(), v.clone());
+                            }
+                        }
+                        found.push_value(proposal);
+                    }
+                    for any in deeper.any {
+                        if let Some((ours, _)) =
+                            aligned.iter().find(|(_, theirs)| *theirs == any.variable)
+                        {
                             found.push_any(HoldsForAny {
                                 variable: ours.clone(),
-                                agent: agent_name.to_string(),
-                                promise: promise.get_name().clone(),
+                                ..any
                             });
-                        }
-                    }
-                    let asking: Vec<&Condition> = conditions
-                        .iter()
-                        .filter(|c| aligned.iter().any(|(_, theirs)| mentions(c, theirs)))
-                        .collect();
-                    if asking.is_empty() {
-                        found.push_value(taken);
-                        continue;
-                    }
-                    for condition in asking {
-                        let (deeper, child) = self.search_from(condition, stack, memo, work);
-                        height = below(height, child);
-                        for value in deeper.values {
-                            let mut proposal = taken.clone();
-                            for (ours, theirs) in &aligned {
-                                if let Some(v) = value.get(theirs) {
-                                    proposal.insert(ours.clone(), v.clone());
-                                }
-                            }
-                            found.push_value(proposal);
-                        }
-                        for any in deeper.any {
-                            if let Some((ours, _)) =
-                                aligned.iter().find(|(_, theirs)| *theirs == any.variable)
-                            {
-                                found.push_any(HoldsForAny {
-                                    variable: ours.clone(),
-                                    ..any
-                                });
-                            }
                         }
                     }
                 }

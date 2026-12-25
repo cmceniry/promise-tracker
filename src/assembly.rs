@@ -23,8 +23,10 @@ pub(crate) struct Declared<'a> {
 
 /// What assembly makes of the declared items.
 pub(crate) struct Assembly {
-    /// Each working agent's declarations (one per variant), by name.
-    pub(crate) working_agents: BTreeMap<String, Vec<Agent>>,
+    /// The working agents, by name.
+    pub(crate) working_agents: BTreeMap<String, Agent>,
+    /// Who wrote what they promise and want.
+    pub(crate) written: Written,
     /// Who is in which collective. The fold choice has no part in it.
     pub(crate) membership: Membership,
 }
@@ -32,10 +34,254 @@ pub(crate) struct Assembly {
 /// The working agents these items give, collectives folded or not.
 pub(crate) fn assemble(declared: &Declared, fold: bool) -> Assembly {
     let membership = Membership::of(declared);
-    let standing = declared.standing(&membership, fold);
+    let (declarations, standing) = declared.standing(&membership, fold);
+    let (working_agents, sources) = by_name(reduced(&standing));
     Assembly {
-        working_agents: by_name(reduced(&standing)),
+        working_agents,
+        written: Written {
+            declarations,
+            sources,
+        },
         membership,
+    }
+}
+
+/// Every promise and every want of every declared Agent and Instance, those
+/// that do not stand included, each under the name of the document that wrote
+/// it: agents, then instances, in the order declared. `{{!self}}` is that
+/// name, and nothing else is changed.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Declarations {
+    promises: Vec<(String, Behavior)>,
+    wants: Vec<(String, Behavior)>,
+}
+
+impl Declarations {
+    /// Add what one document declares, and say where each came from: itself.
+    fn add(&mut self, name: &str, provides: &[Behavior], wants: &[Behavior]) -> AgentSources {
+        let add = |to: &mut Vec<(String, Behavior)>, all: &[Behavior]| {
+            let first = to.len();
+            to.extend(all.iter().map(|b| (name.to_string(), b.bind_self(name))));
+            (first..to.len()).map(Sources::declared).collect()
+        };
+        AgentSources {
+            promises: add(&mut self.promises, provides),
+            wants: add(&mut self.wants, wants),
+        }
+    }
+}
+
+/// One declaration that something of a working agent came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Source {
+    /// Its place among the [`Declarations`]: the promises for a promise, the
+    /// wants for a want. Only [`Declarations::add`] gives one out, and nothing
+    /// is ever taken out of them.
+    declaration: usize,
+    /// It came through an Instance's copy of its base. Only things of one name
+    /// are merged into one working agent, so that Instance has the working
+    /// agent's name.
+    copied: bool,
+}
+
+/// The declarations one promise or want of a working agent came from.
+#[derive(Debug, Clone, Default)]
+struct Sources {
+    /// Those that made it.
+    made: BTreeSet<Source>,
+    /// Those `reduce` hoisted into it. None for a want.
+    hoisted: BTreeSet<Source>,
+}
+
+impl Sources {
+    fn declared(declaration: usize) -> Sources {
+        let copied = false;
+        Sources {
+            made: BTreeSet::from([Source {
+                declaration,
+                copied,
+            }]),
+            hoisted: BTreeSet::new(),
+        }
+    }
+
+    fn join(&mut self, other: &Sources) {
+        self.made.extend(&other.made);
+        self.hoisted.extend(&other.hoisted);
+    }
+}
+
+/// Where everything one agent promises and wants came from: one entry for each
+/// of its promises, and one for each of its wants, in the agent's own order.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AgentSources {
+    promises: Vec<Sources>,
+    wants: Vec<Sources>,
+}
+
+/// An agent on its way to being a working agent, and where what it promises
+/// and wants came from.
+///
+/// `sources` has an entry for each promise and each want of `agent`, at the
+/// same place. This is the one type that changes either, and it changes both;
+/// the places `Agent::merge` and `Agent::reduce` return are places in them.
+#[derive(Debug, Clone)]
+pub(crate) struct Traced {
+    agent: Agent,
+    sources: AgentSources,
+}
+
+impl Traced {
+    fn new(agent: Agent, sources: AgentSources) -> Traced {
+        debug_assert_eq!(agent.provides().len(), sources.promises.len());
+        debug_assert_eq!(agent.wants().len(), sources.wants.len());
+        Traced { agent, sources }
+    }
+
+    fn empty(name: &str) -> Traced {
+        Traced::new(Agent::new(name.to_string()), AgentSources::default())
+    }
+
+    /// `{{!self}}` filled in, which moves nothing.
+    fn bind_self(self) -> Traced {
+        Traced::new(self.agent.bind_self(), self.sources)
+    }
+
+    /// The copy an instance makes of this, its base: everything here, then
+    /// what the instance declares itself.
+    fn copy_for(self, instance: &Instance, own: AgentSources) -> Traced {
+        let agent = instance.materialize(&self.agent);
+        let copied = |all: Vec<Sources>| {
+            all.into_iter().map(|sources| Sources {
+                made: (sources.made.into_iter())
+                    .map(|source| Source {
+                        copied: true,
+                        ..source
+                    })
+                    .collect(),
+                // A base is whole: nothing in it is reduced yet.
+                hoisted: sources.hoisted,
+            })
+        };
+        let sources = AgentSources {
+            promises: copied(self.sources.promises).chain(own.promises).collect(),
+            wants: copied(self.sources.wants).chain(own.wants).collect(),
+        };
+        Traced::new(agent, sources)
+    }
+
+    fn merge(&mut self, other: &Traced) {
+        fn join(own: &mut Vec<Sources>, others: &[Sources], places: Vec<usize>) {
+            for (sources, at) in others.iter().zip(places) {
+                // What was not here yet was added at the end.
+                if at == own.len() {
+                    own.push(Sources::default());
+                }
+                own[at].join(sources);
+            }
+        }
+        let (promises, wants) = self.agent.merge(&other.agent);
+        join(
+            &mut self.sources.promises,
+            &other.sources.promises,
+            promises,
+        );
+        join(&mut self.sources.wants, &other.sources.wants, wants);
+    }
+
+    fn reduce(&mut self, elsewhere: impl Fn(&str, &Behavior) -> bool) {
+        let before = std::mem::take(&mut self.sources.promises);
+        let reduced = self.agent.reduce(elsewhere).into_iter();
+        self.sources.promises = reduced
+            .map(|(was, hoisted)| {
+                let mut sources = before[was].clone();
+                for inner in hoisted {
+                    sources.hoisted.extend(&before[inner].made);
+                }
+                sources
+            })
+            .collect();
+    }
+}
+
+/// Who wrote what the working agents promise and want.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Written {
+    declarations: Declarations,
+    /// For each working agent, by name.
+    sources: BTreeMap<String, AgentSources>,
+}
+
+/// Who wrote a promise of a working agent; see
+/// [`crate::Tracker::promise_writers`]. Each declaration is the promise as
+/// written, `{{!self}}` filled in, beside the name of the Agent or Instance
+/// that wrote it: Agents first, then Instances, each in the order declared.
+/// Two documents of one name that write the same promise count once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Writers<'a> {
+    /// The declarations that made the promise: several where members of a
+    /// collective make the same one.
+    pub made: Vec<(&'a str, &'a Behavior)>,
+    /// The declarations hoisted into it: the promises whose own conditions
+    /// folding put in place of one the collective meets itself.
+    pub hoisted: Vec<(&'a str, &'a Behavior)>,
+}
+
+impl Written {
+    /// Every promise declared, under the name of the document that wrote it.
+    pub(crate) fn promises(&self) -> &[(String, Behavior)] {
+        &self.declarations.promises
+    }
+
+    /// Who wrote this promise of this working agent; see
+    /// [`crate::Tracker::promise_writers`].
+    pub(crate) fn promise_writers(&self, agent: &Agent, promise: &Behavior) -> Option<Writers<'_>> {
+        let sources = &self.sources.get(agent.get_name())?.promises;
+        let mut all = Sources::default();
+        for (own, sources) in agent.provides().iter().zip(sources) {
+            if own == promise {
+                all.join(sources);
+            }
+        }
+        // Whatever an agent promises, something made.
+        if all.made.is_empty() {
+            return None;
+        }
+        let writers = |sources: BTreeSet<Source>| {
+            let mut ret: Vec<(&str, &Behavior)> = vec![];
+            for source in sources {
+                let (name, promise) = &self.declarations.promises[source.declaration];
+                if !ret.contains(&(name, promise)) {
+                    ret.push((name, promise));
+                }
+            }
+            ret
+        };
+        Some(Writers {
+            made: writers(all.made),
+            hoisted: writers(all.hoisted),
+        })
+    }
+
+    /// Each want of this working agent, with the names of those who would have
+    /// to correct it: the Instance where one copied it from its base, else
+    /// whoever wrote it.
+    pub(crate) fn wants_to_correct<'a>(
+        &'a self,
+        agent: &'a Agent,
+    ) -> impl Iterator<Item = (&'a Behavior, &'a str)> {
+        let sources = self.sources.get(agent.get_name());
+        let sources = sources.into_iter().flat_map(|s| &s.wants);
+        (agent.wants().iter().zip(sources)).flat_map(move |(want, sources)| {
+            sources.made.iter().map(move |source| {
+                let name = if source.copied {
+                    agent.get_name()
+                } else {
+                    &self.declarations.wants[source.declaration].0
+                };
+                (want, name.as_str())
+            })
+        })
     }
 }
 
@@ -295,7 +541,7 @@ impl Membership {
 
 /// One thing that stands as a working agent, before it is reduced.
 pub(crate) struct Standing {
-    pub(crate) whole: Agent,
+    pub(crate) whole: Traced,
     /// It is a collective, or a copy of one: what it meets itself is to be
     /// reduced away.
     collective: bool,
@@ -304,13 +550,13 @@ pub(crate) struct Standing {
 /// Each standing agent, the collectives among them reduced knowing what
 /// everything else promises: folding must not change what is kept, so a
 /// condition someone outside may keep another way stays for resolution.
-fn reduced(standing: &[Standing]) -> Vec<Agent> {
+fn reduced(standing: &[Standing]) -> Vec<Traced> {
     // Every promise, by the place of what makes it: those under a concrete
     // name by that name, and the parameterized ones.
     let mut concrete: HashMap<&str, Vec<(usize, &Behavior)>> = HashMap::new();
     let mut open: Vec<(usize, &Behavior)> = vec![];
     for (at, one) in standing.iter().enumerate() {
-        for promise in one.whole.provides() {
+        for promise in one.whole.agent.provides() {
             if promise.get_name_pattern().is_ground() {
                 let name = promise.get_name().as_str();
                 concrete.entry(name).or_default().push((at, promise));
@@ -336,31 +582,48 @@ fn reduced(standing: &[Standing]) -> Vec<Agent> {
     standing.iter().enumerate().map(reduce).collect()
 }
 
-/// Working agents by name, those that share one merged.
-pub(crate) fn by_name(agents: Vec<Agent>) -> BTreeMap<String, Vec<Agent>> {
-    let mut ret: BTreeMap<String, Vec<Agent>> = BTreeMap::new();
-    for agent in agents {
-        match ret.get_mut(agent.get_name()) {
-            Some(variants) => variants[0].merge(&agent),
+/// Working agents by name, those that share one merged, and by the same name
+/// where what each promises and wants came from.
+pub(crate) fn by_name(
+    agents: Vec<Traced>,
+) -> (BTreeMap<String, Agent>, BTreeMap<String, AgentSources>) {
+    let mut merged: BTreeMap<String, Traced> = BTreeMap::new();
+    for one in agents {
+        match merged.get_mut(one.agent.get_name()) {
+            Some(first) => first.merge(&one),
             None => {
-                ret.insert(agent.get_name().clone(), vec![agent]);
+                merged.insert(one.agent.get_name().clone(), one);
             }
         }
     }
-    ret
+    (merged.into_iter())
+        .map(|(name, one)| ((name.clone(), one.agent), (name, one.sources)))
+        .unzip()
 }
 
 impl Declared<'_> {
-    /// Everything that stands as a working agent, whole: a collective with
-    /// its members merged in, and nothing reduced yet.
-    pub(crate) fn standing(&self, membership: &Membership, fold: bool) -> Vec<Standing> {
+    /// Every promise and want as declared, and everything that stands as a
+    /// working agent, whole: a collective with its members merged in, and
+    /// nothing reduced yet.
+    pub(crate) fn standing(
+        &self,
+        membership: &Membership,
+        fold: bool,
+    ) -> (Declarations, Vec<Standing>) {
+        let mut declarations = Declarations::default();
+        let agents: Vec<Traced> = (self.agents.iter())
+            .map(|a| {
+                let sources = declarations.add(a.get_name(), a.provides(), a.wants());
+                Traced::new(a.clone(), sources)
+            })
+            .collect();
         let mut standing: Vec<Standing> = vec![];
         // Unfolded, no collective stands. An instance of one still copies it
         // whole.
         if fold {
             for name in membership.standing_folded() {
                 standing.push(Standing {
-                    whole: self.flatten_collective(name, membership),
+                    whole: flatten_collective(name, membership, &agents),
                     collective: true,
                 });
             }
@@ -369,54 +632,34 @@ impl Declared<'_> {
             let name = instance.get_base().name();
             let named = membership.base_of(instance);
             let base = match named {
-                Named::Collective => self.flatten_collective(name, membership),
-                Named::Agent => self.agent(name),
+                Named::Collective => flatten_collective(name, membership, &agents),
+                Named::Agent => agent_named(name, &agents),
                 // The instance still carries what it declares itself, and
                 // `dangling_instance_bases` reports the base.
-                Named::Nothing { .. } => Agent::new(name.clone()),
+                Named::Nothing { .. } => Traced::empty(name),
             };
+            let own = declarations.add(
+                instance.get_name(),
+                instance.get_provides(),
+                instance.get_wants(),
+            );
             standing.push(Standing {
-                whole: instance.materialize(&base),
+                whole: base.copy_for(instance, own),
                 collective: named == Named::Collective,
             });
         }
         // A template describes something rather than being it, so it does not
         // stand as a working agent of its own.
         let templates = membership.template_agents(self.instances, fold);
-        for a in self.agents {
-            if !templates.contains(a.get_name().as_str()) {
+        for a in agents {
+            if !templates.contains(a.agent.get_name().as_str()) {
                 standing.push(Standing {
                     whole: a.bind_self(),
                     collective: false,
                 });
             }
         }
-        standing
-    }
-
-    /// The agent of a name as written, `{{!self}}` and all: every document
-    /// that declares it merged, in declaration order.
-    fn agent(&self, name: &str) -> Agent {
-        let documents = self.agents.iter().filter(|a| a.get_name() == name);
-        let merged = documents.cloned().reduce(|mut agent, next| {
-            agent.merge(&next);
-            agent
-        });
-        merged.unwrap_or_else(|| Agent::new(name.to_string()))
-    }
-
-    /// One collective folded into a single agent, every agent it reaches
-    /// merged in, in the order the walk meets them. Its conditions are as its
-    /// members wrote them: reducing it is left to `assemble`, once everything
-    /// it is to stand among is known.
-    fn flatten_collective(&self, name: &str, membership: &Membership) -> Agent {
-        let mut stub = Agent::new(name.to_string());
-        for member in membership.reached_from([name]).agents {
-            // `{{!self}}` is the member, not the collective it is folded into,
-            // so the text reads the same unfolded.
-            stub.merge(&self.agent(member).bind_self());
-        }
-        stub
+        (declarations, standing)
     }
 
     /// Instances whose base names nothing; see
@@ -431,11 +674,39 @@ impl Declared<'_> {
     }
 }
 
+/// The agent of a name as written, `{{!self}}` and all: every document of
+/// `agents` that declares it merged, in declaration order.
+fn agent_named(name: &str, agents: &[Traced]) -> Traced {
+    let documents = agents.iter().filter(|a| a.agent.get_name() == name);
+    let merged = documents.cloned().reduce(|mut agent, next| {
+        agent.merge(&next);
+        agent
+    });
+    merged.unwrap_or_else(|| Traced::empty(name))
+}
+
+/// One collective folded into a single agent, every one of `agents` it reaches
+/// merged in, in the order the walk meets them. Its conditions are as its
+/// members wrote them: reducing it is left to `assemble`, once everything
+/// it is to stand among is known.
+fn flatten_collective(name: &str, membership: &Membership, agents: &[Traced]) -> Traced {
+    let mut stub = Traced::empty(name);
+    for member in membership.reached_from([name]).agents {
+        // `{{!self}}` is the member, not the collective it is folded into,
+        // so the text reads the same unfolded.
+        stub.merge(&agent_named(member, agents).bind_self());
+    }
+    stub
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{assemble, Declared, Source};
     use crate::components::{Agent, Behavior, Instance, Item, SuperAgent};
     use crate::contract::UnknownMember;
+    use crate::test_contracts::load;
     use crate::Tracker;
+    use std::collections::BTreeSet;
 
     /// An agent promising `NAME up`.
     fn agent(name: &str) -> Agent {
@@ -618,7 +889,7 @@ mod tests {
             t.add_instance(Instance::new("i", base).with_binding("env", "prod"));
             assert_eq!(t.get_working_agent_names(), ["i"]);
             // In the order declared, and what both documents promise once.
-            let promises = t.working_agent("i").unwrap()[0].provides();
+            let promises = t.working_agent("i").unwrap().provides();
             let names: Vec<&String> = promises.iter().map(|p| p.get_name()).collect();
             assert_eq!(names, ["i in prod", "prod one", "prod two"]);
             let mut wants: Vec<String> = t.get_agent_wants("i".into()).into_iter().collect();
@@ -785,5 +1056,437 @@ mod tests {
         t.set_fold_collectives(true);
         assert_eq!(t.get_working_agent_names(), ["i", "top"]);
         assert_eq!(promised(&t, "top"), every);
+    }
+
+    fn needing(name: &str, conditions: &[&str]) -> Behavior {
+        let conditions = conditions.iter().map(|c| c.to_string()).collect();
+        Behavior::build(name).with_conditions(conditions)
+    }
+
+    /// Who made the promises of this name that a working agent makes, and who
+    /// wrote what was hoisted into them: `a: b1 <- c1, c2` for `b1` needing
+    /// `c1` and `c2`, written by `a`.
+    fn writers(t: &Tracker, agent: &str, promise: &str) -> (Vec<String>, Vec<String>) {
+        let promises = t.get_agent_promises(agent).expect("a working agent");
+        let mut named = promises.iter().filter(|p| p.get_name() == promise);
+        let found = named.next().expect("a promise of that name");
+        assert!(named.next().is_none(), "two promises named {promise}");
+        let writers = t.promise_writers(agent, found).expect("its writers");
+        let show = |all: Vec<(&str, &Behavior)>| -> Vec<String> {
+            all.into_iter()
+                .map(|(by, p)| {
+                    format!(
+                        "{by}: {} <- {}",
+                        p.get_name(),
+                        p.get_conditions().join(", ")
+                    )
+                })
+                .collect()
+        };
+        (show(writers.made), show(writers.hoisted))
+    }
+
+    fn only(made: &[&str], hoisted: &[&str]) -> (Vec<String>, Vec<String>) {
+        let strings = |all: &[&str]| all.iter().map(|s| s.to_string()).collect();
+        (strings(made), strings(hoisted))
+    }
+
+    #[test]
+    fn a_promise_folded_two_collectives_deep_is_its_members() {
+        let mut t = contracts(&["b"], &[("inner", &["a"]), ("top", &["b", "inner"])]);
+        t.add_agent(Agent::build("a").with_provides(vec![needing("{{!self}} up", &["power"])]));
+        for (fold, stands) in [(true, "top"), (false, "a")] {
+            t.set_fold_collectives(fold);
+            assert_eq!(
+                writers(&t, stands, "a up"),
+                only(&["a: a up <- power"], &[])
+            );
+        }
+        assert_eq!(t.promise_writers("top", &Behavior::build("a up")), None);
+        assert_eq!(t.promise_writers("b", &Behavior::build("a up")), None);
+    }
+
+    #[test]
+    fn a_promise_of_an_instance_is_its_bases_or_its_own() {
+        let base = Agent::build("b").with_provides(vec![needing("{{!self}} in {{env}}", &["dns"])]);
+        for from in ["b", "s"] {
+            let mut t = contracts(&[], &[("s", &["b"])]);
+            t.add_agent(base.clone());
+            t.add_instance(
+                Instance::new("i", from)
+                    .with_binding("env", "prod")
+                    .with_provides(vec![Behavior::build("{{!self}} extra")]),
+            );
+            // `{{!self}}` is the copy of an agent, but a member of a copy.
+            let copied = if from == "b" {
+                "i in prod"
+            } else {
+                "b in prod"
+            };
+            for fold in [true, false] {
+                t.set_fold_collectives(fold);
+                assert_eq!(
+                    writers(&t, "i", copied),
+                    only(&["b: b in {{env}} <- dns"], &[])
+                );
+                assert_eq!(writers(&t, "i", "i extra"), only(&["i: i extra <- "], &[]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_hoisted_condition_is_the_inner_promises_as_its_member_wrote_it() {
+        // Folding renames be's `db`, since fe uses the name too.
+        let mut t = load(
+            r#"kind: SuperAgent
+name: team
+agents: [fe, be]
+---
+kind: Agent
+name: fe
+provides:
+  - name: "web served"
+    forSome: [db]
+    conditions: ["backend ready", "{{db}} is fast"]
+---
+kind: Agent
+name: be
+provides:
+  - name: "backend ready"
+    forSome: [db]
+    conditions: ["{{db}} is primary"]
+"#,
+        );
+        let folded = t.get_agent_promises("team").unwrap();
+        assert!(folded.iter().any(|p| p.get_for_some() == ["db", "db_2"]));
+        let fe = "fe: web served <- backend ready, {{db}} is fast";
+        let be = "be: backend ready <- {{db}} is primary";
+        assert_eq!(writers(&t, "team", "web served"), only(&[fe], &[be]));
+        assert_eq!(writers(&t, "team", "backend ready"), only(&[be], &[]));
+
+        // An offer's promise is asked about as it is.
+        let resolved = t.resolved().goal("web served");
+        let offer = &resolved.get_unsatisfying_offers()[0];
+        let asked = t.promise_writers("team", offer.promise().unwrap()).unwrap();
+        assert_eq!(asked.hoisted[0].0, "be");
+        assert_eq!(asked.hoisted[0].1.get_for_some(), ["db"]);
+
+        t.set_fold_collectives(false);
+        assert_eq!(writers(&t, "fe", "web served"), only(&[fe], &[]));
+    }
+
+    #[test]
+    fn what_is_hoisted_through_another_promise_counts_too() {
+        let mut t = contracts(&[], &[("s", &["d", "c", "b", "a"])]);
+        for (name, promises) in [
+            (
+                "a",
+                vec![needing("top", &["mid"]), needing("ring", &["mid", "round"])],
+            ),
+            (
+                "b",
+                vec![
+                    needing("mid", &["low", "bare"]),
+                    needing("round", &["ring"]),
+                ],
+            ),
+            // Two that read the same meet `low`, and one with no conditions
+            // meets `bare`.
+            ("c", vec![needing("low", &["out"]), needing("bare", &[])]),
+            ("d", vec![needing("low", &["out"])]),
+        ] {
+            t.add_agent(Agent::build(name).with_provides(promises));
+        }
+        let top = t.get_agent_promises("s").unwrap();
+        assert!(top.contains(&needing("top", &["out"])));
+        let low = [
+            "b: mid <- low, bare",
+            "c: low <- out",
+            "c: bare <- ",
+            "d: low <- out",
+        ];
+        assert_eq!(writers(&t, "s", "top"), only(&["a: top <- mid"], &low));
+        assert_eq!(
+            writers(&t, "s", "low"),
+            only(&["c: low <- out", "d: low <- out"], &[])
+        );
+        // On a loop it is left as written, whatever was met on the way.
+        assert_eq!(
+            writers(&t, "s", "ring"),
+            only(&["a: ring <- mid, round"], &[])
+        );
+        // And so is a condition someone outside may keep in another way.
+        t.add_agent(Agent::build("z").with_provides(vec![Behavior::build("mid")]));
+        assert_eq!(writers(&t, "s", "top"), only(&["a: top <- mid"], &[]));
+    }
+
+    #[test]
+    fn every_promise_that_meets_a_condition_alike_is_hoisted() {
+        // The copy promises `low` again just as it copied it. They are not
+        // merged, so two places in one agent meet the condition of `top`.
+        let mut t = contracts(&[], &[("s", &["a", "b"])]);
+        let low = || needing("low", &["out"]);
+        t.add_agent(Agent::build("a").with_provides(vec![needing("top", &["low"])]));
+        t.add_agent(Agent::build("b").with_provides(vec![low()]));
+        t.add_instance(Instance::new("i", "s").with_provides(vec![low()]));
+        assert_eq!(
+            writers(&t, "i", "top"),
+            only(&["a: top <- low"], &["b: low <- out", "i: low <- out"])
+        );
+    }
+
+    #[test]
+    fn a_promise_several_make_alike_has_each_as_its_writer() {
+        // In the order declared, not that of the members.
+        let mut t = contracts(&["x"], &[("s", &["b", "a"]), ("x", &["m"])]);
+        for name in ["a", "b", "m"] {
+            t.add_agent(Agent::build(name).with_provides(vec![Behavior::build("x up")]));
+        }
+        assert_eq!(
+            writers(&t, "s", "x up"),
+            only(&["a: x up <- ", "b: x up <- "], &[])
+        );
+        // An agent and a collective of one name are one working agent.
+        assert_eq!(
+            writers(&t, "x", "x up"),
+            only(&["x: x up <- ", "m: x up <- "], &[])
+        );
+
+        // Two documents of one agent that write the same are one writer.
+        let mut t = contracts(&[], &[]);
+        for want in ["w1", "w2"] {
+            let document = Agent::build("a").with_provides(vec![Behavior::build("x up")]);
+            t.add_agent(document.with_wants(vec![Behavior::build(want)]));
+        }
+        assert_eq!(writers(&t, "a", "x up"), only(&["a: x up <- "], &[]));
+
+        // An instance can promise again what it copied: one promise.
+        let mut t = contracts(&["x"], &[]);
+        let own = vec![Behavior::build("x up")];
+        t.add_instance(Instance::new("i", "x").with_provides(own));
+        assert_eq!(
+            writers(&t, "i", "x up"),
+            only(&["x: x up <- ", "i: x up <- "], &[])
+        );
+    }
+
+    #[test]
+    fn a_want_that_names_no_one_behavior_is_whose_it_is_to_correct() {
+        let wanting = |name: &str| Agent::build(name).with_wants(vec![Behavior::build("{{v}} up")]);
+        let named = |t: &Tracker| -> Vec<String> {
+            let wants = t.non_ground_wants().into_iter();
+            wants.map(|(by, want)| format!("{by}: {want}")).collect()
+        };
+        let check = |mut t: Tracker, expected: &[&str]| {
+            for fold in [true, false] {
+                t.set_fold_collectives(fold);
+                assert_eq!(named(&t), expected, "fold={fold}");
+            }
+        };
+
+        // The member, through any nesting; each, if several wrote it.
+        let mut t = contracts(&["c"], &[("s", &["c", "a"]), ("top", &["s"])]);
+        t.add_agent(wanting("a"));
+        check(t.clone(), &["a: {{v}} up"]);
+        t.add_agent(wanting("c"));
+        check(t, &["a: {{v}} up", "c: {{v}} up"]);
+
+        // Of two copies, the one that leaves out the binding. The base is
+        // right for the other.
+        for base in ["a", "s"] {
+            let mut t = contracts(&[], &[("s", &["a"])]);
+            t.add_agent(wanting("a"));
+            t.add_instance(Instance::new("bound", base).with_binding("v", "x"));
+            t.add_instance(Instance::new("left", base));
+            t.add_instance(
+                Instance::new("own", base)
+                    .with_binding("v", "x")
+                    .with_wants(vec![Behavior::build("{{w}} up")]),
+            );
+            // Copied from the agent, it still stands in the collective.
+            let mut expected = vec!["left: {{v}} up", "own: {{w}} up"];
+            if base == "a" {
+                expected.insert(0, "a: {{v}} up");
+            }
+            check(t, &expected);
+        }
+    }
+
+    #[test]
+    fn everything_a_working_agent_has_was_written_by_someone() {
+        // Random contracts: members, nesting (loops included), copies of both
+        // kinds with a binding or without, and an agent that shares a
+        // collective's name.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) as usize % n
+        };
+        let (mut hoisting, mut copies, mut to_correct) = (0, 0, 0);
+        for _ in 0..200 {
+            let provides = |most: usize, below: &mut dyn FnMut(usize) -> usize| {
+                let promises = 0..below(most + 1);
+                let promise = |_| {
+                    let name = ["b0", "b1", "b2", "b3", "{{!self}} up", "{{v}} on"][below(6)];
+                    let mut conditions: Vec<&str> = (0..below(3))
+                        .map(|_| ["b0", "b1", "b2", "b3", "out", "{{!self}} up"][below(6)])
+                        .collect();
+                    if name == "{{v}} on" {
+                        conditions.push("{{v}} near");
+                    }
+                    needing(name, &conditions)
+                };
+                promises.map(promise).collect::<Vec<Behavior>>()
+            };
+            let wants = |below: &mut dyn FnMut(usize) -> usize| -> Vec<Behavior> {
+                let names = ["{{v}} disk", "{{!self}} needs {{v}}", "b1", "{{!self}} key"];
+                let wants = 0..below(3);
+                wants.map(|_| Behavior::build(names[below(4)])).collect()
+            };
+            let mut agents: Vec<Agent> = vec![];
+            for name in ["a0", "a1", "a2", "a3", "s0"] {
+                if name != "s0" || below(3) == 0 {
+                    let agent = Agent::build(name).with_provides(provides(3, &mut below));
+                    agents.push(agent.with_wants(wants(&mut below)));
+                }
+            }
+            let names = ["s0", "s1", "s2", "a0", "a1", "a2", "a3"];
+            let superagents: Vec<SuperAgent> = (names[..3].iter())
+                .map(|name| {
+                    let members = [0; 3].map(|_| names[below(7)]);
+                    collective(name, &members[..1 + below(3)])
+                })
+                .collect();
+            let mut instances: Vec<Instance> = vec![];
+            for name in ["i0", "i1"] {
+                let mut instance = Instance::new(name, names[below(7)])
+                    .with_provides(provides(1, &mut below))
+                    .with_wants(wants(&mut below));
+                if below(2) == 0 {
+                    instance = instance.with_binding("v", "x");
+                }
+                instances.push(instance);
+            }
+
+            let mut t = Tracker::new();
+            let items = (agents.iter().cloned().map(Item::Agent))
+                .chain(superagents.iter().cloned().map(Item::SuperAgent))
+                .chain(instances.iter().cloned().map(Item::Instance));
+            t.add_items(items);
+
+            let declared = Declared {
+                agents: &agents,
+                superagents: &superagents,
+                instances: &instances,
+            };
+            // Every document's promises and wants, under its name.
+            let list = |of_agent: fn(&Agent) -> &[Behavior],
+                        of_instance: fn(&Instance) -> &[Behavior]|
+             -> Vec<(String, Behavior)> {
+                let agents = agents.iter().map(|a| (a.get_name(), of_agent(a)));
+                let instances = instances.iter().map(|i| (i.get_name(), of_instance(i)));
+                let documents = agents.chain(instances);
+                documents
+                    .flat_map(|(by, all)| all.iter().map(|b| (by.clone(), b.bind_self(by))))
+                    .collect()
+            };
+            let promises = list(Agent::provides, Instance::get_provides);
+            let wants = list(Agent::wants, Instance::get_wants);
+            for fold in [true, false] {
+                let assembly = assemble(&declared, fold);
+                let written = &assembly.written;
+                assert_eq!(written.declarations.promises, promises);
+                assert_eq!(written.declarations.wants, wants);
+                for (name, agent) in &assembly.working_agents {
+                    let sources = &written.sources[name];
+                    assert_eq!(sources.promises.len(), agent.provides().len());
+                    assert_eq!(sources.wants.len(), agent.wants().len());
+                    let instance = instances.iter().find(|i| i.get_name() == name);
+
+                    // What a source declares, as it is to read in this agent.
+                    let of = |source: &Source, all: &[(String, Behavior)]| -> Behavior {
+                        let (by, b) = &all[source.declaration];
+                        if !source.copied {
+                            let members = assembly.membership.collective_members(name);
+                            assert!(by == name || members.is_some_and(|m| m.contains(by)));
+                            return b.clone();
+                        }
+                        let i = instance.expect("a copy is an Instance's");
+                        // Copied from an agent, `{{!self}}` is the copy.
+                        let own = if i.get_base().name() == by { name } else { by };
+                        let own = |text: &str| text.replace(by.as_str(), own);
+                        let conditions = b.get_conditions();
+                        Behavior::build(&own(b.get_name()))
+                            .with_conditions(conditions.iter().map(|c| own(c)).collect())
+                            .instantiate(i.get_bindings())
+                    };
+
+                    for (want, sources) in agent.wants().iter().zip(&sources.wants) {
+                        assert!(!sources.made.is_empty() && sources.hoisted.is_empty());
+                        for source in &sources.made {
+                            assert_eq!(of(source, &wants), *want);
+                        }
+                    }
+                    for (promise, sources) in agent.provides().iter().zip(&sources.promises) {
+                        assert!(!sources.made.is_empty());
+                        let hoisted: Vec<Behavior> =
+                            sources.hoisted.iter().map(|s| of(s, &promises)).collect();
+                        hoisting += usize::from(!hoisted.is_empty());
+                        for source in &sources.made {
+                            copies += usize::from(source.copied);
+                            let made = of(source, &promises);
+                            assert_eq!(made.get_name(), promise.get_name());
+                            // Two of one name could come to one promise from
+                            // different ones hoisted.
+                            if name == "s0" && agents.len() == 5 {
+                                continue;
+                            }
+                            // Putting what was hoisted in its place gives the
+                            // promise, and needs all of it.
+                            let mut look = made.get_conditions();
+                            let (mut seen, mut left) = (BTreeSet::new(), BTreeSet::new());
+                            let mut used = 0;
+                            while let Some(condition) = look.pop() {
+                                if !seen.insert(condition.clone()) {
+                                    continue;
+                                }
+                                let by = hoisted.iter().filter(|h| *h.get_name() == condition);
+                                let by: Vec<&Behavior> = by.collect();
+                                used += by.len();
+                                match by.first() {
+                                    Some(inner) => look.extend(inner.get_conditions()),
+                                    None => drop(left.insert(condition)),
+                                }
+                            }
+                            assert_eq!(used, hoisted.len(), "{promise:?}: {hoisted:?}");
+                            assert_eq!(left, promise.get_conditions().into_iter().collect());
+                        }
+                    }
+                }
+            }
+
+            // Whom a want names is who it stands under unfolded, folded or
+            // not, but for collectives that contain one another.
+            let folded = t.non_ground_wants();
+            t.set_fold_collectives(false);
+            let mut stands: Vec<(String, String)> = (t.each_working_agent())
+                .flat_map(|(name, agent)| agent.wants().iter().map(move |w| (name, w)))
+                .filter(|(_, want)| !want.get_name_pattern().is_ground())
+                .map(|(name, want)| (name.to_string(), want.get_name().clone()))
+                .collect();
+            stands.sort();
+            stands.dedup();
+            assert_eq!(t.non_ground_wants(), stands);
+            if t.membership_cycles().is_empty() {
+                assert_eq!(folded, stands);
+                to_correct += stands.len();
+            }
+        }
+        assert!(
+            hoisting > 50 && copies > 500 && to_correct > 100,
+            "{hoisting}, {copies} and {to_correct}"
+        );
     }
 }

@@ -254,19 +254,28 @@ impl Agent {
         }) || self.wants.iter().any(|w| w.get_name() == behavior_name)
     }
 
-    pub fn merge(&mut self, other: &Agent) {
+    /// Take in what `other` promises and wants, but for what is here already.
+    ///
+    /// Returns where each of its promises, then each of its wants, now is in
+    /// this agent. What was not here is added at the end, in order.
+    pub fn merge(&mut self, other: &Agent) -> (Vec<usize>, Vec<usize>) {
+        fn place(own: &mut Vec<Behavior>, new: &Behavior, at: Option<usize>) -> usize {
+            at.unwrap_or_else(|| {
+                own.push(new.clone());
+                own.len() - 1
+            })
+        }
+        let mut provides = vec![];
         for p in &other.provides {
-            if self.provides.iter().any(|own| own.reads_as(p)) {
-                continue;
-            }
-            self.provides.push(p.clone());
+            let at = self.provides.iter().position(|own| own.reads_as(p));
+            provides.push(place(&mut self.provides, p, at));
         }
+        let mut wants = vec![];
         for w in &other.wants {
-            if self.wants.contains(w) {
-                continue;
-            }
-            self.wants.push(w.clone());
+            let at = self.wants.iter().position(|own| own == w);
+            wants.push(place(&mut self.wants, w, at));
         }
+        (provides, wants)
     }
 
     /// Replace the conditions the agent already meets itself with whatever
@@ -276,14 +285,28 @@ impl Agent {
     /// `elsewhere(condition, inside)` says whether anyone else may keep
     /// `condition` in another way than the agent's own promise `inside` does.
     /// Such a condition stays, so that reducing never changes what is kept.
-    pub fn reduce(&mut self, elsewhere: impl Fn(&str, &Behavior) -> bool) {
-        let originals = self.provides.clone();
-        let mut reduced: Vec<Behavior> = originals
+    ///
+    /// The promises come out sorted. Returns, for each in its new place, the
+    /// place it had, and the places had by the promises hoisted into it: those
+    /// that met a condition now replaced. One left as written has none.
+    pub fn reduce(
+        &mut self,
+        elsewhere: impl Fn(&str, &Behavior) -> bool,
+    ) -> Vec<(usize, BTreeSet<usize>)> {
+        let originals = std::mem::take(&mut self.provides);
+        let mut reduced: Vec<(Behavior, (usize, BTreeSet<usize>))> = originals
             .iter()
-            .map(|b| reduce_one(b, &originals, &elsewhere))
+            .enumerate()
+            .map(|(was, b)| {
+                let (b, hoisted) = reduce_one(b, &originals, &elsewhere);
+                (b, (was, hoisted))
+            })
             .collect();
-        reduced.sort();
-        self.provides = reduced;
+        // By the promise alone, and stable: equal ones stay in order.
+        reduced.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let (provides, places) = reduced.into_iter().unzip();
+        self.provides = provides;
+        places
     }
 
     /// A copy of this agent under an instance name, with `bindings`
@@ -329,25 +352,27 @@ impl Agent {
 const MAX_REDUCE_STEPS: usize = 1_000;
 
 /// One promise with its internally-met conditions replaced by their own
-/// external conditions, transitively.
+/// external conditions, transitively, and which of `provides` met them.
 ///
 /// A promise met inside may declare variables its conditions find
 /// (`forSome`). Its conditions come along holding them, so the variables are
 /// declared on the outer promise too, renamed (`kc` to `kc_2`, ...) where
 /// the outer promise already uses the name.
 ///
-/// A promise that does not settle is returned as written: one that rests on
-/// a loop inside (#94), and one that takes over `MAX_REDUCE_STEPS` expansions
-/// or comes to a condition too long to read (`MAX_GOAL_LEN`). The agent still
-/// makes every promise its conditions are met by, so resolution goes through
-/// them one by one, under its own limits, and meets the loop itself. Half
-/// expanded, a promise that grows would have up to a thousand conditions, each
-/// longer than the last, and every one of them would be resolved (#31).
+/// A promise that does not settle is returned as written, with none that met
+/// it: one that rests on a loop inside (#94), and one that takes over
+/// `MAX_REDUCE_STEPS` expansions or comes to a condition too long to read
+/// (`MAX_GOAL_LEN`). The agent still makes every promise its conditions are
+/// met by, so resolution goes through them one by one, under its own limits,
+/// and meets the loop itself. Half expanded, a promise that grows would have
+/// up to a thousand conditions, each longer than the last, and every one of
+/// them would be resolved (#31).
 fn reduce_one(
     behavior: &Behavior,
     provides: &[Behavior],
     elsewhere: &impl Fn(&str, &Behavior) -> bool,
-) -> Behavior {
+) -> (Behavior, BTreeSet<usize>) {
+    let as_written = || (behavior.clone(), BTreeSet::new());
     let own = behavior.get_name().clone();
     let mut for_some: Vec<String> = behavior.get_for_some().to_vec();
     // The names already taken, worked out only once something is hoisted.
@@ -367,6 +392,7 @@ fn reduce_one(
         .map(Step::Look)
         .collect();
     let mut external: Vec<Pattern> = vec![];
+    let mut hoisted: BTreeSet<usize> = BTreeSet::new();
     let mut steps = 0;
 
     while let Some(step) = queue.pop() {
@@ -379,13 +405,13 @@ fn reduce_one(
         };
         steps += 1;
         if steps > MAX_REDUCE_STEPS || condition.source().len() > MAX_GOAL_LEN {
-            return behavior.clone();
+            return as_written();
         }
         // It comes back around, to the promise carrying it or to a condition
         // on the way here. Dropping it would hide the loop, and the
         // collective would report as kept what nothing keeps.
         if condition.source() == &own || open.contains(condition.source()) {
-            return behavior.clone();
+            return as_written();
         }
         // One still holding a variable is the same only if the same parts of
         // it were filled in: the wording rule goes by them.
@@ -398,7 +424,8 @@ fn reduce_one(
             continue;
         }
         match internally_met(&condition, provides, elsewhere) {
-            Some((inner, declared)) => {
+            Some((by, inner, declared)) => {
+                hoisted.extend(by);
                 open.insert(condition.source().clone());
                 queue.push(Step::Close(condition.source().clone()));
                 let mut renaming: BTreeMap<String, String> = BTreeMap::new();
@@ -439,14 +466,16 @@ fn reduce_one(
     }
 
     external.sort_by_cached_key(|c| (c.clone(), c.key()));
-    behavior
+    let reduced = behavior
         .clone()
         .with_condition_patterns(external)
-        .with_for_some(for_some)
+        .with_for_some(for_some);
+    (reduced, hoisted)
 }
 
-/// If one of `provides`, and no other that differs, covers `condition`, what that promise depends
-/// on in turn, with the condition's own values substituted through, and the
+/// If one of `provides`, and no other that differs, covers `condition`: the
+/// places of that promise and of any that reads the same, what it depends on
+/// in turn, with the condition's own values substituted through, and the
 /// variables it declares for those conditions to find.
 ///
 /// Only ground conditions are expanded. A parameterized condition would have to
@@ -456,7 +485,7 @@ fn internally_met(
     condition: &Pattern,
     provides: &[Behavior],
     elsewhere: &impl Fn(&str, &Behavior) -> bool,
-) -> Option<(Vec<Pattern>, Vec<String>)> {
+) -> Option<(Vec<usize>, Vec<Pattern>, Vec<String>)> {
     if !condition.is_ground() {
         return None;
     }
@@ -465,12 +494,21 @@ fn internally_met(
     // are all in here or not. Resolution tries them all, so it is left to that.
     let mut covering = provides
         .iter()
-        .filter_map(|p| Some((p, p.match_goal(condition.source())?)));
-    let (inner, bindings) = covering.next()?;
-    if covering.any(|(p, _)| !p.reads_as(inner)) || elsewhere(condition.source(), inner) {
+        .enumerate()
+        .filter_map(|(at, p)| Some((at, p, p.match_goal(condition.source())?)));
+    let (at, inner, bindings) = covering.next()?;
+    let mut by = vec![at];
+    for (at, p, _) in covering {
+        if !p.reads_as(inner) {
+            return None;
+        }
+        by.push(at);
+    }
+    if elsewhere(condition.source(), inner) {
         return None;
     }
     Some((
+        by,
         inner
             .get_condition_patterns()
             .iter()

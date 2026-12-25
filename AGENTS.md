@@ -51,8 +51,10 @@ just test-page        # Test what the page draws, in headless Chrome
   declared items (`Declared`) and the fold choice, and with them the
   `Membership` graph, which the tracker keeps: built once from the items, it
   answers every question about who is in which collective, through one walk,
-  and what a member or an instance's base names, through one lookup (`named`)
-  (see `docs/design/assembly.md`)
+  and what a member or an instance's base names, through one lookup (`named`).
+  `Written` holds every promise and want as declared, and which of them each
+  working promise and want came from; `Tracker::promise_writers` and
+  `non_ground_wants` read it (see `docs/design/assembly.md`)
 - `tracker.rs` - The `Tracker` struct: loading contracts, calling `assemble`,
   the accessors over the working agents and the whole-contract validation
   checks; `problems()` is the one list of those checks (`SetProblem`s, in a

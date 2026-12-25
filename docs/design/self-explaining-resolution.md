@@ -44,7 +44,7 @@ Considered and dropped:
   from `a up`. Not enough to tell apart one name an agent declares twice
   with different conditions, and the Inventory has to find one promise's own
   offer.
-- *A position* (variant, index among its promises). Exact, but it means
+- *A position* (its index among the agent's promises). Exact, but it means
   nothing without the tracker that made it, and every reader would go back
   to the tracker for the promise.
 

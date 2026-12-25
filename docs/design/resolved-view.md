@@ -53,7 +53,7 @@ working agents as written and the view, and nothing else.
 `wants()` has one entry per working agent and distinct want text, by agent
 name, then by want text. An entry holds the agent, the want's text, its
 resolution exactly as `goal` gives it, and every way the agent wrote the want
-(its variants can write the same text with different parts substituted). From
+(it can write the same text with different parts substituted). From
 those it gives the want as written, what `want(agent, want)` gives, and the
 same for each writing, which marks reads. Those are made on asking: the list
 is kept in the memo, but nothing that depends on how a want was written goes
@@ -71,8 +71,8 @@ whether its question ran out of work, which the answer does not carry;
 `unnamable(declarations)`, which of the declared variables of the promises
 given (each under the agent that declared it) can be anything, the candidate
 search run on each condition using one, all under one lock.
-`Tracker::unnamable_variables` gathers the declarations, which needs its
-private fields, and asks this. A fourth, `propose(goal)`, the candidate
+`Tracker::unnamable_variables` asks this, with the promises as declared that
+assembly kept (`assembly.md`). A fourth, `propose(goal)`, the candidate
 search's proposals for a name given as text, only the tests use and only
 test builds have. Nothing outside `src/resolve/` calls the search.
 

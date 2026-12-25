@@ -569,19 +569,20 @@ command.
   where a cold search from there would not have reached the cap
   (`resolved-view.md`). Empty proposals are dropped.
 - The invalid check is `Tracker::unnamable_variables()`, beside
-  `non_ground_wants` and `dangling_instance_bases`. It gathers the
-  declarations and asks `Resolved::unnamable` (crate-only), which searches
+  `non_ground_wants` and `dangling_instance_bases`. It hands the promises
+  as declared to `Resolved::unnamable` (crate-only), which searches
   under one lock: for each declared variable, the search runs on every
   condition using it as written (the promise name's variables open too, so
   a value named for any asker counts), and the variable is listed when
   nothing names a value and some promise holds for any. It is not listed
   when one of those searches ran out of work (#28): that search may not
-  have reached the promise that names it. It walks declarations as written, not working agents: each
-  agent's promises (a collective's member and an instance's base included)
-  and each instance's own, so a folded member is reported once, under its
-  own name and the variable name it wrote, never as the collective or a
-  renamed `db_2`. The search itself runs against the working agents, so a
-  holder may be named as a collective. Its `Display` is the message. CLI `validate` reports it with
+  have reached the promise that names it. The writer is known because
+  assembly keeps every promise as declared, under the name of the document
+  that wrote it (`assembly.md`, Who wrote what): each agent's (a collective's
+  member and an instance's base included) and each instance's own. So a folded
+  member is reported once, under its own name and the variable name it wrote,
+  never as the collective or a renamed `db_2`. The search itself runs against
+  the working agents, so a holder may be named as a collective. Its `Display` is the message. CLI `validate` reports it with
   the other tracker-level checks, and so does the editor's strip
   (`Tracker::problems()`); the API runs the per-document pass only.
 - SuperAgent folding: `reduce_one` (`src/components/agent.rs`) declares an

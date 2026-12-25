@@ -174,6 +174,25 @@ provides:
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn a_folded_members_want_is_reported_under_the_member() {
+        let (dir, paths) = files(
+            "want",
+            &[
+                ("s.yaml", "kind: SuperAgent\nname: s\nagents: [a]\n"),
+                (
+                    "a.yaml",
+                    "kind: Agent\nname: a\nwants:\n  - name: \"{{v}} up\"\n",
+                ),
+            ],
+        );
+        let (found, _, err) = run(&paths);
+        assert_eq!(found, Ok(1));
+        assert!(err.starts_with("a wants `{{v}} up`"), "{}", err);
+        assert_eq!(err.lines().count(), 1, "{}", err);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// `x on` leads on to ever longer names, and someone keeps it outright.
     const KEPT_NOT_IN_FULL: &str = "kind: Agent
 name: g

@@ -1,6 +1,6 @@
 # Assembling the working agents
 
-**Status**: Decided; #52 to #54 are implemented, issues #55 and #56 are to come
+**Status**: Decided; #52 to #55 are implemented, issue #56 is to come
 **Date**: 2026-12-24
 
 ## Goal
@@ -23,8 +23,8 @@ pub(crate) fn assemble(declared: &Declared, fold: bool) -> Assembly;
 ```
 
 `Declared` is the three lists of items, borrowed from `Tracker`. `Assembly`
-holds the working agents and the membership graph; the declarations as written
-(#55) are still to be added. The names may change; these do not:
+holds the working agents, who wrote what they promise and want (`Written`),
+and the membership graph. The names may change; these do not:
 
 - Assembly reads only the items and the fold choice. It never sees the memo,
   and never resolves anything.
@@ -47,10 +47,9 @@ unedited. Production code uses `add_items`, which rebuilds once; the CLI's
 
 ### One agent for each name
 
-The working agents are a `BTreeMap<String, Agent>`. Today each name has a
-`Vec<Agent>`, "one per variant", but whatever shares a name is merged into the
-first, so there is never a second. The `Vec` goes in #55, which changes what
-is kept for a working agent anyway.
+The working agents are a `BTreeMap<String, Agent>`: whatever shares a name is
+merged into one. (Before #55 each name had a `Vec<Agent>`, which never held a
+second.)
 
 ### Membership facts come from the items alone
 
@@ -171,20 +170,30 @@ stand when folded. It asks the folded rule above, and does not write it again.
 
 ## Who wrote what
 
-Assembly keeps one list of **declarations as written**: every promise and want
-of every declared Agent and Instance, under the name of the document that
-wrote it, with `{{!self}}` bound to that name and nothing else filled in,
-hoisted or renamed. It covers every declared item, those that do not stand
-included.
+Assembly keeps the **declarations as written**: every promise and want of
+every declared Agent and Instance, under the name of the document that wrote
+it, with `{{!self}}` bound to that name and nothing else filled in, hoisted or
+renamed. They cover every declared item, those that do not stand included.
+Promises and wants are two lists of one form.
 
-Beside the working agents, each working promise or want points into that list:
+Beside the working agents, each working promise or want points into its list:
 
 - to the declarations that **made** it. There can be several: two members may
   make the same promise, which is one promise once merged. A promise an
   Instance took from its base points to the base's declaration.
 - for a promise, separately, to those **hoisted** into it: the promises whose
   conditions `reduce` put in place of one the collective meets itself. That is
-  how the inner writer, and the variable name it wrote, can be found.
+  how the inner writer, and the variable name it wrote, can be found. A
+  promise left as written has none.
+
+A pointer also says whether it came through an Instance's copy of its base.
+
+`Agent::merge` and `Agent::reduce` say where each promise and want went, and
+`Traced` (`src/assembly.rs`) moves the pointers with them. Filling in values
+moves nothing. `Tracker::promise_writers(agent, promise)` gives both kinds of
+writer, for a promise as `Offer::promise()` has it. Equal promises of one
+agent are one promise, with the writers of each. Two documents of one name
+that write the same promise count as one writer.
 
 `unnamable_variables` reads the list and builds nothing. It reads the list
 rather than the pointers because a member of collectives that contain one
@@ -211,8 +220,8 @@ unfolded:
 | an agent standing on its own | the agent |
 
 So the answer is the same folded and unfolded, but for collectives that
-contain one another. Today, folded, it names the collective, so `validate`
-will say `a wants …` where it said `s wants …`.
+contain one another. (Before #55, folded, it named the collective: `validate`
+said `s wants …` where it now says `a wants …`.)
 
 Dropped: *always the writer.* Of two Instances of one base, where one leaves
 out a binding, it would name the base, which is right for the other.

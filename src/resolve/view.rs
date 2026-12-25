@@ -25,10 +25,9 @@ pub struct ResolvedWant {
     agent: String,
     want: String,
     resolution: Resolution,
-    /// Every way the agent wrote the want, as its variants declare it, in
-    /// declaration order (variant by variant), the same text written twice
-    /// kept twice. Two variants can write the same text with different
-    /// parts substituted.
+    /// Every way the agent wrote the want, in declaration order, the same
+    /// text written twice kept twice. An agent can write the same text with
+    /// different parts substituted.
     written: Vec<Pattern>,
 }
 
@@ -236,8 +235,8 @@ impl<'a> Resolved<'a> {
 
     /// Of `declarations`, each a promise under the name of the agent that
     /// declared it, the declared (`forSome`) variables that can be anything:
-    /// the answer to [`crate::Tracker::unnamable_variables`], which gathers
-    /// the declarations. Sorted, each once.
+    /// the answer to [`crate::Tracker::unnamable_variables`], which hands on
+    /// the promises as declared. Sorted, each once.
     ///
     /// For each declared variable the candidate search runs on every
     /// condition using it, as written (the promise name's variables left
@@ -297,19 +296,17 @@ impl<'a> Resolved<'a> {
     pub(crate) fn written_wants(&self) -> Vec<WrittenWant<'a>> {
         let tracker: &'a crate::Tracker = self.tracker;
         let mut ret: Vec<WrittenWant<'a>> = vec![];
-        for (agent, variants) in tracker.each_working_agent() {
+        for (name, agent) in tracker.each_working_agent() {
             let mut by_text: BTreeMap<&'a str, Vec<&'a Pattern>> = BTreeMap::new();
-            for variant in variants {
-                for want in variant.wants() {
-                    let pattern = want.get_name_pattern();
-                    by_text
-                        .entry(pattern.source().as_str())
-                        .or_default()
-                        .push(pattern);
-                }
+            for want in agent.wants() {
+                let pattern = want.get_name_pattern();
+                by_text
+                    .entry(pattern.source().as_str())
+                    .or_default()
+                    .push(pattern);
             }
             ret.extend(by_text.into_iter().map(|(want, written)| WrittenWant {
-                agent,
+                agent: name,
                 want,
                 written,
             }));
@@ -381,9 +378,9 @@ impl ResolvedWant {
         }
     }
 
-    /// Every way the agent wrote the want, in declaration order (variant by
-    /// variant, the same text written twice given twice), each with the
-    /// resolution as that writing reaches it. Made on asking, never stored.
+    /// Every way the agent wrote the want, in declaration order (the same
+    /// text written twice given twice), each with the resolution as that
+    /// writing reaches it. Made on asking, never stored.
     pub fn each_as_written(&self) -> impl Iterator<Item = (&Pattern, Resolution)> + '_ {
         self.written
             .iter()
@@ -416,8 +413,8 @@ provides:
       - "{{appname}} CD deployjob is run"
 "#;
 
-    /// B's promises as written: what `Tracker::unnamable_variables`
-    /// gathers for B.
+    /// B's promises as written: what `Tracker::unnamable_variables` hands on
+    /// for B.
     fn declarations() -> Vec<(String, Behavior)> {
         vec![
             (

@@ -45,13 +45,11 @@ impl crate::Tracker {
     /// `want` as `agent` wrote it, when the agent wants it and a
     /// substitution filled part of it in.
     pub(super) fn declared_want(&self, agent: &str, want: &str) -> Option<&Pattern> {
-        self.working_agent(agent)?.iter().find_map(|variant| {
-            variant
-                .wants()
-                .iter()
-                .map(|w| w.get_name_pattern())
-                .find(|p| p.source() == want && p.has_bound())
-        })
+        self.working_agent(agent)?
+            .wants()
+            .iter()
+            .map(|w| w.get_name_pattern())
+            .find(|p| p.source() == want && p.has_bound())
     }
 
     /// `want` as `agent` wants it, with what the agent's own `{{!self}}` or
@@ -140,11 +138,9 @@ impl crate::Tracker {
             Entry::Loop(_) => return (Resolution::new(goal).with_gap(Gap::Loop), None),
             Entry::TooDeep => {
                 // Not descended. A goal nobody promises is that at any depth.
-                let promised = self.each_working_agent().any(|(_, variants)| {
-                    variants
-                        .iter()
-                        .any(|v| v.provides().iter().any(|b| b.match_goal(goal).is_some()))
-                });
+                let promised = self
+                    .each_working_agent()
+                    .any(|(_, a)| a.provides().iter().any(|b| b.match_goal(goal).is_some()));
                 let gap = if promised {
                     Gap::TooDeep
                 } else {
@@ -166,65 +162,63 @@ impl crate::Tracker {
         // A candidate search for some promise's readings ran out of work.
         let mut searched_out = false;
 
-        for (agent_name, variants) in self.each_working_agent() {
-            for variant_agent in variants {
-                for (behavior, bindings) in variant_agent.get_matching_provides(goal) {
-                    promised = true;
-                    // Once the question has run out, nothing more is tried:
-                    // no reading, no candidate search. A promise with no
-                    // conditions costs nothing and still counts.
-                    if state.work.ran_out && !behavior.is_unconditional() {
-                        continue;
-                    }
-                    // The promise as its agent declares it, once, for every
-                    // offer it makes here.
-                    let promise = Arc::new(behavior);
-                    let behavior: &crate::components::Behavior = &promise;
-                    // The parts of the goal this promise names through a
-                    // variable, for display: what its agent's own name or
-                    // an Instance binding filled in, and what a
-                    // parameterized name took from the goal.
-                    let bound = behavior
-                        .get_name_pattern()
-                        .substitute(&bindings)
-                        .bound()
-                        .to_vec();
-                    // if unconditional, add this as a satisfied Offer
-                    if behavior.is_unconditional() {
+        for (agent_name, agent) in self.each_working_agent() {
+            for (behavior, bindings) in agent.get_matching_provides(goal) {
+                promised = true;
+                // Once the question has run out, nothing more is tried:
+                // no reading, no candidate search. A promise with no
+                // conditions costs nothing and still counts.
+                if state.work.ran_out && !behavior.is_unconditional() {
+                    continue;
+                }
+                // The promise as its agent declares it, once, for every
+                // offer it makes here.
+                let promise = Arc::new(behavior);
+                let behavior: &crate::components::Behavior = &promise;
+                // The parts of the goal this promise names through a
+                // variable, for display: what its agent's own name or
+                // an Instance binding filled in, and what a
+                // parameterized name took from the goal.
+                let bound = behavior
+                    .get_name_pattern()
+                    .substitute(&bindings)
+                    .bound()
+                    .to_vec();
+                // if unconditional, add this as a satisfied Offer
+                if behavior.is_unconditional() {
+                    r = r.add_satisfying_offer(
+                        Offer::new(agent_name)
+                            .with_bound(bound)
+                            .made_by(promise.clone()),
+                    );
+                    continue;
+                }
+                // resolve conditions, with whatever the goal bound
+                // substituted into them — once for every reading, where
+                // a value one condition finds is shared with the others
+                let readings = self.readings(behavior, &bindings, &mut state.memo);
+                let (combinations, below, cut_short, out, passed_over) =
+                    self.resolve_readings(&readings, state);
+                height = deepest(height, below);
+                promise_cut_short |= cut_short;
+                searched_out |= out;
+                for resolved_conditions in combinations {
+                    // if all conditions are satisfied, add this as a satisfied Offer
+                    if resolved_conditions.iter().all(|x| x.is_satisfied()) {
                         r = r.add_satisfying_offer(
-                            Offer::new(agent_name)
-                                .with_bound(bound)
-                                .made_by(promise.clone()),
+                            Offer::new_conditional(agent_name, resolved_conditions)
+                                .with_bound(bound.clone())
+                                .made_by(promise.clone())
+                                .with_readings_passed_over(passed_over),
                         );
-                        continue;
-                    }
-                    // resolve conditions, with whatever the goal bound
-                    // substituted into them — once for every reading, where
-                    // a value one condition finds is shared with the others
-                    let readings = self.readings(behavior, &bindings, &mut state.memo);
-                    let (combinations, below, cut_short, out, passed_over) =
-                        self.resolve_readings(&readings, state);
-                    height = deepest(height, below);
-                    promise_cut_short |= cut_short;
-                    searched_out |= out;
-                    for resolved_conditions in combinations {
-                        // if all conditions are satisfied, add this as a satisfied Offer
-                        if resolved_conditions.iter().all(|x| x.is_satisfied()) {
-                            r = r.add_satisfying_offer(
-                                Offer::new_conditional(agent_name, resolved_conditions)
-                                    .with_bound(bound.clone())
-                                    .made_by(promise.clone())
-                                    .with_readings_passed_over(passed_over),
-                            );
-                        // otherwise, add this as an unsatisfied Offer
-                        } else {
-                            r = r.add_unsatisfying_offer(
-                                Offer::new_conditional(agent_name, resolved_conditions)
-                                    .with_bound(bound.clone())
-                                    .made_by(promise.clone())
-                                    .with_readings_passed_over(passed_over),
-                            );
-                        }
+                    // otherwise, add this as an unsatisfied Offer
+                    } else {
+                        r = r.add_unsatisfying_offer(
+                            Offer::new_conditional(agent_name, resolved_conditions)
+                                .with_bound(bound.clone())
+                                .made_by(promise.clone())
+                                .with_readings_passed_over(passed_over),
+                        );
                     }
                 }
             }

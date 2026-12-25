@@ -1,4 +1,4 @@
-use crate::assembly::{assemble, Declared, Membership};
+use crate::assembly::{assemble, Declared, Membership, Written, Writers};
 // For one test, until #56 removes these.
 #[cfg(test)]
 use crate::assembly::{by_name, Standing};
@@ -26,9 +26,11 @@ pub struct Tracker {
     available_agents: Vec<Agent>,
     available_superagents: Vec<SuperAgent>,
     available_instances: Vec<Instance>,
-    /// Each working agent's declarations (one per variant), by name. Kept in
-    /// name order, the order resolution walks them in.
-    working_agents: BTreeMap<String, Vec<Agent>>,
+    /// The working agents, one for each name. Kept in name order, the order
+    /// resolution walks them in.
+    working_agents: BTreeMap<String, Agent>,
+    /// Who wrote what they promise and want.
+    written: Written,
     /// Who is in which collective, as the items say it.
     membership: Membership,
     /// Whether a collective stands as one merged agent. See
@@ -51,6 +53,7 @@ impl Tracker {
             available_superagents: vec![],
             available_instances: vec![],
             working_agents: BTreeMap::new(),
+            written: Written::default(),
             membership: Membership::default(),
             fold_collectives: true,
             memo: SharedMemo::default(),
@@ -179,6 +182,7 @@ impl Tracker {
     pub fn rebuild(&mut self) {
         let assembly = assemble(&self.declared(), self.fold_collectives);
         self.working_agents = assembly.working_agents;
+        self.written = assembly.written;
         self.membership = assembly.membership;
         // What was settled is about the old working agents. A clone taken
         // before keeps the old memo with its old agents.
@@ -199,10 +203,16 @@ impl Tracker {
     fn standing(&self) -> Vec<Standing> {
         self.declared()
             .standing(&self.membership, self.fold_collectives)
+            .1
     }
 
-    /// Working agents whose wants are still parameterized, as
-    /// `(agent, want)` pairs.
+    /// Wants of working agents that are still parameterized, as
+    /// `(agent, want)` pairs. Sorted, each once.
+    ///
+    /// The agent is the one whose document has to be corrected: the Instance
+    /// where the want is in a copy, otherwise the Agent that wrote it, which
+    /// for a folded collective is the member. A want several members wrote is
+    /// listed for each.
     ///
     /// Restriction A: resolution starts from a concrete goal, so a want has to
     /// name one. A want may carry a variable in the document that declares it,
@@ -210,12 +220,10 @@ impl Tracker {
     /// answered here, with every document in play, rather than per contract.
     pub fn non_ground_wants(&self) -> Vec<(String, String)> {
         let mut ret: Vec<(String, String)> = vec![];
-        for (agent_name, variants) in &self.working_agents {
-            for variant in variants {
-                for want in variant.wants() {
-                    if !want.get_name_pattern().is_ground() {
-                        ret.push((agent_name.clone(), want.get_name().clone()));
-                    }
+        for agent in self.working_agents.values() {
+            for (want, by) in self.written.wants_to_correct(agent) {
+                if !want.get_name_pattern().is_ground() {
+                    ret.push((by.to_string(), want.get_name().clone()));
                 }
             }
         }
@@ -263,27 +271,11 @@ impl Tracker {
     /// Like [`Tracker::non_ground_wants`], this needs every document in
     /// play to answer.
     pub fn unnamable_variables(&self) -> Vec<UnnamableVariable> {
-        // Each declaration as its author wrote it, under the document that
-        // wrote it: an agent (a collective's member or an instance's base
-        // included) or an instance's own promises. Not the working agents,
-        // where folding puts a member's promise under the collective and
-        // hoisting renames what an inner promise declared. The search runs
-        // against the working agents, as resolution does.
-        let mut declarations: Vec<(String, Behavior)> = vec![];
-        for agent in &self.available_agents {
-            for promise in agent.bind_self().provides() {
-                declarations.push((agent.get_name().clone(), promise.clone()));
-            }
-        }
-        for instance in &self.available_instances {
-            for promise in instance.get_provides() {
-                declarations.push((
-                    instance.get_name().clone(),
-                    promise.bind_self(instance.get_name()),
-                ));
-            }
-        }
-        self.resolved().unnamable(&declarations)
+        // The promises as declared, not those of the working agents, where
+        // folding puts a member's promise under the collective and hoisting
+        // renames what an inner promise declared. The search runs against the
+        // working agents, as resolution does.
+        self.resolved().unnamable(self.written.promises())
     }
 
     /// Instances whose `base` names nothing loaded here, as
@@ -344,19 +336,18 @@ impl Tracker {
         ret
     }
 
-    /// Each working agent's name with its declarations (one per variant), in
-    /// name order (byte-wise). For the rest of the crate: resolution and
-    /// marks read the working agents through this.
-    pub(crate) fn each_working_agent(&self) -> impl Iterator<Item = (&str, &[Agent])> {
+    /// Each working agent with its name, in name order (byte-wise). For the
+    /// rest of the crate: resolution and marks read the working agents
+    /// through this.
+    pub(crate) fn each_working_agent(&self) -> impl Iterator<Item = (&str, &Agent)> {
         self.working_agents
             .iter()
-            .map(|(name, variants)| (name.as_str(), variants.as_slice()))
+            .map(|(name, agent)| (name.as_str(), agent))
     }
 
-    /// One working agent's declarations (one per variant), by name. None
-    /// when no such working agent.
-    pub(crate) fn working_agent(&self, name: &str) -> Option<&[Agent]> {
-        self.working_agents.get(name).map(Vec::as_slice)
+    /// One working agent, by name. None when no such working agent.
+    pub(crate) fn working_agent(&self, name: &str) -> Option<&Agent> {
+        self.working_agents.get(name)
     }
 
     /// The memo, for `resolve` only: what it holds is private to that
@@ -386,34 +377,28 @@ impl Tracker {
     /// names can be parameterized, a name need not be written down anywhere to
     /// have an answer.
     pub fn has_ground_behavior(&self, behavior_name: &str) -> bool {
-        self.working_agents.iter().any(|(_, variants)| {
-            variants
-                .iter()
-                .any(|a| a.has_ground_behavior(behavior_name))
-        })
+        self.working_agents
+            .values()
+            .any(|a| a.has_ground_behavior(behavior_name))
     }
 
     /// The parameterized names in play, as written. Each stands for a family of
     /// behaviors rather than naming one, so none of these can be resolved.
     pub fn get_behavior_patterns(&self) -> HashSet<String> {
         let mut ret = HashSet::new();
-        for (_, variants) in &self.working_agents {
-            for variant_agent in variants {
-                ret.extend(variant_agent.get_behavior_patterns());
-            }
+        for agent in self.working_agents.values() {
+            ret.extend(agent.get_behavior_patterns());
         }
         ret
     }
 
     /// The concrete behaviors this agent promises.
     pub fn get_agent_provides(&self, agent_name: &str) -> Option<HashSet<String>> {
-        let agents = self.working_agents.get(agent_name)?;
+        let agent = self.working_agents.get(agent_name)?;
         let mut ret: HashSet<String> = HashSet::new();
-        for agent in agents {
-            for behavior in agent.get_all_provides() {
-                if behavior.get_name_pattern().is_ground() {
-                    ret.insert(behavior.get_name().clone());
-                }
+        for behavior in agent.get_all_provides() {
+            if behavior.get_name_pattern().is_ground() {
+                ret.insert(behavior.get_name().clone());
             }
         }
         Some(ret)
@@ -446,16 +431,25 @@ impl Tracker {
     /// Every promise a working agent makes, conditions and all, in
     /// declaration order without repeats. None when no such working agent.
     pub fn get_agent_promises(&self, agent_name: &str) -> Option<Vec<Behavior>> {
-        let agents = self.working_agents.get(agent_name)?;
+        let agent = self.working_agents.get(agent_name)?;
         let mut ret: Vec<Behavior> = vec![];
-        for agent in agents {
-            for behavior in agent.provides() {
-                if !ret.contains(behavior) {
-                    ret.push(behavior.clone());
-                }
+        for behavior in agent.provides() {
+            if !ret.contains(behavior) {
+                ret.push(behavior.clone());
             }
         }
         Some(ret)
+    }
+
+    /// Who wrote `promise`, one that `agent` makes as a working agent: what
+    /// [`Tracker::get_agent_promises`] lists, or
+    /// [`Offer::promise`](crate::resolve::Offer::promise) gives. Equal
+    /// promises of one agent are one promise.
+    ///
+    /// None when there is no such working agent, or it makes no such promise.
+    pub fn promise_writers(&self, agent: &str, promise: &Behavior) -> Option<Writers<'_>> {
+        self.written
+            .promise_writers(self.working_agents.get(agent)?, promise)
     }
 
     /// `name` as `agent` declares it — a promise, a condition or a want — with
@@ -465,38 +459,30 @@ impl Tracker {
     /// None when the agent wrote the name out in full, or does not declare it.
     /// For display only; the marked text is not a behavior name.
     pub fn marked_name(&self, agent: &str, name: &str) -> Option<String> {
-        let variants = self.working_agents.get(agent)?;
-        variants.iter().find_map(|variant| {
-            variant
-                .provides()
-                .iter()
-                .flat_map(|p| {
-                    std::iter::once(p.get_name_pattern()).chain(p.get_condition_patterns())
-                })
-                .chain(variant.wants().iter().map(|w| w.get_name_pattern()))
-                .find(|p| p.source() == name && p.has_bound())
-                .map(|p| p.marked())
-        })
+        let agent = self.working_agents.get(agent)?;
+        agent
+            .provides()
+            .iter()
+            .flat_map(|p| std::iter::once(p.get_name_pattern()).chain(p.get_condition_patterns()))
+            .chain(agent.wants().iter().map(|w| w.get_name_pattern()))
+            .find(|p| p.source() == name && p.has_bound())
+            .map(|p| p.marked())
     }
 
     /// The comment on a working agent, if it has one. An instance carries
     /// its base's comment; a collective's members keep their own.
     pub fn get_agent_comment(&self, agent_name: &str) -> Option<String> {
-        let agents = self.working_agents.get(agent_name)?;
-        agents
-            .iter()
-            .map(|a| a.get_comment())
-            .find(|c| !c.is_empty())
-            .map(str::to_string)
+        let comment = self.working_agents.get(agent_name)?.get_comment();
+        (!comment.is_empty()).then(|| comment.to_string())
     }
 
     /// The comment on one of an agent's promises, if the promise is written
     /// with one.
     pub fn get_behavior_comment(&self, agent_name: &str, behavior_name: &str) -> Option<String> {
-        let agents = self.working_agents.get(agent_name)?;
-        agents
+        let agent = self.working_agents.get(agent_name)?;
+        agent
+            .provides()
             .iter()
-            .flat_map(|a| a.provides().iter())
             .filter(|b| b.get_name() == behavior_name)
             .map(|b| b.get_comment())
             .find(|c| !c.is_empty())
@@ -505,13 +491,11 @@ impl Tracker {
 
     /// The parameterized promises this agent makes, as written.
     pub fn get_agent_provide_patterns(&self, agent_name: &str) -> Option<HashSet<String>> {
-        let agents = self.working_agents.get(agent_name)?;
+        let agent = self.working_agents.get(agent_name)?;
         let mut ret: HashSet<String> = HashSet::new();
-        for agent in agents {
-            for behavior in agent.get_all_provides() {
-                if !behavior.get_name_pattern().is_ground() {
-                    ret.insert(behavior.get_name().clone());
-                }
+        for behavior in agent.get_all_provides() {
+            if !behavior.get_name_pattern().is_ground() {
+                ret.insert(behavior.get_name().clone());
             }
         }
         Some(ret)
@@ -527,22 +511,16 @@ impl Tracker {
     }
 
     pub fn get_agent_wants(&self, agent_name: String) -> HashSet<String> {
-        let mut ret = HashSet::new();
-        let Some(&ref variants) = self.working_agents.get(&agent_name) else {
-            return ret;
-        };
-        for varient in variants {
-            ret.extend(varient.get_wants());
-        }
-        ret
+        self.working_agents
+            .get(&agent_name)
+            .map(Agent::get_wants)
+            .unwrap_or_default()
     }
 
     pub fn get_working_behaviors(&self) -> HashSet<String> {
         let mut ret = HashSet::new();
-        for (_, variants) in &self.working_agents {
-            for variant_agent in variants {
-                ret.extend(variant_agent.get_behaviors());
-            }
+        for agent in self.working_agents.values() {
+            ret.extend(agent.get_behaviors());
         }
         ret
     }
@@ -756,14 +734,14 @@ mod tests {
             unfolded.set_fold_collectives(false);
             let whole = |t: &Tracker| {
                 let mut t = t.clone();
-                t.working_agents = by_name(t.standing().into_iter().map(|s| s.whole).collect());
+                t.working_agents = by_name(t.standing().into_iter().map(|s| s.whole).collect()).0;
                 t.memo = SharedMemo::default();
                 t
             };
             let all = [whole(&folded), whole(&unfolded), folded, unfolded];
             let conditions = |t: &Tracker| -> BTreeSet<Behavior> {
                 (t.each_working_agent())
-                    .flat_map(|(_, variants)| variants.iter().flat_map(|a| a.provides()))
+                    .flat_map(|(_, a)| a.provides())
                     .cloned()
                     .collect()
             };
@@ -812,8 +790,7 @@ mod tests {
         );
         assert_eq!(t.working_agents.len(), 1);
         let wsa = t.working_agents.get("sa1").unwrap();
-        assert_eq!(wsa.len(), 1);
-        let all_provides = wsa[0].get_all_provides();
+        let all_provides = wsa.get_all_provides();
         let mut combined_provides = all_provides.iter().collect::<Vec<&Behavior>>();
         combined_provides.sort();
         assert_eq!(
@@ -849,7 +826,7 @@ mod tests {
         // only the copies stand as working agents.
         assert_eq!(t.working_agents.len(), 2);
         let wsa = t.working_agents.get("i1").unwrap();
-        let all_provides = wsa[0].get_all_provides();
+        let all_provides = wsa.get_all_provides();
         let mut combined_provides = all_provides.iter().collect::<Vec<&Behavior>>();
         combined_provides.sort();
         assert_eq!(
@@ -862,7 +839,7 @@ mod tests {
             ]
         );
         let wsa = t.working_agents.get("i2").unwrap();
-        let all_provides = wsa[0].get_all_provides();
+        let all_provides = wsa.get_all_provides();
         let mut combined_provides = all_provides.iter().collect::<Vec<&Behavior>>();
         combined_provides.sort();
         assert_eq!(

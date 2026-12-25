@@ -101,35 +101,33 @@ impl Marks {
 
         // What each agent wrote: `{{!self}}` and Instance bindings, fixed
         // when the working agents were built.
-        for (agent, variants) in tracker.each_working_agent() {
+        for (agent, working) in tracker.each_working_agent() {
             marks.agents.insert(agent.to_string());
-            for variant in variants {
-                for promise in variant.provides() {
-                    let name = promise.get_name_pattern();
-                    marks.add_offer(agent, name.source(), name.bound());
-                    marks.add_made(agent, name.source(), name.source(), name.bound());
-                    for condition in promise.get_condition_patterns() {
-                        marks.add_need(agent, condition.source(), condition.bound());
-                        marks.add_condition(
-                            agent,
-                            name.source(),
-                            condition.source(),
-                            condition.bound(),
-                        );
-                    }
+            for promise in working.provides() {
+                let name = promise.get_name_pattern();
+                marks.add_offer(agent, name.source(), name.bound());
+                marks.add_made(agent, name.source(), name.source(), name.bound());
+                for condition in promise.get_condition_patterns() {
+                    marks.add_need(agent, condition.source(), condition.bound());
+                    marks.add_condition(
+                        agent,
+                        name.source(),
+                        condition.source(),
+                        condition.bound(),
+                    );
                 }
-                for want in variant.wants() {
-                    let name = want.get_name_pattern();
-                    marks.add_need(agent, name.source(), name.bound());
-                    marks.add_want(agent, name.source(), name.bound());
-                }
+            }
+            for want in working.wants() {
+                let name = want.get_name_pattern();
+                marks.add_need(agent, name.source(), name.bound());
+                marks.add_want(agent, name.source(), name.bound());
             }
         }
 
         // What resolution filled in on the way down from every want, and
         // from every behavior that is named outright.
-        // Each want as every one of its agent's variants wrote it, by agent,
-        // then by want, then in declaration order.
+        // Each want in every way its agent wrote it, by agent, then by want,
+        // then in declaration order.
         let mut walked = Walked::default();
         for want in tracker.resolved().wants().iter() {
             for (written, resolved) in want.each_as_written() {
