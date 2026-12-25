@@ -4,56 +4,60 @@
 //! between components and behaviors.
 
 use crate::components::mark_spans_with;
-use crate::display::ViewOptions;
+use crate::display::{self, is_self_offer, ChainView, Name, ViewOptions};
 use crate::resolve::{Offer, Resolution};
 
-/// Input data for generating a sequence diagram.
-pub struct DiagramInput<'a> {
-    pub component: &'a str,
-    pub behavior: &'a str,
-    /// The resolution of `behavior`: its offers, the behavior each keeps
-    /// ([`Resolution::kept_by`]), and the parts whoever needs it filled in
-    /// ([`Resolution::get_bound`], only read when marking is on).
-    pub resolution: &'a Resolution,
+/// The sequence diagram of one resolution, as the tree of steps it is before
+/// it is written out as Mermaid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sequence {
+    /// Who needs the behavior; None when it is shown for no one agent.
+    component: Option<String>,
+    /// The behavior resolved, with what whoever needs it filled in.
+    behavior: Name,
+    steps: Vec<Step>,
 }
 
-/// The diagram as a tree, before it is written out as Mermaid.
 #[derive(Debug, Clone, PartialEq)]
 enum Step {
     /// A group of offers. With a color it is drawn inside a rect, green when
     /// `held`; without one its body is spliced in where the rect would be.
+    /// The arrows directly in it are the offers; what each rests on follows
+    /// it, in groups of its own.
     Group { rect: Option<bool>, body: Vec<Step> },
     /// One arrow, carrying one promise or a bundle of them.
     Arrow {
-        from: String,
+        from: Option<String>,
         to: String,
         promises: Vec<Promise>,
     },
-    /// Nobody provides the behavior. `behavior` is what is drawn.
-    Missing { who: String, behavior: String },
+    /// Nobody provides the behavior.
+    Missing { who: Option<String>, behavior: Name },
 }
 
 /// One promise on an arrow.
 #[derive(Debug, Clone, PartialEq)]
 struct Promise {
-    /// Which promise it is.
-    behavior: String,
+    behavior: Name,
     held: bool,
-    /// What the arrow says: the behavior, or its marked form.
-    label: String,
 }
 
-/// `text` with `spans` marked, when marking is on.
+/// `name` as the diagram says it.
 ///
 /// Mermaid reads `<` and `>` in a message as markup, so the marks are written
 /// as its entity codes, which it draws as the characters themselves. Only the
 /// marks are: the name's own text goes out as it always has.
-fn marked(text: &str, spans: &[(usize, usize)], options: ViewOptions) -> String {
-    if options.mark_bound {
-        mark_spans_with(text, spans, "#lt;", "#gt;")
+fn label(name: &Name, marking: bool) -> String {
+    if marking {
+        mark_spans_with(&name.text, &name.spans, "#lt;", "#gt;")
     } else {
-        text.to_string()
+        name.text.clone()
     }
+}
+
+/// Whoever needs a behavior, as a participant.
+fn participant(who: &Option<String>) -> &str {
+    who.as_deref().unwrap_or("anyone")
 }
 
 const HELD: &str = "rgb(0,255,0)";
@@ -64,9 +68,15 @@ impl Step {
         matches!(self, Step::Group { body, .. } if body.is_empty())
     }
 
+    /// Whether this is the arrow of a self promise. Told before bundling,
+    /// while an arrow carries one promise.
+    fn is_self_offer(&self) -> bool {
+        matches!(self, Step::Arrow { from, to, .. } if is_self_offer(from.as_deref(), to))
+    }
+
     /// Lines at this depth; a group's body is always indented one step,
     /// whether or not its rect is drawn.
-    fn render(&self, indent: usize, out: &mut Vec<String>) {
+    fn render(&self, indent: usize, marking: bool, out: &mut Vec<String>) {
         let pad = " ".repeat(indent);
         match self {
             Step::Group { rect, body } => {
@@ -74,7 +84,7 @@ impl Step {
                     out.push(format!("{}rect {}", pad, if *held { HELD } else { BROKEN }));
                 }
                 for step in body {
-                    step.render(indent + 4, out);
+                    step.render(indent + 4, marking, out);
                 }
                 if rect.is_some() {
                     out.push(format!("{}end", pad));
@@ -84,13 +94,20 @@ impl Step {
                 out.push(format!(
                     "{}{} ->> {}: {}",
                     pad,
-                    from,
+                    participant(from),
                     to,
-                    arrow_label(promises)
+                    arrow_label(promises, marking)
                 ));
             }
             Step::Missing { who, behavior } => {
-                out.push(format!("{}{} -X {}: {}", pad, who, who, behavior));
+                let who = participant(who);
+                out.push(format!(
+                    "{}{} -X {}: {}",
+                    pad,
+                    who,
+                    who,
+                    label(behavior, marking)
+                ));
             }
         }
     }
@@ -98,16 +115,19 @@ impl Step {
 
 /// One promise names itself; a bundle names them all, marks the broken
 /// ones, and counts.
-fn arrow_label(promises: &[Promise]) -> String {
+fn arrow_label(promises: &[Promise], marking: bool) -> String {
     match promises {
-        [one] => one.label.clone(),
+        [one] => label(&one.behavior, marking),
         many => format!(
             "{} \u{00d7}{}",
             many.iter()
-                .map(|p| if p.held {
-                    p.label.clone()
-                } else {
-                    format!("{} \u{2717}", p.label)
+                .map(|p| {
+                    let name = label(&p.behavior, marking);
+                    if p.held {
+                        name
+                    } else {
+                        format!("{} \u{2717}", name)
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join(", "),
@@ -116,116 +136,93 @@ fn arrow_label(promises: &[Promise]) -> String {
     }
 }
 
-/// The steps for one offer: its arrow, unless hidden, then its conditions.
+/// The steps for one offer: its arrow, then its conditions.
 fn offer_steps(
-    component: &str,
+    component: Option<&str>,
     resolution: &Resolution,
     offer: &Offer,
     held: bool,
-    options: ViewOptions,
 ) -> Vec<Step> {
     let agent_name = offer.get_agent_name();
-    let hidden = options.fold_self && component == agent_name;
-    // An offer answering a gathered row is drawn under the concrete behavior
-    // it keeps.
-    let behavior = resolution.kept_by(offer);
+    let mut ret = vec![Step::Arrow {
+        from: component.map(str::to_string),
+        to: agent_name.to_string(),
+        promises: vec![Promise {
+            // An offer answering a gathered row is drawn under the concrete
+            // behavior it keeps.
+            behavior: Name::new(
+                resolution.kept_by(offer),
+                offer.kept_spans(resolution.get_bound()),
+            ),
+            held,
+        }],
+    }];
+    // Recursively process nested conditions
+    for condition in offer.get_resolved_conditions() {
+        ret.extend(resolution_steps(Some(agent_name), condition));
+    }
+    ret
+}
 
-    let mut ret = Vec::new();
-    if !hidden {
-        ret.push(Step::Arrow {
-            from: component.to_string(),
-            to: agent_name.to_string(),
-            promises: vec![Promise {
-                behavior: behavior.to_string(),
-                held,
-                label: marked(
-                    behavior,
-                    &offer.kept_spans(resolution.get_bound()),
-                    options,
+/// Recursively generate the steps for a resolution: the offers that keep it
+/// and those that do not, each lot in a colored rect.
+fn resolution_steps(component: Option<&str>, resolution: &Resolution) -> Vec<Step> {
+    let lots = [
+        (resolution.get_satisfying_offers(), true),
+        (resolution.get_unsatisfying_offers(), false),
+    ];
+    let mut ret: Vec<Step> = lots
+        .into_iter()
+        .filter(|(offers, _)| !offers.is_empty())
+        .map(|(offers, held)| Step::Group {
+            rect: Some(held),
+            body: offers
+                .iter()
+                .flat_map(|offer| offer_steps(component, resolution, offer, held))
+                .collect(),
+        })
+        .collect();
+
+    // Handle case with no offers (error state - red rectangle with X).
+    if ret.is_empty() {
+        ret.push(Step::Group {
+            rect: Some(false),
+            body: vec![Step::Missing {
+                who: component.map(str::to_string),
+                behavior: Name::new(
+                    resolution.get_behavior_name(),
+                    resolution.get_bound().to_vec(),
                 ),
             }],
         });
     }
-
-    // Recursively process nested conditions
-    for condition in offer.get_resolved_conditions() {
-        ret.extend(generate_steps(
-            DiagramInput {
-                component: agent_name,
-                behavior: condition.get_behavior_name(),
-                resolution: condition,
-            },
-            options,
-        ));
-    }
-
     ret
 }
 
-/// Whether every offer in a group comes from the agent that needs it.
-fn only_self_offers(component: &str, offers: &[Offer], options: ViewOptions) -> bool {
-    options.fold_self
-        && offers
-            .iter()
-            .all(|offer| offer.get_agent_name() == component)
-}
-
-/// One group of offers, inside a colored rect.
+/// Drop the arrow of every self promise. Its conditions stay where they are,
+/// so whatever the hidden provider needs from other agents is still drawn.
 ///
 /// A group whose offers were all hidden loses its rect, rather than drawing a
-/// box where the hidden promise used to be; whatever those offers needed from
-/// other agents is still carried out, in its own rects. A group with nothing
-/// left in it is dropped when the diagram is written out.
-fn group_step(
-    component: &str,
-    resolution: &Resolution,
-    offers: &[Offer],
-    held: bool,
-    options: ViewOptions,
-) -> Step {
-    let body: Vec<Step> = offers
-        .iter()
-        .flat_map(|offer| offer_steps(component, resolution, offer, held, options))
-        .collect();
-    let rect = if only_self_offers(component, offers, options) {
-        None
-    } else {
-        Some(held)
-    };
-    Step::Group { rect, body }
-}
-
-/// Recursively generate the steps for a resolution.
-fn generate_steps(input: DiagramInput, options: ViewOptions) -> Vec<Step> {
-    let DiagramInput {
-        component,
-        behavior,
-        resolution,
-    } = input;
-    let satisfied = resolution.get_satisfying_offers();
-    let unsatisfied = resolution.get_unsatisfying_offers();
-    let bound = resolution.get_bound();
-
-    let mut ret = vec![
-        group_step(component, resolution, satisfied, true, options),
-        group_step(component, resolution, unsatisfied, false, options),
-    ];
-
-    // Handle case with no offers (error state - red rectangle with X).
-    // Keyed off the original offers, not the rendered body: "nobody provides
-    // this" is a different statement from "the only offer was hidden", and
-    // this line's matching names are notation rather than a self promise.
-    if satisfied.is_empty() && unsatisfied.is_empty() {
-        ret.push(Step::Group {
-            rect: Some(false),
-            body: vec![Step::Missing {
-                who: component.to_string(),
-                behavior: marked(behavior, bound, options),
-            }],
-        });
+/// box where the hidden promise used to be. One that says nobody provides
+/// the behavior never had an offer, and keeps it: that is a different
+/// statement from "the only offer was hidden", and its line's matching names
+/// are notation rather than a self promise.
+fn fold_self(steps: &mut Vec<Step>) {
+    for step in steps.iter_mut() {
+        let Step::Group { rect, body } = step else {
+            continue;
+        };
+        let mut offers = body
+            .iter()
+            .filter(|s| matches!(s, Step::Arrow { .. }))
+            .peekable();
+        if offers.peek().is_some() && offers.all(Step::is_self_offer) {
+            *rect = None;
+        }
+        body.retain(|s| !s.is_self_offer());
+        fold_self(body);
     }
-
-    ret
+    prune(steps);
 }
 
 /// Drop groups left with nothing inside, innermost first, so a rect is never
@@ -244,16 +241,19 @@ fn prune(steps: &mut Vec<Step>) {
 ///
 /// The later arrows go, and whatever their conditions led to stays where it
 /// was. A bundle with a broken promise inside never sits in a green rect
-/// looking held: it gets a red rect of its own there.
+/// looking held: it gets a red rect of its own there. A promise reached more
+/// than once has the marks of every time.
 fn bundle(steps: &mut Vec<Step>) {
     /// A pair of participants, and every promise between them in order.
-    type Pair = ((String, String), Vec<Promise>);
+    type Pair = ((Option<String>, String), Vec<Promise>);
 
     fn collect(steps: &[Step], into: &mut Vec<Pair>) {
         for step in steps {
             match step {
                 Step::Group { body, .. } => collect(body, into),
-                Step::Arrow { from, to, promises } => {
+                Step::Arrow {
+                    from, to, promises, ..
+                } => {
                     let key = (from.clone(), to.clone());
                     let at = match into.iter().position(|(k, _)| *k == key) {
                         Some(at) => at,
@@ -267,8 +267,14 @@ fn bundle(steps: &mut Vec<Step>) {
                     // every time it is reached it is.
                     let all = &mut into[at].1;
                     for promise in promises {
-                        match all.iter_mut().find(|p| p.behavior == promise.behavior) {
-                            Some(p) => p.held &= promise.held,
+                        match all
+                            .iter_mut()
+                            .find(|p| p.behavior.text == promise.behavior.text)
+                        {
+                            Some(p) => {
+                                p.held &= promise.held;
+                                p.behavior.merge_marks(&promise.behavior);
+                            }
                             None => all.push(promise.clone()),
                         }
                     }
@@ -282,7 +288,7 @@ fn bundle(steps: &mut Vec<Step>) {
         steps: &mut Vec<Step>,
         in_held_rect: bool,
         bundles: &[Pair],
-        placed: &mut Vec<(String, String)>,
+        placed: &mut Vec<(Option<String>, String)>,
     ) {
         let old = std::mem::take(steps);
         for step in old {
@@ -322,6 +328,53 @@ fn bundle(steps: &mut Vec<Step>) {
     let mut bundles = vec![];
     collect(steps, &mut bundles);
     rewrite(steps, false, &bundles, &mut vec![]);
+    prune(steps);
+}
+
+impl ChainView for Sequence {
+    /// The complete Mermaid sequence diagram DSL.
+    type Shown = String;
+
+    fn walk(agent: Option<&str>, resolution: &Resolution) -> Sequence {
+        Sequence {
+            component: agent.map(str::to_string),
+            behavior: Name::new(
+                resolution.get_behavior_name(),
+                resolution.get_bound().to_vec(),
+            ),
+            steps: resolution_steps(agent, resolution),
+        }
+    }
+
+    fn without_self_promises(mut self) -> Sequence {
+        fold_self(&mut self.steps);
+        self
+    }
+
+    fn bundled(mut self) -> Sequence {
+        bundle(&mut self.steps);
+        self
+    }
+
+    fn shown(&self, marking: bool) -> String {
+        // Build the final diagram with proper indentation
+        let mut result = vec!["sequenceDiagram".to_string()];
+        if self.steps.is_empty() {
+            // Only reachable with self promises hidden: every offer came from
+            // the requirer itself and none of them had conditions. A bare
+            // "sequenceDiagram" renders as a blank with no explanation.
+            result.push(format!(
+                "    Note over {}: {} is self-provided and hidden",
+                participant(&self.component),
+                label(&self.behavior, marking)
+            ));
+        } else {
+            for step in &self.steps {
+                step.render(4, marking, &mut result);
+            }
+        }
+        result.join("\n")
+    }
 }
 
 /// Generate a Mermaid sequence diagram DSL string from resolution data.
@@ -339,55 +392,17 @@ pub fn diagram(component: &str, behavior: &str, resolution: &Resolution) -> Stri
 
 /// Generate a Mermaid sequence diagram DSL string, choosing what to draw.
 ///
-/// See [`diagram`] for the default rendering. Of `options` this reads:
-///
-/// - `fold_self`: an offer whose provider is the requirer itself gets no
-///   arrow. Its conditions are still drawn, so whatever the hidden provider
-///   needs from *other* agents stays visible.
-/// - `bundle`: every promise from one participant to another becomes one
-///   arrow, labelled with all of them; see [`bundle`].
-/// - `mark_bound`: every value that took the place of a variable is wrapped
-///   in `<>` on the arrow that names it.
-///
-/// Folding unneeded alternatives is left to the caller, who does it on the
-/// resolution.
+/// See [`diagram`] for the default rendering, and [`display::shown`], which
+/// this is for a [`Sequence`], for what the options do. `behavior` is the
+/// resolution's own name.
 pub fn diagram_with(
     component: &str,
     behavior: &str,
     resolution: &Resolution,
     options: ViewOptions,
 ) -> String {
-    let mut steps = generate_steps(
-        DiagramInput {
-            component,
-            behavior,
-            resolution,
-        },
-        options,
-    );
-    if options.bundle {
-        bundle(&mut steps);
-    }
-    prune(&mut steps);
-
-    // Build the final diagram with proper indentation
-    let mut result = vec!["sequenceDiagram".to_string()];
-    if steps.is_empty() {
-        // Only reachable with self promises hidden: every offer came from the
-        // requirer itself and none of them had conditions. A bare
-        // "sequenceDiagram" renders as a blank with no explanation.
-        result.push(format!(
-            "    Note over {}: {} is self-provided and hidden",
-            component,
-            marked(behavior, resolution.get_bound(), options)
-        ));
-    } else {
-        for step in &steps {
-            step.render(4, &mut result);
-        }
-    }
-
-    result.join("\n")
+    debug_assert_eq!(behavior, resolution.get_behavior_name());
+    display::shown::<Sequence>(Some(component), resolution, options)
 }
 
 #[cfg(test)]
@@ -901,5 +916,28 @@ mod tests {
             \x20       end\n\
             \x20   end"
         );
+    }
+
+    #[test]
+    fn test_bundle_shows_a_promise_marked_two_ways_once_with_both_marks() {
+        let tracker = crate::test_contracts::load(crate::test_contracts::REACHED_TWICE);
+        let page = tracker.resolved().want("w", "page");
+        for fold_self in [false, true] {
+            let shown = |mark_bound: bool| {
+                let options = ViewOptions {
+                    fold_self,
+                    mark_bound,
+                    ..bundled()
+                };
+                diagram_with("w", "page", &page, options)
+            };
+            let on = shown(true);
+            assert!(
+                on.contains("web ->> z: #lt;z#gt; is up, #lt;z#gt; is ok \u{00d7}2\n"),
+                "{}",
+                on
+            );
+            assert_eq!(on.replace("#lt;", "").replace("#gt;", ""), shown(false));
+        }
     }
 }

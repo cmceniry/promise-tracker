@@ -1,11 +1,18 @@
-//! The display options: how a simulation is shown, never what it is.
+//! The display options, and the order they apply in: how a simulation is
+//! shown, never what it is.
 //!
-//! One type, [`ViewOptions`], is what the core's entry points take.
-//! `docs/design/display.md` has what each switch means and the order they
-//! apply in.
+//! One type, [`ViewOptions`], is what the core's entry points take. A view
+//! that draws a resolution is a [`ChainView`]: it gives the steps, and the
+//! functions here take them in order. [`shown`] does it in one call;
+//! [`walked`], [`folded`] and [`labelled`] are the same three stages one by
+//! one, for a view that memoizes each. `docs/design/display.md` has what each
+//! switch means and why the order is as it is.
 
+use crate::components::{mark_spans, merge_spans};
+use crate::resolve::{Resolution, Spans};
 use crate::Tracker;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// How every view reads the contract. One value, so the overview, the
 /// detailed views and the trace never disagree about what is folded.
@@ -56,6 +63,16 @@ impl ViewOptions {
     pub fn for_walk(self) -> ViewOptions {
         ViewOptions {
             fold_alternatives: self.fold_alternatives,
+            ..ViewOptions::PLAIN
+        }
+    }
+
+    /// As [`ViewOptions::for_walk`], for the folds of what was walked.
+    pub fn for_fold(self) -> ViewOptions {
+        ViewOptions {
+            collectives: self.collectives,
+            bundle: self.bundle,
+            fold_self: self.fold_self,
             ..ViewOptions::PLAIN
         }
     }
@@ -121,10 +138,157 @@ impl ViewOptions {
     }
 }
 
+/// A view drawn from one resolution, as the steps the functions below take
+/// it through. The view says how each step is done, and never when.
+///
+/// What it holds between the steps has plain names, with the parts that were
+/// substituted beside them, and compares those parts too: a memo that gates
+/// on equality then sees a name that is only marked another way.
+pub trait ChainView: Sized {
+    /// What is drawn or printed, its labels written.
+    type Shown;
+
+    /// All of `resolution`, as this view lays it out. `agent` is the one
+    /// that needs it, or None where it stands for no one agent: then nothing
+    /// at the top is a self promise.
+    fn walk(agent: Option<&str>, resolution: &Resolution) -> Self;
+
+    /// Without the promises an agent makes to itself.
+    fn without_self_promises(self) -> Self;
+
+    /// With parallel promises as one. What is merged is compared by its
+    /// plain name, and shows the marks of all it stands for.
+    fn bundled(self) -> Self;
+
+    /// The labels written, with substituted values marked when `marking`.
+    fn shown(&self, marking: bool) -> Self::Shown;
+}
+
+// The order the options apply in is these functions, and is stated nowhere
+// else in the code: alternatives, the walk, self promises, bundle, marks.
+
+/// `resolution` as the options have it before anything is laid out: without
+/// its unneeded alternatives, when those are folded.
+pub fn displayed(resolution: &Resolution, options: ViewOptions) -> Cow<'_, Resolution> {
+    if options.fold_alternatives {
+        Cow::Owned(resolution.clone().without_unneeded_alternatives())
+    } else {
+        Cow::Borrowed(resolution)
+    }
+}
+
+/// The first stage: what is displayed of `resolution`, walked. Reads what
+/// [`ViewOptions::for_walk`] keeps.
+pub fn walked<V: ChainView>(
+    agent: Option<&str>,
+    resolution: &Resolution,
+    options: ViewOptions,
+) -> V {
+    V::walk(agent, &displayed(resolution, options))
+}
+
+/// The second stage: what was walked, folded. Reads what
+/// [`ViewOptions::for_fold`] keeps, but for `collectives`, which the tracker
+/// has already applied.
+pub fn folded<V: ChainView>(walked: V, options: ViewOptions) -> V {
+    let view = if options.fold_self {
+        walked.without_self_promises()
+    } else {
+        walked
+    };
+    if options.bundle {
+        view.bundled()
+    } else {
+        view
+    }
+}
+
+/// The last stage: what is shown of what was folded. Reads what
+/// [`ViewOptions::for_labels`] keeps.
+pub fn labelled<V: ChainView>(folded: &V, options: ViewOptions) -> V::Shown {
+    folded.shown(options.mark_bound)
+}
+
+/// The three stages in one call, for a caller with nothing to memoize.
+pub fn shown<V: ChainView>(
+    agent: Option<&str>,
+    resolution: &Resolution,
+    options: ViewOptions,
+) -> V::Shown {
+    labelled(
+        &folded(walked::<V>(agent, resolution, options), options),
+        options,
+    )
+}
+
+/// [`walked`], for what `agent` wants. Resolved as the agent wrote the want,
+/// so that marking can show what its own declaration filled in.
+pub fn walked_want<V: ChainView>(
+    tracker: &Tracker,
+    agent: &str,
+    want: &str,
+    options: ViewOptions,
+) -> V {
+    walked(Some(agent), &tracker.resolved().want(agent, want), options)
+}
+
+/// [`shown`], for what `agent` wants, resolved as [`walked_want`] does.
+pub fn shown_want<V: ChainView>(
+    tracker: &Tracker,
+    agent: &str,
+    want: &str,
+    options: ViewOptions,
+) -> V::Shown {
+    shown::<V>(Some(agent), &tracker.resolved().want(agent, want), options)
+}
+
+/// Whether an offer is a self promise in a view of one chain: it comes from
+/// the agent that needs it.
+pub(crate) fn is_self_offer(needed_by: Option<&str>, offered_by: &str) -> bool {
+    needed_by == Some(offered_by)
+}
+
+/// A behavior's name until the labels are written: plain, with the parts of
+/// it that were substituted beside it. Which behavior it is goes by `text`
+/// alone; `==` compares both.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Name {
+    pub(crate) text: String,
+    pub(crate) spans: Spans,
+}
+
+impl Name {
+    pub(crate) fn new(text: &str, spans: Spans) -> Name {
+        Name {
+            text: text.to_string(),
+            spans,
+        }
+    }
+
+    /// Add the marks of `other`, the same behavior come upon again.
+    pub(crate) fn merge_marks(&mut self, other: &Name) {
+        debug_assert_eq!(self.text, other.text);
+        self.spans = merge_spans(&self.spans, &other.spans);
+    }
+
+    /// The name as it is shown.
+    pub(crate) fn label(&self, marking: bool) -> String {
+        if marking {
+            mark_spans(&self.text, &self.spans)
+        } else {
+            self.text.clone()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::components::{Agent, Behavior};
+    use crate::diagram::Sequence;
+    use crate::resolve::Offer;
+    use crate::text::Tree;
+    use crate::trace::Trail;
 
     const BUNDLE: ViewOptions = ViewOptions {
         bundle: true,
@@ -188,8 +352,12 @@ mod tests {
 
     #[test]
     fn a_stage_keeps_the_switches_it_reads_and_no_other() {
-        let stages: [(fn(ViewOptions) -> ViewOptions, &[&str]); 3] = [
+        let stages: [(fn(ViewOptions) -> ViewOptions, &[&str]); 4] = [
             (ViewOptions::for_walk, &["fold_alternatives"]),
+            (
+                ViewOptions::for_fold,
+                &["collectives", "bundle", "fold_self"],
+            ),
             (ViewOptions::for_labels, &["mark_bound"]),
             (
                 ViewOptions::for_lists,
@@ -269,5 +437,131 @@ mod tests {
             ..on
         };
         assert_eq!(only.describe(), "unneeded alternatives folded");
+    }
+
+    /// The wants each view is tried on: a tracker, an agent and its want.
+    fn wants() -> Vec<(Tracker, &'static str, &'static str)> {
+        use crate::test_contracts::{load, DISPLAY_OPTIONS, REACHED_TWICE};
+        vec![
+            (load(DISPLAY_OPTIONS), "ann", "ann page"),
+            (load(DISPLAY_OPTIONS), "ann", "tape"),
+            (load(REACHED_TWICE), "w", "page"),
+            (
+                crate::marks::tracker(crate::marks::IAM),
+                "appname",
+                "Read Secret Contents appsecret by appname",
+            ),
+        ]
+    }
+
+    /// Every combination of the switches.
+    fn every_option() -> Vec<ViewOptions> {
+        (0..1 << SWITCHES.len())
+            .map(|on: usize| {
+                let mut options = ViewOptions::PLAIN;
+                for (i, (_, flip)) in SWITCHES.iter().enumerate() {
+                    if on & (1 << i) != 0 {
+                        flip(&mut options);
+                    }
+                }
+                options
+            })
+            .collect()
+    }
+
+    fn stages_give_what_one_call_gives<V>()
+    where
+        V: ChainView,
+        V::Shown: PartialEq + std::fmt::Debug,
+    {
+        for (tracker, agent, want) in wants() {
+            for options in every_option() {
+                let walk: V = walked_want(&tracker, agent, want, options.for_walk());
+                let fold = folded(walk, options.for_fold());
+                assert_eq!(
+                    labelled(&fold, options.for_labels()),
+                    shown_want::<V>(&tracker, agent, want, options),
+                    "{} {:?}",
+                    want,
+                    options
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_stages_one_after_another_give_what_the_one_call_gives() {
+        stages_give_what_one_call_gives::<Sequence>();
+        stages_give_what_one_call_gives::<Tree>();
+        stages_give_what_one_call_gives::<Trail>();
+    }
+
+    #[test]
+    fn what_a_stage_returns_is_not_equal_with_other_marks() {
+        fn told_apart<V: ChainView + PartialEq>() {
+            let plain = Resolution::new("a1 is up").add_satisfying_offer(Offer::new("p"));
+            let need = plain.clone().with_bound(vec![(0, 2)]);
+            let offer = Resolution::new("a1 is up")
+                .add_satisfying_offer(Offer::new("p").with_bound(vec![(0, 2)]));
+            let under = |r: &Resolution| {
+                Resolution::new("top")
+                    .add_satisfying_offer(Offer::new_conditional("t", vec![r.clone()]))
+            };
+            let walk = |r: &Resolution| V::walk(Some("w"), r);
+            assert!(walk(&plain) == walk(&plain));
+            assert!(walk(&plain) != walk(&need));
+            // A memo could not hold the resolutions themselves.
+            assert_eq!(plain, need);
+            for marked in [need, offer] {
+                assert!(walk(&under(&plain)) != walk(&under(&marked)));
+            }
+        }
+        told_apart::<Sequence>();
+        told_apart::<Tree>();
+        told_apart::<Trail>();
+    }
+
+    #[test]
+    fn marking_changes_nothing_but_the_marks() {
+        let bare = |text: String| {
+            text.replace("-->", "\u{1}")
+                .replace("->>", "\u{2}")
+                .replace("#lt;", "")
+                .replace("#gt;", "")
+                .replace(['<', '>'], "")
+        };
+        for (tracker, agent, want) in wants() {
+            for options in every_option().into_iter().filter(|o| o.mark_bound) {
+                let off = ViewOptions {
+                    mark_bound: false,
+                    ..options
+                };
+                let said = |o: ViewOptions| {
+                    let rows = shown_want::<Tree>(&tracker, agent, want, o);
+                    let cards = shown_want::<Trail>(&tracker, agent, want, o);
+                    let sequence = shown_want::<Sequence>(&tracker, agent, want, o);
+                    format!("{:#?}\n{:#?}\n{}", rows, cards, sequence)
+                };
+                assert_eq!(bare(said(options)), bare(said(off)), "{} {:?}", want, off);
+                assert!(!said(off).contains("#lt;"), "{} {:?}", want, off);
+            }
+        }
+    }
+
+    #[test]
+    fn with_no_one_agent_nothing_at_the_top_is_a_self_promise() {
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("a")
+                .with_wants(vec![Behavior::build("x")])
+                .with_provides(vec![Behavior::build("x")]),
+        );
+        let x = t.resolved().goal("x");
+        let options = flipped(&["fold_self"]);
+        assert_eq!(shown::<Tree>(Some("a"), &x, options), vec![]);
+        assert_eq!(shown::<Tree>(None, &x, options)[0].children.len(), 1);
+        assert!(shown::<Sequence>(None, &x, options).contains("anyone ->> a: x"));
+        assert_eq!(shown::<Trail>(Some("a"), &x, options).len(), 1);
+        assert_eq!(shown::<Trail>(None, &x, options).len(), 2);
     }
 }

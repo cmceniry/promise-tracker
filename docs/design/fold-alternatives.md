@@ -55,8 +55,8 @@ chain views say: `Q2`'s row for `q` is not held, `p` broken, and with this
 option on it is dropped, as `Q2`'s offer is under `q`.
 
 It runs first, on the tree; Self promises and Bundle then apply to what is
-left, as they always have. `display.md` has the whole order, and the one
-module that is to apply it.
+left, as they always have. `display.md` has the whole order, and
+`src/display.rs` applies it.
 
 ### Example
 
@@ -78,23 +78,23 @@ b1 |-> aforb1
 
 ## Where it applies
 
-As the code is now. `display.md` decides that one module does the folding for
-every row of this table, and that the sequence diagram and the text view are
-walked from the folded resolution as the trace is. What each row shows stays
-as it is here.
+Whatever shows a resolution takes it from `src/display.rs`, which is the one
+place that folds it (`displayed`): the Sequence, the Text view, the Trace and
+the CLI's trees are walked from the folded resolution. The Inventory's lists
+have a reading of their own, in `src/query.rs`.
 
 | View / command | Effect |
 |---|---|
-| CLI `check-unsatisfied` (tree, `-c` or not) | each want's resolution is folded before printing |
+| CLI `check-unsatisfied` (tree, `-c` or not) | each want's tree is walked from the folded resolution |
 | CLI `check-unsatisfied --summary` | flag accepted, changes nothing |
 | CLI `simulate` | the resolution is folded before printing |
 | CLI `providers` | provider rows not held are dropped when another is held |
 | CLI `provides` | the agent's rows not held are dropped when the behavior is kept anyway |
 | CLI `unused` | flag accepted, changes nothing |
 | Overview graph | drawn from the folded resolutions (`promise_graph_with`); agents left with no promise are not drawn |
-| Detailed: sequence diagram | folded before `diagram_with` |
-| Detailed: text view and its export | folded in `text::view_rows` |
-| Trace | walked from the folded resolution (`trail_with`); counts in the status strip follow |
+| Detailed: sequence diagram | walked from the folded resolution |
+| Detailed: text view and its export | walked from the folded resolution |
+| Trace | walked from the folded resolution; counts in the status strip follow |
 | Inventory: Agents, Behaviors | as CLI `provides` / `providers` |
 | Inventory: Unsatisfied, Unused | unaffected |
 

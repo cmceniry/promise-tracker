@@ -5,7 +5,7 @@
 //! offers become dashed "missing" ghost nodes so unmet needs stay visible
 //! in the graph.
 
-use crate::display::ViewOptions;
+use crate::display::{displayed, ViewOptions};
 use crate::resolve::{AnswerId, Resolution};
 use crate::Tracker;
 use serde::{Deserialize, Serialize};
@@ -267,14 +267,10 @@ pub fn promise_graph_with(tracker: &Tracker, options: ViewOptions) -> PromiseGra
                     behavior: want.want().to_string(),
                 });
             }
-            match unfolded.as_mut() {
-                Some(unfolded) => {
-                    unfolded.emit_want(agent_name, resolution);
-                    let folded = resolution.clone().without_unneeded_alternatives();
-                    builder.emit_want(agent_name, &folded);
-                }
-                None => builder.emit_want(agent_name, resolution),
+            if let Some(unfolded) = unfolded.as_mut() {
+                unfolded.emit_want(agent_name, resolution);
             }
+            builder.emit_want(agent_name, &displayed(resolution, options));
         }
     }
 

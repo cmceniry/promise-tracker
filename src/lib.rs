@@ -48,6 +48,29 @@ pub(crate) mod test_contracts {
     /// the same file.
     pub(crate) const DISPLAY_OPTIONS: &str = include_str!("test_contracts/display_options.yaml");
 
+    /// web needs `z is up` twice for its page: written out, and found through
+    /// a declared variable by a promise of its own.
+    pub(crate) const REACHED_TWICE: &str = r#"kind: Agent
+name: w
+wants:
+  - name: page
+---
+kind: Agent
+name: web
+provides:
+  - name: page
+    conditions: ["z is up", inner]
+  - name: inner
+    forSome: [v]
+    conditions: ["{{v}} is up", "{{v}} is ok"]
+---
+kind: Agent
+name: z
+provides:
+  - name: z is up
+  - name: z is ok
+"#;
+
     /// Issue #23's first contract. `{{x}}` needing `{{x}}x` answers every
     /// goal, so every goal reaches the depth cap and nothing is ever stored.
     pub(crate) const EVER_LONGER_NAMES: &str = r#"kind: Agent

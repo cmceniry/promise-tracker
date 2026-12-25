@@ -1,5 +1,7 @@
 use leptos::prelude::*;
 pub use promise_tracker::display::ViewOptions;
+use promise_tracker::display::{walked_want, ChainView};
+use promise_tracker::Tracker;
 
 /// The options the page starts with.
 pub const STARTING_OPTIONS: ViewOptions = ViewOptions {
@@ -15,6 +17,38 @@ pub fn focus_subtitle(component: &str, behavior: &str, folded: &str, generated: 
         "{} -> {} - {} - generated {}",
         component, behavior, folded, generated
     )
+}
+
+/// The first stage of a Detailed view: what `component` wants, walked; or,
+/// with nothing to walk, what the view says instead.
+pub fn walked_focus<V: ChainView>(
+    tracker: Option<&Tracker>,
+    component: &str,
+    behavior: &str,
+    options: ViewOptions,
+) -> Result<V, &'static str> {
+    let Some(pt) = tracker else {
+        return Err("No tracker available");
+    };
+    if pt.is_empty() {
+        return Err("Add components to this simulation");
+    }
+    if component == "---" {
+        return Err("Select a component");
+    }
+    if !pt.has_agent(component.to_string()) {
+        return Err("Select a component in this simulation");
+    }
+    if pt.get_agent_wants(component.to_string()).is_empty() {
+        return Err("Select a component with wants");
+    }
+    if behavior == "---" {
+        return Err("Select a behavior");
+    }
+    if !pt.has_ground_behavior(behavior) {
+        return Err("Select a valid behavior");
+    }
+    Ok(walked_want(pt, component, behavior, options))
 }
 
 /// One toggle: an icon and a short name, with its meaning and state in the
@@ -221,5 +255,31 @@ mod tests {
             "a1 -> <a1> reads r1 - SuperAgents folded, parallel promises bundled, \
              bound values marked - generated now"
         );
+    }
+
+    #[test]
+    fn a_detailed_view_says_what_is_missing_until_there_is_a_want_to_walk() {
+        use promise_tracker::text::Tree;
+        let plain = ViewOptions::PLAIN;
+        let said = |t: Option<&Tracker>, component: &str, behavior: &str| {
+            walked_focus::<Tree>(t, component, behavior, plain).err()
+        };
+        assert_eq!(said(None, "a1", "x"), Some("No tracker available"));
+        assert_eq!(
+            said(Some(&Tracker::new()), "a1", "x"),
+            Some("Add components to this simulation")
+        );
+        let mut t = tracker();
+        t.add_agent(Agent::build("idle").with_provides(vec![Behavior::build("x")]));
+        let said = |component: &str, behavior: &str| said(Some(&t), component, behavior);
+        assert_eq!(said("---", "---"), Some("Select a component"));
+        assert_eq!(
+            said("gone", "x"),
+            Some("Select a component in this simulation")
+        );
+        assert_eq!(said("idle", "x"), Some("Select a component with wants"));
+        assert_eq!(said("a1", "---"), Some("Select a behavior"));
+        assert_eq!(said("a1", "gone"), Some("Select a valid behavior"));
+        assert_eq!(said("a1", "a1 reads r1"), None);
     }
 }

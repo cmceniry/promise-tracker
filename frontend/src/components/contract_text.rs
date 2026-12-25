@@ -1,10 +1,20 @@
 use leptos::prelude::*;
-use promise_tracker::text::{view_rows, Row};
+use promise_tracker::display::{folded, labelled};
+use promise_tracker::text::{Row, RowKind, Tree};
 use promise_tracker::Tracker;
 
-use super::display_options::{focus_subtitle, ViewOptions};
+use super::display_options::{focus_subtitle, walked_focus, ViewOptions};
 use super::view_frame::ViewFrame;
 use crate::utils::{escape_html, generated_at, html_document, slugify};
+
+/// The CSS class a row is shown under.
+fn row_class(kind: RowKind) -> &'static str {
+    match kind {
+        RowKind::Held => "contract-text-option",
+        RowKind::NotHeld => "contract-text-possible",
+        RowKind::Error => "contract-text-error",
+    }
+}
 
 /// The same tree `render_row` builds, as standalone markup.
 ///
@@ -16,7 +26,7 @@ fn rows_to_html(rows: &[Row]) -> String {
         out.push_str("<ul class=\"contract-text-list\">");
         for row in rows {
             out.push_str("<li class=\"");
-            out.push_str(row.class);
+            out.push_str(row_class(row.kind));
             out.push_str("\">");
             out.push_str(&escape_html(&row.label));
             if !row.children.is_empty() {
@@ -44,11 +54,11 @@ fn text_export_html(title: &str, subtitle: &str, rows: &[Row]) -> String {
 /// Renders one row and its children as nested list items.
 fn render_row(row: Row) -> AnyView {
     let Row {
-        class,
+        kind,
         label,
         children,
-        ..
     } = row;
+    let class = row_class(kind);
 
     if children.is_empty() {
         return view! {
@@ -83,26 +93,25 @@ pub fn ContractText(
     let sim_for_title = sim_label.clone();
     let sim_for_file = sim_label.clone();
 
-    // The rows the export needs are the rows the view is showing, so both go
-    // through `view_rows` with the same arguments.
-    let export_rows = move || -> Option<Vec<Row>> {
-        let pt = tracker.get_untracked()?;
-        let component = selected_component.get_untracked();
-        let behavior = selected_behavior.get_untracked();
-        if component == "---" || behavior == "---" || !pt.has_ground_behavior(&behavior) {
-            return None;
-        }
-        let rows = view_rows(
-            &component,
-            &pt.resolved().want(&component, &behavior),
-            options.get_untracked(),
-        );
-        if rows.is_empty() {
-            None
-        } else {
-            Some(rows)
-        }
-    };
+    // The three stages, each on the switches it reads and no other, so that
+    // one that is flipped repeats nothing before it. An Err is the message
+    // that stands in for the rows.
+    let walk_options = Memo::new(move |_| options.get().for_walk());
+    let fold_options = Memo::new(move |_| options.get().for_fold());
+    let label_options = Memo::new(move |_| options.get().for_labels());
+    let walked = Memo::new(move |_| {
+        let (component, behavior) = (selected_component.get(), selected_behavior.get());
+        let options = walk_options.get();
+        tracker.with(|t| walked_focus::<Tree>(t.as_ref(), &component, &behavior, options))
+    });
+    let tree = Memo::new(move |_| walked.get().map(|t| folded(t, fold_options.get())));
+    // What the view draws, and what an export holds.
+    let rows: Memo<Result<Vec<Row>, &'static str>> = Memo::new(move |_| {
+        tree.with(|t| match t {
+            Ok(tree) => Ok(labelled(tree, label_options.get())),
+            Err(message) => Err(*message),
+        })
+    });
 
     let frame_title = Signal::derive(move || format!("Text View - Simulation {}", sim_for_title));
     // The want is named as its component wrote it while marking is on; the
@@ -123,74 +132,24 @@ pub fn ContractText(
         )
     });
     let export = Callback::new(move |_: ()| {
-        export_rows().map(|rows| {
-            text_export_html(
-                &frame_title.get_untracked(),
-                &frame_subtitle.get_untracked(),
-                &rows,
-            )
-        })
+        // Nothing to hand over while a message stands in for the rows
+        let rows = rows.get_untracked().ok().filter(|rows| !rows.is_empty())?;
+        Some(text_export_html(
+            &frame_title.get_untracked(),
+            &frame_subtitle.get_untracked(),
+            &rows,
+        ))
     });
     let content = move || {
-        let tracker_opt = tracker.get();
-        let component = selected_component.get();
-        let behavior = selected_behavior.get();
-
-        // Handle edge cases with placeholder messages
-        let Some(pt) = tracker_opt else {
-            return view! {
-                <div class="text-muted p-3">"No tracker available"</div>
+        let rows = match rows.get() {
+            Ok(rows) => rows,
+            Err(message) => {
+                return view! {
+                    <div class="text-muted p-3">{message}</div>
+                }
+                .into_any();
             }
-            .into_any();
         };
-
-        if pt.is_empty() {
-            return view! {
-                <div class="text-muted p-3">"Add components to this simulation"</div>
-            }
-            .into_any();
-        }
-
-        if component == "---" {
-            return view! {
-                <div class="text-muted p-3">"Select a component"</div>
-            }
-            .into_any();
-        }
-
-        if !pt.has_agent(component.clone()) {
-            return view! {
-                <div class="text-muted p-3">"Select a component in this simulation"</div>
-            }
-            .into_any();
-        }
-
-        if pt.get_agent_wants(component.clone()).is_empty() {
-            return view! {
-                <div class="text-muted p-3">"Select a component with wants"</div>
-            }
-            .into_any();
-        }
-
-        if behavior == "---" {
-            return view! {
-                <div class="text-muted p-3">"Select a behavior"</div>
-            }
-            .into_any();
-        }
-
-        if !pt.has_ground_behavior(&behavior) {
-            return view! {
-                <div class="text-muted p-3">"Select a valid behavior"</div>
-            }
-            .into_any();
-        }
-
-        // Resolve the behavior and render the result
-        // Resolved as the component wants it, so that marking can show
-        // what its own declaration filled in.
-        let resolution = pt.resolved().want(&component, &behavior);
-        let rows = view_rows(&component, &resolution, options.get());
 
         if rows.is_empty() {
             return view! {
@@ -229,6 +188,8 @@ pub fn ContractText(
 mod tests {
     use super::*;
     use promise_tracker::components::{Agent, Behavior};
+    use promise_tracker::display::shown_want;
+    use promise_tracker::text::view_rows;
 
     /// The rows as indented text, the way the view nests them.
     fn outline(rows: &[Row]) -> String {
@@ -333,8 +294,8 @@ mod tests {
     fn the_folds_together_and_every_switch_at_once() {
         use crate::components::display_options::shared_tests as shared;
         let shown = |o: ViewOptions| -> String {
-            let page = shared::tracker(o).resolved().want("ann", "ann page");
-            outline(&view_rows("ann", &page, o))
+            let tracker = shared::tracker(o);
+            outline(&shown_want::<Tree>(&tracker, "ann", "ann page", o))
         };
         assert_eq!(
             shown(shared::SELF_AND_ALTERNATIVES),
@@ -354,10 +315,8 @@ mod tests {
             "\
             ann --> ann page\n\
             \x20   OPTION: web\n\
-            \x20       OPTION: db \u{2014} ann table, web disk \u{d7}2\n\
+            \x20       OPTION: db \u{2014} ann table, file disk, web disk \u{d7}3\n\
             \x20       templates\n\
-            \x20           file disk\n\
-            \x20               OPTION: db\n\
             \x20           POSSIBLE: mirror\n\
             \x20               tape UNSATISFIED\n\
             "
@@ -370,5 +329,22 @@ mod tests {
             \x20       OPTION: data \u{2014} <ann> table, file disk, <web> disk \u{d7}3\n\
             "
         );
+    }
+
+    #[test]
+    fn a_row_is_colored_by_how_it_stands() {
+        let row = |kind| Row {
+            kind,
+            label: String::from("x"),
+            children: vec![],
+        };
+        for (kind, class) in [
+            (RowKind::Held, "contract-text-option"),
+            (RowKind::NotHeld, "contract-text-possible"),
+            (RowKind::Error, "contract-text-error"),
+        ] {
+            let html = rows_to_html(&[row(kind)]);
+            assert!(html.contains(&format!("<li class=\"{}\">x</li>", class)));
+        }
     }
 }

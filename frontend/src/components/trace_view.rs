@@ -6,8 +6,9 @@
 //! the card that reached it again shows a pointer back instead.
 
 use leptos::prelude::*;
+use promise_tracker::display::{folded, labelled, walked_want};
 use promise_tracker::resolve::Gap;
-use promise_tracker::trace::{trail_with, wants, CardKind, CardLabels, Trail, TrailCard, WantSummary};
+use promise_tracker::trace::{wants, CardKind, CardLabels, Trail, TrailCard, WantSummary};
 use promise_tracker::Tracker;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -316,22 +317,6 @@ fn trace_title(sim: &str, want: Option<(&str, &str)>) -> String {
     }
 }
 
-/// The walked trail with the folds that apply to it: self promises first,
-/// then bundling. Unneeded alternatives are gone before the walk, and labels
-/// are read off what this returns.
-fn folded_trail(t: Trail, o: ViewOptions) -> Trail {
-    let t = if o.fold_self {
-        t.without_own_promises()
-    } else {
-        t
-    };
-    if o.bundle {
-        t.bundled()
-    } else {
-        t
-    }
-}
-
 /// TraceView component - the want list, the trail, and an inspector for the
 /// selected card.
 #[component]
@@ -361,11 +346,11 @@ pub fn TraceView(
         }
     });
 
-    // Of the display options the walk depends only on "Unneeded
-    // alternatives", which folds the resolution before it is walked, so it
-    // is memoized apart from the folds below and what it reads apart from
-    // the rest of the options.
+    // The three stages, each on the switches it reads and no other, so that
+    // one that is flipped repeats nothing before it.
     let walk_options = Memo::new(move |_| options.get().for_walk());
+    let fold_options = Memo::new(move |_| options.get().for_fold());
+    let label_options = Memo::new(move |_| options.get().for_labels());
     let full_trail = Memo::new(move |_| {
         let options = walk_options.get();
         let (agent, behavior) = selection.get()?;
@@ -373,24 +358,21 @@ pub fn TraceView(
         if !t.has_agent(agent.clone()) || !t.get_agent_wants(agent.clone()).contains(&behavior) {
             return None;
         }
-        Some(trail_with(&t, &agent, &behavior, options))
+        Some(walked_want::<Trail>(&t, &agent, &behavior, options))
     });
 
     let current_trail = Memo::new(move |_| {
         let t = full_trail.get()?;
-        Some(folded_trail(t, options.get()))
+        Some(folded(t, fold_options.get()))
     });
 
-    // Only "Bound values" decides the labels; what they read is a memo of
-    // its own so that the other switches relabel nothing.
-    let label_options = Memo::new(move |_| options.get().for_labels());
     // What each card says, by card id: plain names, or marked ones. The
     // cards keep plain names either way, for selection and lookups. A trail
     // carries its own marks, so nothing is read from the whole tracker.
     let card_labels = Memo::new(move |_| {
         current_trail
             .get()
-            .map(|t| t.labels_when(label_options.get()))
+            .map(|t| labelled(&t, label_options.get()))
             .unwrap_or_default()
     });
 
@@ -1149,8 +1131,8 @@ mod tests {
     /// ann's page, a line per card, put together as the view does it.
     fn page_cards(o: ViewOptions) -> String {
         let t = tracker(o);
-        let trail = folded_trail(trail_with(&t, "ann", "ann page", o), o);
-        let labels = trail.labels_when(o);
+        let trail = folded(walked_want::<Trail>(&t, "ann", "ann page", o), o);
+        let labels = labelled(&trail, o);
         let card = |card: &TrailCard| {
             let said = labels_for(&labels, card);
             let mut line = format!(

@@ -1,4 +1,5 @@
 use crate::components::{mark_spans, merge_spans, Behavior};
+use crate::text;
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -270,6 +271,11 @@ impl Resolution {
     /// through a variable. An offer answering a gathered row keeps a behavior
     /// of its own and adds nothing here.
     pub fn marked_name_with_offers(&self) -> String {
+        mark_spans(&self.behavior_name, &self.spans_with_offers())
+    }
+
+    /// The parts of the name [`Resolution::marked_name_with_offers`] marks.
+    pub(crate) fn spans_with_offers(&self) -> Spans {
         let mut spans = self.bound.clone();
         for offer in self
             .satisfying_offers
@@ -280,7 +286,7 @@ impl Resolution {
                 spans = merge_spans(&spans, &offer.bound);
             }
         }
-        mark_spans(&self.behavior_name, &spans)
+        spans
     }
 
     /// The behavior `offer` keeps for this resolution, with what both sides
@@ -418,72 +424,11 @@ impl Resolution {
         &self.unsatisfying_offers
     }
 
-    // resolve strings is of the format
-    // behavior |-> offerer ...
-    // offer is of the format
-    //
+    /// The tree as the CLI prints it, a line per path
+    /// (`b1 |-> a1 &-> c1 |-> ?`), what is held in green and what is not in
+    /// red: the Text view's rows in another notation.
     pub fn to_colorized_compressed_strings(&self) -> Vec<String> {
-        if self.satisfying_offers.len() == 0 && self.unsatisfying_offers.len() == 0 {
-            return vec![format!(
-                "{} {} {}",
-                self.behavior_name.red(),
-                "|->".red(),
-                "?".red()
-            )];
-        }
-        let (colorized_behavior, spacer_behavior) = if self.is_satisfied() {
-            (
-                self.behavior_name.green(),
-                " ".repeat(self.behavior_name.len()).green(),
-            )
-        } else {
-            (
-                self.behavior_name.red(),
-                " ".repeat(self.behavior_name.len()).red(),
-            )
-        };
-        let mut ret: Vec<String> = vec![];
-        for offer in self.satisfying_offers.iter() {
-            let colorized_agent = "|->".green();
-            let spacer_offer = "   ".green();
-            let mut offer_lines = offer.to_colorized_compressed_strings();
-            offer_lines[0] = format!(
-                "{} {} {}",
-                if ret.len() == 0 {
-                    &colorized_behavior
-                } else {
-                    &spacer_behavior
-                },
-                &colorized_agent,
-                &offer_lines[0],
-            );
-            for i in 1..offer_lines.len() {
-                offer_lines[i] =
-                    format!("{} {} {}", &spacer_behavior, &spacer_offer, &offer_lines[i]);
-            }
-            ret.extend(offer_lines);
-        }
-        for offer in self.unsatisfying_offers.iter() {
-            let colorized_agent = "|->".red();
-            let spacer_offer = "   ".red();
-            let mut offer_lines = offer.to_colorized_compressed_strings();
-            offer_lines[0] = format!(
-                "{} {} {}",
-                if ret.len() == 0 {
-                    &colorized_behavior
-                } else {
-                    &spacer_behavior
-                },
-                &colorized_agent,
-                &offer_lines[0],
-            );
-            for i in 1..offer_lines.len() {
-                offer_lines[i] =
-                    format!("{} {} {}", &spacer_behavior, &spacer_offer, &offer_lines[i]);
-            }
-            ret.extend(offer_lines);
-        }
-        ret
+        text::colorized(self, true)
     }
 
     pub fn to_strings_compressed(&self, use_color: bool) -> Vec<String> {
@@ -538,35 +483,9 @@ impl Resolution {
         ret
     }
 
+    /// [`Resolution::to_colorized_compressed_strings`] with a line per name.
     pub fn to_colorized_strings(&self) -> Vec<String> {
-        if self.satisfying_offers.len() == 0 && self.unsatisfying_offers.len() == 0 {
-            return vec![
-                self.behavior_name.red().to_string(),
-                format!("  {} {}", "|->".red(), "?".red()),
-            ];
-        };
-        let mut ret = vec![if self.is_satisfied() {
-            self.behavior_name.green().to_string()
-        } else {
-            self.behavior_name.red().to_string()
-        }];
-        for offer in self.satisfying_offers.iter() {
-            let mut offer_lines = offer.to_colorized_strings();
-            offer_lines[0] = format!("  {} {}", "|->".green(), &offer_lines[0]);
-            for i in 1..offer_lines.len() {
-                offer_lines[i] = format!("  {}", &offer_lines[i]);
-            }
-            ret.extend(offer_lines);
-        }
-        for offer in self.unsatisfying_offers.iter() {
-            let mut offer_lines = offer.to_colorized_strings();
-            offer_lines[0] = format!("  {} {}", "|->".red(), &offer_lines[0]);
-            for i in 1..offer_lines.len() {
-                offer_lines[i] = format!("  {}", &offer_lines[i]);
-            }
-            ret.extend(offer_lines);
-        }
-        ret
+        text::colorized(self, false)
     }
 }
 
@@ -1085,78 +1004,14 @@ impl Offer {
         ret
     }
 
+    /// As [`Resolution::to_colorized_compressed_strings`], for one offer.
     pub fn to_colorized_compressed_strings(&self) -> Vec<String> {
-        if self.resolved_conditions.len() == 0 {
-            return vec![format!("{}", self.agent_name.green())];
-        }
-        let satisfied = self.resolved_conditions.iter().all(|c| c.is_satisfied());
-        let (colorized_agent, spacer_agent) = if satisfied {
-            (
-                self.agent_name.green(),
-                " ".repeat(self.agent_name.len()).green(),
-            )
-        } else {
-            (
-                self.agent_name.red(),
-                " ".repeat(self.agent_name.len()).red(),
-            )
-        };
-        let mut ret = vec![];
-        for condition in &self.resolved_conditions {
-            let (colorized_condition, spacer_condition) = if condition.is_satisfied() {
-                ("&->".green(), "   ".green())
-            } else {
-                ("&->".red(), "   ".red())
-            };
-            let mut condition_lines = condition.to_colorized_compressed_strings();
-            condition_lines[0] = format!(
-                "{} {} {}",
-                if ret.len() == 0 {
-                    &colorized_agent
-                } else {
-                    &spacer_agent
-                },
-                &colorized_condition,
-                &condition_lines[0],
-            );
-            for i in 1..condition_lines.len() {
-                condition_lines[i] = format!(
-                    "{} {} {}",
-                    &spacer_agent, &spacer_condition, &condition_lines[i],
-                )
-            }
-            ret.extend(condition_lines);
-        }
-        ret
+        text::colorized_offer(self, true)
     }
 
+    /// As [`Resolution::to_colorized_strings`], for one offer.
     pub fn to_colorized_strings(&self) -> Vec<String> {
-        if self.resolved_conditions.len() == 0 {
-            return vec![format!("{}", self.agent_name.green())];
-        };
-        let satisfied = self.resolved_conditions.iter().all(|c| c.is_satisfied());
-        let mut ret = vec![if satisfied {
-            self.agent_name.green().to_string()
-        } else {
-            self.agent_name.red().to_string()
-        }];
-        for condition in &self.resolved_conditions {
-            let mut condition_lines = condition.to_colorized_strings();
-            condition_lines[0] = format!(
-                "  {} {}",
-                if condition.is_satisfied() {
-                    "&->".green()
-                } else {
-                    "&->".red()
-                },
-                &condition_lines[0]
-            );
-            for i in 1..condition_lines.len() {
-                condition_lines[i] = format!("  {}", &condition_lines[i]);
-            }
-            ret.extend(condition_lines);
-        }
-        ret
+        text::colorized_offer(self, false)
     }
 }
 

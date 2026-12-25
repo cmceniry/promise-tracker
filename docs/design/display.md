@@ -1,6 +1,6 @@
 # A simulation as displayed
 
-**Status**: Decided; #45 and #46 are in, issues #47 to #49 implement the rest
+**Status**: Decided; #45 to #47 are in, issues #48 and #49 implement the rest
 **Date**: 2026-12-24
 
 ## Goal
@@ -81,8 +81,10 @@ is a self promise there.
 4. **Bundle**.
 5. **Marks**, and with them the text that is shown.
 
-The module states this once. Each stage takes what the stage before it
-returns, so a view cannot apply them in another order.
+The module states this once, in the functions a view goes through. Each stage
+takes what the stage before it returns, so a view cannot apply them in another
+order. The Sequence, the Text view and the Trace say how each step is done
+(`ChainView`: walk, without self promises, bundled, shown) and never when.
 
 ### Marking is last
 
@@ -91,21 +93,25 @@ substituted in it beside it. Bundling compares plain names, and where it
 merges two occurrences it merges their spans. The labels are written from
 that.
 
-The Trace and the Overview already work this way. The Sequence and Text views
-mark while they build, before they bundle, and that is wrong in one case.
+The Trace and the Overview always worked this way. The Sequence and Text views
+marked while they built, before they bundled, and that was wrong in one case.
 `web` needs `z is up` twice, once written out and once found through a
 declared variable by a self promise that is folded away. With Self, Bundle
 and Mark on:
 
-| View | Shows | Should show |
+| View | Showed | Shows |
 |---|---|---|
 | Text | `z is up, <z> is up, <z> is ok ×3` | `<z> is up, <z> is ok ×2` |
 | Sequence | `z is up, <z> is ok ×2` | `<z> is up, <z> is ok ×2` |
 
-Text compares marked text, so turning the marks on changes the count. The
-Sequence keeps the first label and loses the other's mark. Both go against
+Text compared marked text, so turning the marks on changed the count. The
+Sequence kept the first label and lost the other's mark. Both went against
 `self-and-open-variables.md`: marked text is never a key, and a row that
-stands for several occurrences shows the union of theirs. #47 fixes both.
+stands for several occurrences shows the union of theirs. #47 fixed both. In
+the Text view that holds for what grouped needs rest on too: two rows that
+differ only by their marks, however deep, are one. A gathered need that is
+kept by another behavior each time (`{{v}} is up` by `a is up` and by
+`b is up`) is two promises, in the Text view as in the Sequence.
 
 ### The Inventory's lists
 
@@ -127,26 +133,27 @@ puts in a memo of its own:
 | label | `mark_bound` | the marked graph | the Mermaid text | rows as shown | card labels |
 
 - A switch re-runs its own stage and the ones after it, never one before. The
-  Trace has these three memos today. The Overview has the walk apart, and
-  folds and marks in one memo, with the marks looked up in another. The
-  Sequence is one memo and the Text view has none, so both gain stages.
+  Sequence, the Text view and the Trace have these three memos. The Overview
+  has the walk apart, and folds and marks in one memo, with the marks looked
+  up in another, until #48.
 - **A view does not name the switches a stage reads.** `ViewOptions` gives,
   for each stage, itself with every switch that stage does not read set as in
-  `PLAIN`: `for_walk` and `for_labels`, and `for_lists` for the Inventory's
-  queries. The one for the fold comes with its stage. The view memoizes that
-  value and hands it on, so a new fold is added in the module and in no view.
+  `PLAIN`: `for_walk`, `for_fold` and `for_labels`, and `for_lists` for the
+  Inventory's queries. The view memoizes that value and hands it on, so a new
+  fold is added in the module and in no view.
 - **What a stage returns compares its spans.** The memos gate on equality.
   `Resolution` leaves its spans out of `==`, so a memo must not hold one: the
   same want written another way would read as unchanged and keep the old
-  marks. `Trail` already compares its spans.
-- The Text view's export reads the memo the view is drawn from. Today it
-  works its rows out again.
+  marks. Steps, rows and the trail each compare their spans.
+- The Text view's export reads the memo the view is drawn from, so it has
+  nothing to give while a message stands in for the rows.
 - For a caller with nothing to memoize, the module gives the three in one
   call.
 
-The self fold is the second stage in the Sequence and Text views too, where
-today it is part of the walk. Steps and rows therefore keep who needs and who
-offers.
+The self fold is the second stage in the Sequence and Text views too, where it
+was part of the walk. Steps and rows therefore keep who needs and who offers,
+and what was true before the fold: whether a need was held, and whether it
+ever had an offer.
 
 Considered and dropped: *leaving the Sequence and Text views whole*. The
 resolution is memoized, so the stages save them little work. What they buy is
@@ -156,8 +163,7 @@ one shape for all four views, and labels that cannot be written early.
 
 - A row carries what it is: a need or an offer, held, not held or an error,
   with its behavior, its agent and its spans. The component chooses the CSS
-  class, and `OPTION:` and the like are written in the last stage. #45 moves
-  the rows as they are, class strings included, and #47 makes this change.
+  class, and `OPTION:` and the like are written in the last stage.
 - Text and Sequence share the test for a self offer. They do not share a
   fold: one lifts rows, the other removes arrows from steps that already
   hang where they should.
@@ -170,8 +176,9 @@ it has, the need stays with its other offers, and the rows come right after
 it. A need stays held or not held as it was, whichever of its offers are
 still shown.
 
-The Text view does the first and not the second. `web` keeps `templates` for
-its own page, resting on `file disk`, and `mirror` offers `templates` too:
+The Text view did the first and not the second, until #47. `web` keeps
+`templates` for its own page, resting on `file disk`, and `mirror` offers
+`templates` too:
 
 ```
 OPTION: web                              OPTION: web
@@ -182,9 +189,9 @@ OPTION: web                              OPTION: web
             tape UNSATISFIED                     OPTION: db
 ```
 
-On the left, today, `file disk` reads as another way to get `templates`. It
-is something `web` needs, and the other three views say so: with Bundle on
-they count it with `web`'s other needs from `db` (×3, where Text has ×2).
+On the left, as it was, `file disk` reads as another way to get `templates`. It
+is something `web` needs, and the other three views said so: with Bundle on
+they count it with `web`'s other needs from `db` (×3, where Text had ×2).
 
 At the top there is no list to move to. The heading is the question being
 asked, so it stays, and what a self offer for it rested on stays under it.
@@ -197,10 +204,9 @@ once and turned into `ViewOptions` in one function:
 
 `--unfold`, `--fold-self`, `--bundle`, `--fold-alternatives`, `--mark-bound`
 
-`provides`, `providers` and `unused` have the set (`DisplayFlags` in
-`cli/src/lib.rs`); the other two get it in #47. What a command prints with the
-flags it had before does not change. What the flags do (**new** where the
-command did not have the flag):
+It is `DisplayFlags` in `cli/src/lib.rs`. What a command prints with the flags
+it had before did not change. What the flags do (**new** where the command did
+not have the flag):
 
 | | `--unfold` | `--fold-self` | `--bundle` | `--fold-alternatives` | `--mark-bound` |
 |---|---|---|---|---|---|
@@ -211,8 +217,7 @@ command did not have the flag):
 | `providers` | yes | yes | yes | yes | yes |
 | `unused` | yes | **new**, nothing | yes | **new**, nothing | yes |
 
-- A flag with nothing to do is accepted, and the command's help says so, as
-  `check-unsatisfied --summary --fold-alternatives` is today.
+- A flag with nothing to do is accepted, and the command's help says so.
 - `simulate` prints a behavior's resolution as a value, for no one agent. It
   has no rows to bundle or to mark, and nobody at the top to fold for.
 - `--mark-bound` with `--summary` marks what the Inventory's Unsatisfied tab
@@ -221,8 +226,10 @@ command did not have the flag):
   with `--mark-bound` each name is marked as the Text view marks it. One tree
   stands for every agent with that want, so nothing at the top is a self
   offer, and the name at the top is marked as one that belongs to no one
-  agent (`Marks::any`). The trees are written from the Text view's rows, in
-  the notation they have now, so the fold is not written a second time.
+  agent (`Marks::any`). The trees are written from the Text view's rows
+  before their labels (`text::Tree`), in the notation they always had, so the
+  fold is not written a second time. An offer is its agent alone there, under
+  a gathered need too.
 
 Dropped: *no new flags*, each command setting the flags it has on top of
 `PLAIN`. A new option would then be a new flag in each command.

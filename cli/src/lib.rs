@@ -229,8 +229,9 @@ pub struct DisplayFlags {
     #[clap(long)]
     pub bundle: bool,
 
-    /// Leave out promises that are not kept, where something else keeps the
-    /// same behavior; one nobody keeps is still listed
+    /// Leave out promises that are not kept, and everything they rest on,
+    /// where something else keeps the same behavior; one nobody keeps is
+    /// still listed
     #[clap(long)]
     pub fold_alternatives: bool,
 

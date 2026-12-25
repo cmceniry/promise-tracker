@@ -133,8 +133,14 @@ just test-page        # Test what the page draws, in headless Chrome
   name for the Overview graph, and by want, by one promise and by one
   promise's condition for the Inventory and CLI rows, from the promises that
   made each goal's offers. A trace carries its own
-  spans (`Trail::labels`); the text and sequence views read them off the
+  spans (`Trail::labels`); the text and sequence views take them off the
   resolution
+- `display.rs` - `ViewOptions`, and the one place that orders what the options
+  do. The views of one resolution (`diagram.rs` `Sequence`, `text.rs` `Tree`,
+  `trace.rs` `Trail`) are `ChainView`s, taken through `walked`, `folded` and
+  `labelled` (`shown` in one call); a view memoizes each stage on `for_walk`,
+  `for_fold` and `for_labels`. Names stay plain, with their spans beside them,
+  until the labels are written (see `docs/design/display.md`)
 - `contract.rs` - The one reader of contract text: `contract::read(text)`
   gives a `Reading` of the items that read and located `Problem`s (document,
   line, column, snippet; `Syntax`, `NotAnItem`, `Semantic`). Empty documents
@@ -198,9 +204,14 @@ just test-page        # Test what the page draws, in headless Chrome
 ### CLI (`cli/`)
 Commands: `agents`, `behavior`, `check-unsatisfied`, `provides` (alias
 `who-provides`), `providers <behavior>`, `unused`, `simulate`, `validate`,
-`schema`. Display flags matching the UI toggles, where meaningful:
-`--unfold` (SuperAgent members as agents), `--fold-self`, `--bundle`;
-`check-unsatisfied --summary` lists unsatisfied wants with leaf causes.
+`schema`. The commands that show a simulation (`simulate`,
+`check-unsatisfied`, `provides`, `providers`, `unused`) take one set of flags
+matching the UI toggles (`DisplayFlags`): `--unfold` (SuperAgent members as
+agents), `--fold-self`, `--bundle`, `--fold-alternatives`, `--mark-bound`. One
+that changes nothing for a command is accepted, and its help says so.
+`check-unsatisfied` prints a tree per distinct want, written from the Text
+view's rows; `--summary`, which `--bundle` implies, lists unsatisfied wants
+with leaf causes.
 `validate` fails on a `check_items` problem; the other commands that read
 contracts write `warning: FILE: DETAIL` on stderr and carry on.
 `validate` also prints `Tracker::problems()`, the checks that need every
@@ -209,15 +220,10 @@ instance bases, non-ground wants, declared variables that can be anything,
 dependency loops, and goals not resolved in full. A goal kept but not looked
 at in full is printed as `note: …` and does not fail the run. The CLI reads
 files through `contract::read` and only formats what it returns.
-`--mark-bound` on `provides` / `providers` / `unused` wraps substituted
-values in `<>` (see `docs/design/self-and-open-variables.md`).
-`--fold-alternatives` on `check-unsatisfied` / `simulate` / `providers` /
-`provides` leaves out offers that are not kept where another offer keeps the
-same behavior (a no-op with `check-unsatisfied --summary`; see
+`--mark-bound` wraps substituted values in `<>` (see
+`docs/design/self-and-open-variables.md`). `--fold-alternatives` leaves out
+offers that are not kept where another offer keeps the same behavior (see
 `docs/design/fold-alternatives.md`).
-`provides` / `providers` / `unused` take one set of display flags
-(`DisplayFlags`); one that changes nothing for a command is accepted, and its
-help says so.
 `provides` / `providers` / `unused` / `check-unsatisfied --summary` are thin
 printers over `src/query.rs`, which the UI's Inventory tab shares.
 

@@ -1,9 +1,10 @@
 use leptos::prelude::*;
-use promise_tracker::diagram::diagram_with;
+use promise_tracker::diagram::Sequence;
+use promise_tracker::display::{folded, labelled};
 use promise_tracker::Tracker;
 use wasm_bindgen::prelude::*;
 
-use super::display_options::{focus_subtitle, ViewOptions};
+use super::display_options::{focus_subtitle, walked_focus, ViewOptions};
 use super::view_frame::ViewFrame;
 use crate::utils::{generated_at, html_document, slugify};
 
@@ -159,19 +160,6 @@ fn sequence_export_html(title: &str, subtitle: &str, svg: &str) -> String {
     html_document(title, subtitle, "", svg)
 }
 
-/// The Mermaid source for one want, with the view options applied.
-fn want_diagram(pt: &Tracker, component: &str, behavior: &str, o: ViewOptions) -> String {
-    // Resolved as the component wants it, so that marking can show what
-    // its own declaration filled in.
-    let mut resolution = pt.resolved().want(component, behavior);
-    // Unneeded alternatives go first, on the tree; the diagram's own
-    // options apply to what is left.
-    if o.fold_alternatives {
-        resolution = resolution.without_unneeded_alternatives();
-    }
-    diagram_with(component, behavior, &resolution, o)
-}
-
 /// Sequence diagram component showing promise resolution flow.
 ///
 /// Generates a Mermaid sequence diagram DSL from the tracker's resolution data
@@ -192,43 +180,24 @@ pub fn ContractGraph(
 
     // Whatever mermaid last rendered, which is what an export should contain
     let (rendered_svg, set_rendered_svg) = signal::<Option<String>>(None);
+    // The three stages, each on the switches it reads and no other, so that
+    // one that is flipped repeats nothing before it. An Err is the message
+    // that stands in for the diagram.
+    let walk_options = Memo::new(move |_| options.get().for_walk());
+    let fold_options = Memo::new(move |_| options.get().for_fold());
+    let label_options = Memo::new(move |_| options.get().for_labels());
+    let walked = Memo::new(move |_| {
+        let (component, behavior) = (selected_component.get(), selected_behavior.get());
+        let options = walk_options.get();
+        tracker.with(|t| walked_focus::<Sequence>(t.as_ref(), &component, &behavior, options))
+    });
+    let sequence = Memo::new(move |_| walked.get().map(|s| folded(s, fold_options.get())));
     // Generate the diagram DSL reactively
     let diagram_source = Memo::new(move |_| {
-        let tracker_opt = tracker.get();
-        let component = selected_component.get();
-        let behavior = selected_behavior.get();
-
-        // Handle edge cases - return placeholder diagrams
-        let Some(pt) = tracker_opt else {
-            return placeholder_diagram("No tracker available");
-        };
-
-        if pt.is_empty() {
-            return placeholder_diagram("Add components to this simulation");
-        }
-
-        if component == "---" {
-            return placeholder_diagram("Select a component");
-        }
-
-        if !pt.has_agent(component.clone()) {
-            return placeholder_diagram("Select a component in this simulation");
-        }
-
-        if pt.get_agent_wants(component.clone()).is_empty() {
-            return placeholder_diagram("Select a component with wants");
-        }
-
-        if behavior == "---" {
-            return placeholder_diagram("Select a behavior");
-        }
-
-        if !pt.has_ground_behavior(&behavior) {
-            return placeholder_diagram("Select a valid behavior");
-        }
-
-        // Generate the actual diagram
-        want_diagram(&pt, &component, &behavior, options.get())
+        sequence.with(|s| match s {
+            Ok(sequence) => labelled(sequence, label_options.get()),
+            Err(message) => placeholder_diagram(message),
+        })
     });
 
     let source_signal = Signal::derive(move || diagram_source.get());
@@ -291,10 +260,11 @@ mod tests {
     use crate::components::display_options::shared_tests::{
         tracker, ALL_ON, SELF_AND_ALTERNATIVES, SELF_AND_BUNDLE,
     };
+    use promise_tracker::display::shown_want;
 
     #[test]
     fn the_folds_together_and_every_switch_at_once() {
-        let shown = |o: ViewOptions| want_diagram(&tracker(o), "ann", "ann page", o);
+        let shown = |o: ViewOptions| shown_want::<Sequence>(&tracker(o), "ann", "ann page", o);
         assert_eq!(
             shown(SELF_AND_ALTERNATIVES),
             "\

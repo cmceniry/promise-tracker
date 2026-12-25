@@ -12,7 +12,7 @@
 //! on, and so on to the right.
 
 use crate::components::{mark_spans, merge_spans};
-use crate::display::ViewOptions;
+use crate::display::{self, ChainView, ViewOptions};
 use crate::marks::Marks;
 use crate::resolve::{Gap, Offer, Resolution, Spans};
 use crate::Tracker;
@@ -505,6 +505,12 @@ impl Trail {
             ..ViewOptions::PLAIN
         })
     }
+
+    /// What every card says, by card id: the last stage of
+    /// [`crate::display`] alone.
+    pub fn labels_when(&self, options: ViewOptions) -> Vec<CardLabels> {
+        display::labelled(self, options)
+    }
 }
 
 /// What one card says when substituted values are marked.
@@ -543,15 +549,15 @@ fn split_joined<'a>(joined: &str, behaviors: &[&'a str]) -> Option<Vec<&'a str>>
 impl Trail {
     /// What every card says with substituted values marked, by card id.
     ///
-    /// Read off the trail as it is about to be shown — after bundling and
-    /// self folding — so the cards themselves keep plain names for
-    /// selection, comments and every other lookup.
+    /// Read off the trail as it is about to be shown, so the cards
+    /// themselves keep plain names for selection, comments and every other
+    /// lookup.
     ///
     /// The marks are this trail's own: what resolution substituted on the
     /// way down from this want, and nothing another want or another promise
-    /// did with the same text. Of `options` only `mark_bound` is read; with it
-    /// off every label is the plain name. The trail needs nothing else to
-    /// mark itself, so a view has no whole-tracker [`Marks`] to build for it.
+    /// did with the same text. Not `marking`, every label is the plain
+    /// name. The trail needs nothing else to mark itself, so a view has no
+    /// whole-tracker [`Marks`] to build for it.
     ///
     /// - The want card: as its agent wrote the want.
     /// - A need: what the condition it stands for filled in, together with
@@ -565,8 +571,8 @@ impl Trail {
     ///
     /// A bundled card or need stands for several promises and shows what any
     /// of those substituted, each behavior by itself.
-    pub fn labels_when(&self, options: ViewOptions) -> Vec<CardLabels> {
-        if !options.mark_bound || self.spans.is_empty() {
+    fn card_labels(&self, marking: bool) -> Vec<CardLabels> {
+        if !marking || self.spans.is_empty() {
             return self
                 .cards
                 .iter()
@@ -766,7 +772,7 @@ impl TrailBuilder {
                 behavior: behavior.to_string(),
                 card,
                 reference,
-                own: holder.as_deref() == Some(agent),
+                own: display::is_self_offer(holder.as_deref(), agent),
             });
             self.spans.needs[under].push(filled);
             if !reference {
@@ -787,32 +793,40 @@ pub fn trail(tracker: &Tracker, agent: &str, want: &str) -> Trail {
     trail_with(tracker, agent, want, ViewOptions::PLAIN)
 }
 
-/// [`trail`], with the "Fold: Unneeded alternatives" display option. Of
-/// `options` only `fold_alternatives` is read: when it is on, offers that do
-/// not keep a behavior another offer already keeps are left out, with
-/// everything they rest on
-/// ([`Resolution::without_unneeded_alternatives`]).
+/// [`trail`] with display options: the first stage of [`crate::display`]
+/// alone, which reads [`ViewOptions::for_walk`].
 pub fn trail_with(tracker: &Tracker, agent: &str, want: &str, options: ViewOptions) -> Trail {
-    let mut resolution = tracker.resolved().want(agent, want);
-    if options.fold_alternatives {
-        resolution = resolution.without_unneeded_alternatives();
+    display::walked_want(tracker, agent, want, options)
+}
+
+impl ChainView for Trail {
+    type Shown = Vec<CardLabels>;
+
+    fn walk(agent: Option<&str>, resolution: &Resolution) -> Trail {
+        let want = resolution.get_behavior_name();
+        let mut builder = TrailBuilder::new();
+        builder.spans.want = resolution.get_bound().to_vec();
+        let (root, _) = builder.place(0, CardKind::Want, want, agent, resolution.is_satisfied());
+        builder.hang(root, 1, resolution);
+        Trail {
+            agent: agent.unwrap_or_default().to_string(),
+            behavior: want.to_string(),
+            satisfied: resolution.is_satisfied(),
+            cards: builder.cards,
+            spans: builder.spans,
+        }
     }
-    let mut builder = TrailBuilder::new();
-    builder.spans.want = resolution.get_bound().to_vec();
-    let (root, _) = builder.place(
-        0,
-        CardKind::Want,
-        want,
-        Some(agent),
-        resolution.is_satisfied(),
-    );
-    builder.hang(root, 1, &resolution);
-    Trail {
-        agent: agent.to_string(),
-        behavior: want.to_string(),
-        satisfied: resolution.is_satisfied(),
-        cards: builder.cards,
-        spans: builder.spans,
+
+    fn without_self_promises(self) -> Trail {
+        self.without_own_promises()
+    }
+
+    fn bundled(self) -> Trail {
+        Trail::bundled(self)
+    }
+
+    fn shown(&self, marking: bool) -> Vec<CardLabels> {
+        self.card_labels(marking)
     }
 }
 

@@ -212,20 +212,18 @@ An optional marking wraps substituted values in `<>`: `<A1> reads R1`.
   `OPTION: appname — appname has IAM role approle`. Marked, that is where the
   match's own marks show (`<appname> has IAM role <approle>`). Bundled into
   one row per provider, the need reads `need → behavior kept`.
-- CLI `agents`, `behavior`, `simulate` and `check-unsatisfied` carry no
-  marking. (`display.md` decides that `check-unsatisfied` gains it, and that
-  `simulate` accepts the flag and changes nothing.)
+- CLI `agents` and `behavior` carry no marking. `simulate` accepts the flag
+  and changes nothing: it prints a resolution as a value.
 - The marks are written last, after every fold: names are compared plain, and
-  what is merged has its spans merged. The Sequence and Text views do not do
-  this yet (`display.md`, Marking is last).
+  what is merged has its spans merged (`display.md`, Marking is last).
 
 Where each view takes its label from, with the option on:
 
 | View | Label |
 |---|---|
 | Overview graph | `fold::mark`: each promise on a line by `Marks::edge(source, target, behavior)`; a missing behavior's node by `Marks::needed`; the unsatisfied strip by `Marks::want(agent, want)`, a want as its agent wrote it |
-| Detailed, Text | the resolution itself: heading `Resolution::marked_name` (from `Resolved::want`), each behavior row under it `marked_name_with_offers`, an offer's row under a gathered row `Resolution::marked_offer` |
-| Detailed, Sequence | `ViewOptions::mark_bound`: each arrow by the offer's and the needing side's spans together; the marks are written `#lt;` `#gt;` so Mermaid draws them rather than reading markup |
+| Detailed, Text | the spans of the resolution itself, kept beside each row's plain name: the heading as `Resolution::marked_name` (from `Resolved::want`), each behavior row under it as `marked_name_with_offers`, an offer's row under a gathered row as `Resolution::marked_offer` |
+| Detailed, Sequence | the spans of the resolution itself, kept beside each step's plain name: each arrow by the offer's and the needing side's spans together; the marks are written `#lt;` `#gt;` so Mermaid draws them rather than reading markup |
 | Detailed, behavior select and frame subtitle | `Tracker::marked_want(component, want)` (`ViewOptions::want_label`) |
 | Trace | wants list and frame title `Tracker::marked_want(agent, want)`; cards and their needs `Trail::labels_when`, from the spans the trail took from its own resolution, with no whole-tracker `Marks` built: the want card as its agent wrote it; a need row as the one condition it stands for filled it in, with what the answering promise names through a variable; a promise card by its own promise and every need reaching it on the trail; a missing card by the needs reaching it |
 | Inventory, Agents | a promise `Marks::made(agent, promise, promise)`; its conditions `Marks::condition(agent, promise, …)` |
@@ -233,6 +231,8 @@ Where each view takes its label from, with the option on:
 | Inventory, Unsatisfied | the want `want_by(row agents, …)`; a cause `Marks::condition(site agent, site promise, cause)`; the promise it is a condition of `Marks::promise(site agent, …)` |
 | Inventory, Unused | the promise `made_by(its agents, …)`; conditions `condition_by(row agents, the promise, …)` |
 | CLI `provides`, `providers`, `unused` | as the Inventory's Agents, Behaviors and Unused rows |
+| CLI `check-unsatisfied`, the trees | each behavior as the Text view marks its row; the one at the top, printed once for every agent that wants it, `Marks::any` |
+| CLI `check-unsatisfied --summary` | as the Inventory's Unsatisfied rows; a cause and the promise it is a condition of, on one line for several agents, `condition_by` and `promise_by` those agents |
 | Cycle banner | `Marks::any` |
 
 Known limits of the marking:
@@ -331,7 +331,8 @@ As built:
   `Trail::labels(marks)` is the same with marking taken from whether the
   tracker substitutes anything at all. Not serialized.
 - Views that already walk a resolution — the text view, the sequence
-  diagram — read the spans off it directly.
+  diagram — take the spans off it with the names, and mark from them when the
+  labels are written.
 
 ## 3. Phase 2 — declared variables (`forSome`)
 
