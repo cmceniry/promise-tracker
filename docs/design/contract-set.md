@@ -1,6 +1,6 @@
 # The loaded contract set
 
-**Status**: Decided (#58). Not built yet: #59 and #61 to #64 build it
+**Status**: Decided (#58). #59 is in; #61 to #64 build the rest
 **Date**: 2026-12-25
 
 ## Goal
@@ -24,7 +24,8 @@ The cards are a bare signal holding a list. Twenty places write it, in
 rules it remembers: a card's error is read from its text in some writes and
 left empty in others, a filename is set in nine places and checked in three,
 and two cards for one server file can be made by a write that lands after a
-wait. No rule has one place, so none has a test.
+wait. No rule has one place. Until #59 none had a test; its tests show each
+write as it is, and #61 changes them.
 
 ## The shape
 
@@ -255,8 +256,9 @@ card. Nobody asked, so following writes that refusal to the console.
 | after a directory is unfollowed: release its cards | `release_uncovered` |
 | start following a card | `start_following` |
 
-Sixteen operations for twenty writes: where two writes do the same thing to
-the list, they share one. Each write still has its own test (#59).
+Sixteen operations, and `record_modal_push` until #63, for twenty writes:
+where two writes do the same thing to the list, they share one. Each write
+still has its own test (#59).
 
 ## Refusals
 
@@ -341,7 +343,7 @@ the caller does not repeat it (#63).
 
 | Part | Brings |
 |---|---|
-| #59 | the operations as functions over the list, under these names, each doing exactly what its write does today, with a test of that, including what it leaves undone. An argument only a rule needs (the path of `start_following`, the simulations of `toggle_simulation`, the random source of `save_edit`) comes with the rule |
+| #59 | the operations as functions over the list, under these names, each doing exactly what its write does today, with a test of that, including what it leaves undone. An argument only a rule needs (the path of `start_following`, the simulations of `toggle_simulation`, the random source of `save_edit`) comes with the rule. The name of a blank card and of a card from the graph is still picked by the caller and passed in: the random source comes with the rule in #61 |
 | #61 | the rules: `Refused`, the taken name at every write, `answers_to` for following, the error read by the set, the repair at load and its strip |
 | #62 | the modal returns an edit (the id, the name, the text, and after a push the path) and builds no `Contract`. `save_edit` picks the name for an empty one |
 | #63 | the check at the write for the four writes above |

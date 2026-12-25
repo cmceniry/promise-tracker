@@ -36,12 +36,12 @@ use wasm_bindgen::JsCast;
 use web_sys::{EventSource, MessageEvent};
 
 use crate::components::collect_contracts_under;
+use crate::contract_set;
 use crate::follow::{
-    add_exclusion, apply_server_text, begin_follow, controlling_dir, dir_controls, dir_label,
-    end_follow, excluded_without_card, exclusion_on_release, follow_mode_for, follow_set,
-    followed_card, followed_paths, needs_discard_confirm, normalize_dir, plan_dir_listing,
-    plan_event, prune_exclusions_listed, prune_exclusions_to_dirs, release_uncovered,
-    remove_exclusion, remove_vanished, ApplyMode, ChangeEvent, FetchStatus,
+    add_exclusion, controlling_dir, dir_controls, dir_label, excluded_without_card,
+    exclusion_on_release, follow_mode_for, follow_set, followed_paths, needs_discard_confirm,
+    normalize_dir, plan_dir_listing, plan_event, prune_exclusions_listed,
+    prune_exclusions_to_dirs, remove_exclusion, ChangeEvent, FetchStatus,
 };
 use crate::models::{generate_id, Contract, FollowState};
 use crate::utils::fetch_server_contract;
@@ -109,7 +109,7 @@ impl FollowSync {
                 .any(|c| c.follow == FollowState::ViaDir)
         {
             let mut list = contracts.get_untracked();
-            if release_uncovered(&mut list, &dirs) > 0 {
+            if contract_set::release_uncovered(&mut list, &dirs) > 0 {
                 set_contracts.set(list);
             }
         }
@@ -209,13 +209,7 @@ impl FollowSync {
             match result {
                 Ok(Some(text)) => {
                     let mut list = self.contracts.get_untracked();
-                    let mut landed = false;
-                    for c in list.iter_mut().filter(|c| {
-                        c.follow != FollowState::Off && c.server_path.as_deref() == Some(&path)
-                    }) {
-                        let applied = apply_server_text(c, &text, ApplyMode::Follow);
-                        landed |= applied.landed();
-                    }
+                    let landed = contract_set::land_server_text(&mut list, &path, &text);
                     if landed {
                         self.set_contracts.set(list);
                     }
@@ -233,7 +227,7 @@ impl FollowSync {
                     // A file under a followed directory that is gone takes its
                     // card with it; a directly followed one shows "missing".
                     let mut list = self.contracts.get_untracked();
-                    if remove_vanished(&mut list, &path) {
+                    if contract_set::remove_vanished(&mut list, &path) {
                         self.set_contracts.set(list);
                     }
                     self.set_status(&path, |s| {
@@ -306,20 +300,14 @@ impl FollowSync {
         let mut added = Vec::new();
         self.set_contracts.update(|list| {
             for (path, text) in &fetched {
-                let has_card = list
-                    .iter()
-                    .any(|c| c.server_path.as_deref() == Some(path.as_str()));
-                if has_card || !dir_controls(path, &dirs, &exclusions) {
+                if !dir_controls(path, &dirs, &exclusions) {
                     continue;
                 }
-                list.push(followed_card(
-                    generate_id(),
-                    path,
-                    text,
-                    &sims,
-                    FollowState::ViaDir,
-                ));
-                added.push(path.clone());
+                let id = generate_id();
+                let state = FollowState::ViaDir;
+                if contract_set::add_followed(list, id, path, text, &sims, state) {
+                    added.push(path.clone());
+                }
             }
         });
         for path in added {
@@ -409,11 +397,8 @@ impl FollowSync {
                     }
                 }
                 self.release(&card);
-                self.set_contracts.update(|list| {
-                    if let Some(c) = list.iter_mut().find(|c| c.id == contract_id) {
-                        end_follow(c);
-                    }
-                });
+                self.set_contracts
+                    .update(|list| contract_set::stop_following(list, &contract_id));
             }
         }
     }
@@ -427,21 +412,19 @@ impl FollowSync {
         }
     }
 
-    /// A card was just loaded from the server browser. Loading an excluded
-    /// path lifts the exclusion, and anything a followed directory now
-    /// controls comes in following it.
-    pub fn loaded_from_server(self, card: &mut Contract) {
-        let Some(path) = card.server_path.clone() else {
-            return;
-        };
+    /// A file was just loaded from the server browser; gives what its card
+    /// comes in as. Loading an excluded path lifts the exclusion, and anything
+    /// a followed directory now controls comes in following it.
+    pub fn loaded_from_server(self, path: &str) -> FollowState {
         self.exclusions.update(|e| {
-            remove_exclusion(e, &path);
+            remove_exclusion(e, path);
         });
         let dirs = self.followed_dirs.get_untracked();
-        if dir_controls(&path, &dirs, &self.exclusions.get_untracked()) {
-            card.filename = path.clone();
-            card.follow = FollowState::ViaDir;
-            self.mark_fetched(&path, false);
+        if dir_controls(path, &dirs, &self.exclusions.get_untracked()) {
+            self.mark_fetched(path, false);
+            FollowState::ViaDir
+        } else {
+            FollowState::Off
         }
     }
 
@@ -480,14 +463,8 @@ impl FollowSync {
             let sims = self.simulations.get_untracked();
             let mut added = false;
             self.set_contracts.update(|list| {
-                if list
-                    .iter()
-                    .any(|c| c.server_path.as_deref() == Some(path.as_str()))
-                {
-                    return;
-                }
-                list.push(followed_card(generate_id(), &path, &text, &sims, mode));
-                added = true;
+                added =
+                    contract_set::add_followed(list, generate_id(), &path, &text, &sims, mode);
             });
             if added {
                 self.mark_fetched(&path, true);
@@ -558,9 +535,8 @@ impl FollowSync {
                 }
                 let mut landed = false;
                 self.set_contracts.update(|list| {
-                    if let Some(c) = list.iter_mut().find(|c| c.id == id) {
-                        landed = begin_follow(c, &text, FollowState::ViaDir).landed();
-                    }
+                    landed = contract_set::start_following(list, &id, &text, FollowState::ViaDir)
+                        .is_some_and(|applied| applied.landed());
                 });
                 self.mark_fetched(&path, landed);
             }
@@ -591,7 +567,7 @@ impl FollowSync {
         self.followed_dirs.update(|d| d.retain(|x| *x != dir));
         let remaining = self.followed_dirs.get_untracked();
         let mut list = self.contracts.get_untracked();
-        if release_uncovered(&mut list, &remaining) > 0 {
+        if contract_set::release_uncovered(&mut list, &remaining) > 0 {
             self.set_contracts.set(list);
         }
         self.exclusions
@@ -664,9 +640,8 @@ impl FollowSync {
         let mode = follow_mode_for(&path, &self.followed_dirs.get_untracked());
         let mut landed = false;
         self.set_contracts.update(|list| {
-            if let Some(c) = list.iter_mut().find(|c| c.id == contract_id) {
-                landed = begin_follow(c, &text, mode).landed();
-            }
+            landed = contract_set::start_following(list, &contract_id, &text, mode)
+                .is_some_and(|applied| applied.landed());
         });
         self.mark_fetched(&path, landed);
     }

@@ -1,8 +1,10 @@
 use leptos::prelude::*;
 
 use crate::components::{ContractCarder, ContractGrapher, HeldStrip};
+use crate::contract_set;
 use crate::follow_sync::FollowSync;
-use crate::models::Contract;
+use crate::models::{generate_id, Contract};
+use crate::utils::generate_unique_random_filename;
 use crate::utils::stored::{load, save, HeldLists, StoredList};
 
 const CONTRACTS: StoredList = StoredList {
@@ -124,16 +126,13 @@ pub fn App() -> impl IntoView {
         });
 
         // Clean up all contracts: remove deleted simulation from their sims HashSet
-        set_contracts.update(|contracts| {
-            for contract in contracts.iter_mut() {
-                contract.sims.remove(&removed_sim);
-            }
-        });
+        set_contracts.update(|c| contract_set::drop_simulation(c, &removed_sim));
     };
 
     // New cards made from the graph side, e.g. a SuperAgent from a selection
-    let add_contract = Callback::new(move |contract: Contract| {
-        set_contracts.update(|c| c.push(contract));
+    let add_contract = Callback::new(move |(sim, text): (String, String)| {
+        let name = generate_unique_random_filename(&contracts.get_untracked(), 100);
+        set_contracts.update(|c| contract_set::add_from_graph(c, generate_id(), name, text, sim));
     });
 
     view! {

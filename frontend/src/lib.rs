@@ -1,5 +1,6 @@
 mod app;
 mod components;
+mod contract_set;
 mod follow;
 mod follow_sync;
 mod models;

@@ -8,13 +8,13 @@ use wasm_bindgen::JsCast;
 use web_sys::{Event, FileReader, HtmlElement, HtmlInputElement, KeyboardEvent};
 
 use crate::components::{ContractBrowser, ContractCard, ContractEditModal, DiffStatus, FollowView};
+use crate::contract_set;
 use crate::follow::{card_state, card_tooltip, controlling_dir, dir_label, exclusions_under};
 use crate::follow_sync::FollowSync;
-use crate::models::{Contract, FollowState};
+use crate::models::{generate_id, Contract, FollowState};
 use crate::utils::{
     check_filename_diff, compare_contracts, fetch_server_contract,
-    generate_unique_random_filename, push_contract_to_server, validate_contract_content,
-    validate_filename,
+    generate_unique_random_filename, push_contract_to_server, validate_filename,
 };
 
 /// Container managing multiple contract cards with drag-and-drop.
@@ -82,20 +82,8 @@ pub fn ContractCarder(
 
     // Sync contracts order when panel_order changes (from drag reorder)
     Effect::new(move |_| {
-        let order = panel_order.get();
-        set_contracts.update(|c| {
-            // Only reorder if the order actually changed
-            let current_order: Vec<String> = c.iter().map(|contract| contract.id.clone()).collect();
-            let new_order: Vec<String> = order.iter().map(|o| o.to_string()).collect();
-            if current_order != new_order {
-                c.sort_by_key(|contract| {
-                    order
-                        .iter()
-                        .position(|id| (id.as_ref() as &str) == contract.id.as_str())
-                        .unwrap_or(usize::MAX)
-                });
-            }
-        });
+        let order: Vec<String> = panel_order.get().iter().map(|o| o.to_string()).collect();
+        set_contracts.update(|c| contract_set::reorder(c, &order));
     });
 
     // Provide drag reorder context (single column)
@@ -106,8 +94,7 @@ pub fn ContractCarder(
         let current = contracts.get_untracked();
         let filename = generate_unique_random_filename(&current, 100);
         let sims = simulations.get_untracked();
-        let new_contract = Contract::with_default_sims(filename, String::new(), &sims);
-        set_contracts.update(|c| c.push(new_contract));
+        set_contracts.update(|c| contract_set::add_blank(c, generate_id(), filename, &sims));
     };
 
     // Open upload modal
@@ -190,11 +177,10 @@ pub fn ContractCarder(
                 let onload = Closure::wrap(Box::new(move |_: Event| {
                     if let Ok(result) = reader_clone.result() {
                         if let Some(text) = result.as_string() {
-                            let err = validate_contract_content(&text);
-                            let mut contract =
-                                Contract::with_default_sims(filename_clone.clone(), text, &sims);
-                            contract.err = err;
-                            set_contracts.update(|c| c.push(contract));
+                            let name = filename_clone.clone();
+                            set_contracts.update(|c| {
+                                contract_set::add_upload(c, generate_id(), name, text, &sims)
+                            });
                             set_show_upload_modal.set(false);
                         }
                     }
@@ -210,20 +196,17 @@ pub fn ContractCarder(
         input.set_value("");
     };
 
-    // Handle contract loaded from API browser
-    let handle_api_load = Callback::new(
-        move |(contract_id, filename, content): (String, String, String)| {
-            let sims = simulations.get_untracked();
-            let err = validate_contract_content(&content);
-            let mut contract = Contract::with_default_sims(filename.clone(), content, &sims);
-            contract.server_path = Some(contract_id);
-            contract.err = err;
-            // Loading an excluded path brings it back under its directory.
-            follow.loaded_from_server(&mut contract);
-            set_contracts.update(|c| c.push(contract));
-            // Modal will stay open - user can close it manually
-        },
-    );
+    // Handle contract loaded from API browser, which gives the server path
+    // both as the id and as the filename
+    let handle_api_load = Callback::new(move |(path, _, content): (String, String, String)| {
+        let sims = simulations.get_untracked();
+        // Loading an excluded path brings it back under its directory.
+        let state = follow.loaded_from_server(&path);
+        set_contracts.update(|c| {
+            contract_set::add_from_server(c, generate_id(), path, content, &sims, state)
+        });
+        // Modal will stay open - user can close it manually
+    });
 
     // Delete a contract
     let delete_contract = Callback::new(move |contract_id: String| {
@@ -236,16 +219,12 @@ pub fn ContractCarder(
         {
             follow.release(card);
         }
-        set_contracts.update(|c| c.retain(|contract| contract.id != contract_id));
+        set_contracts.update(|c| contract_set::delete(c, &contract_id));
     });
 
     // Toggle simulation for a contract
     let toggle_sim = Callback::new(move |(contract_id, sim): (String, String)| {
-        set_contracts.update(|c| {
-            if let Some(contract) = c.iter_mut().find(|contract| contract.id == contract_id) {
-                contract.toggle_sim(&sim);
-            }
-        });
+        set_contracts.update(|c| contract_set::toggle_simulation(c, &contract_id, &sim));
     });
 
     // Open edit modal for a contract
@@ -288,32 +267,26 @@ pub fn ContractCarder(
     // Save edited contract
     let save_contract = Callback::new(move |edited: Contract| {
         set_contracts.update(|c| {
-            if let Some(contract) = c.iter_mut().find(|contract| contract.id == edited.id) {
-                contract.filename = edited.filename;
-                contract.content = edited.content;
-                contract.err = validate_contract_content(&contract.content);
-            }
+            contract_set::save_edit(c, &edited.id, edited.filename, edited.content)
         });
     });
 
     // Push contract to server (callback from edit modal)
     let push_contract = Callback::new(move |pushed: Contract| {
         set_contracts.update(|c| {
-            if let Some(contract) = c.iter_mut().find(|contract| contract.id == pushed.id) {
-                contract.filename = pushed.filename;
-                contract.content = pushed.content;
-                contract.server_path = pushed.server_path;
-            }
+            contract_set::record_modal_push(
+                c,
+                &pushed.id,
+                pushed.filename,
+                pushed.content,
+                pushed.server_path,
+            )
         });
     });
 
     // Update server_path after a successful push from the card
     let update_server_path = Callback::new(move |(contract_id, new_server_path): (String, String)| {
-        set_contracts.update(|c| {
-            if let Some(contract) = c.iter_mut().find(|contract| contract.id == contract_id) {
-                contract.server_path = Some(new_server_path);
-            }
-        });
+        set_contracts.update(|c| contract_set::record_push(c, &contract_id, new_server_path));
     });
 
     // Get downloaded contract paths for the browser (as a Memo for reactive tracking)

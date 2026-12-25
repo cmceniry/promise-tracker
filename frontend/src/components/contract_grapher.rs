@@ -10,7 +10,6 @@ use std::rc::Rc;
 
 use crate::follow::{blocks_graph, in_graph};
 use crate::models::Contract;
-use crate::utils::generate_unique_random_filename;
 use crate::utils::stored::{load, save, HeldLists, StoredList};
 use crate::utils::superagent::{declared_names, instance_names, superagent_from};
 
@@ -73,8 +72,8 @@ pub fn ContractGrapher(
     ready: Signal<bool>,
     on_add_simulation: Callback<()>,
     on_remove_simulation: Callback<()>,
-    /// Adds a new contract card
-    on_add_contract: Callback<Contract>,
+    /// Adds a new contract card: the simulation it joins, and its text
+    on_add_contract: Callback<(String, String)>,
 ) -> impl IntoView {
     // Active tab state
     let (active_view, set_active_view) = signal("overview".to_string());
@@ -122,10 +121,7 @@ pub fn ContractGrapher(
                 &declared_names(&all_items),
                 &mut js_sys::Math::random,
             )?;
-            let mut contract =
-                Contract::new(generate_unique_random_filename(&current, 100), content);
-            contract.sims.insert(sim);
-            on_add_contract.run(contract);
+            on_add_contract.run((sim, content));
             Ok(())
         },
     );

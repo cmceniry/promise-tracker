@@ -211,6 +211,9 @@ just test-page        # Test what the page draws, in headless Chrome
   `contract_error_detail` (the same, with the pointer) for the modal's
   expanded error. The graph and the card's names take the `items`. Stored
   cards are read again on load
+- `contract_set.rs`: every write to the list of cards is a named function
+  there, each with a host test (see `docs/design/contract-set.md`). The rules
+  of the list come in #61
 - `cycle_banner.rs`: the strip above each view reads `Tracker::problems()`:
   the two loop blocks, then a block for each other kind in the list, under
   the core's heading (a new kind needs no edit here); a note's block is in a
