@@ -11,6 +11,7 @@ mod display_options;
 mod held_strip;
 mod inventory_view;
 mod promise_graph_view;
+mod repaired_strip;
 mod simulation_controls;
 mod trace_view;
 mod view_frame;
@@ -23,6 +24,7 @@ pub use contract_carder::ContractCarder;
 pub use contract_edit_modal::ContractEditModal;
 pub use contract_grapher::ContractGrapher;
 pub use held_strip::HeldStrip;
+pub use repaired_strip::RepairedStrip;
 
 // Internal components - not exported publicly
 #[allow(unused_imports)]

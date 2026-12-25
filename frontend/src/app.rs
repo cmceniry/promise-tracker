@@ -1,10 +1,9 @@
 use leptos::prelude::*;
 
-use crate::components::{ContractCarder, ContractGrapher, HeldStrip};
-use crate::contract_set;
+use crate::components::{ContractCarder, ContractGrapher, HeldStrip, RepairedStrip};
+use crate::contract_set::{self, Repair};
 use crate::follow_sync::FollowSync;
 use crate::models::{generate_id, Contract};
-use crate::utils::generate_unique_random_filename;
 use crate::utils::stored::{load, save, HeldLists, StoredList};
 
 const CONTRACTS: StoredList = StoredList {
@@ -24,12 +23,12 @@ const FOLLOW_EXCLUSIONS: StoredList = StoredList {
     entries: "excluded files",
 };
 
-/// Load contracts from localStorage. Each is read again: its stored error is
-/// what the build that saved it said.
-fn load_contracts(held: HeldLists) -> Vec<Contract> {
-    let mut contracts: Vec<Contract> = load(held, CONTRACTS, vec![]);
-    crate::follow::recheck_stored(&mut contracts);
-    contracts
+/// Load contracts from localStorage, through the set: each is read again
+/// (its stored error is what the build that saved it said), and a list that
+/// breaks a rule of the set is put right. Gives what was changed with it.
+fn load_contracts(held: HeldLists) -> (Vec<Contract>, Vec<Repair>) {
+    let stored: Vec<Contract> = load(held, CONTRACTS, vec![]);
+    contract_set::load(stored, &mut generate_id)
 }
 
 #[component]
@@ -46,10 +45,14 @@ pub fn App() -> impl IntoView {
     let (simulations, set_simulations) = signal(initial_simulations);
 
     // Load initial contracts from localStorage
-    let initial_contracts = load_contracts(held);
+    let (initial_contracts, repairs) = load_contracts(held);
 
     // Create contract state signals
     let (contracts, set_contracts) = signal(initial_contracts);
+
+    // What loading changed in the stored cards, shown until it is dismissed.
+    // Not stored: the list as put right is what is saved from here on.
+    let repairs = RwSignal::new(repairs);
 
     // Following server files: fetches followed cards now and keeps the event
     // stream open while anything is followed. Cards reach it through context.
@@ -129,16 +132,23 @@ pub fn App() -> impl IntoView {
         set_contracts.update(|c| contract_set::drop_simulation(c, &removed_sim));
     };
 
-    // New cards made from the graph side, e.g. a SuperAgent from a selection
-    let add_contract = Callback::new(move |(sim, text): (String, String)| {
-        let name = generate_unique_random_filename(&contracts.get_untracked(), 100);
-        set_contracts.update(|c| contract_set::add_from_graph(c, generate_id(), name, text, sim));
-    });
+    // New cards made from the graph side, e.g. a SuperAgent from a selection.
+    // The set picks the name; a refusal goes back to the graph, which shows it.
+    let add_contract =
+        Callback::new(move |(sim, text): (String, String)| -> Result<(), String> {
+            let mut added = Ok(());
+            set_contracts.update(|c| {
+                let random = &mut js_sys::Math::random;
+                added = contract_set::add_from_graph(c, generate_id(), random, text, &sim);
+            });
+            added.map_err(|refused| refused.to_string())
+        });
 
     view! {
         <div class="App">
             <div class="container-fluid">
                 <HeldStrip held=held />
+                <RepairedStrip repairs=repairs />
                 <div class="row app-row">
                     <div class="col-md-3 app-column">
                         <ContractCarder

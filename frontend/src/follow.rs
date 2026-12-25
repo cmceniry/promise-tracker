@@ -14,6 +14,7 @@
 
 use serde::Deserialize;
 
+use crate::contract_set::answers_to;
 use crate::models::{Contract, FollowState, PendingServerCopy};
 use crate::utils::{compare_contracts, validate_contract_content};
 
@@ -122,8 +123,8 @@ pub struct EventPlan {
     pub refetch: Vec<String>,
     /// Server paths whose directly followed cards are now missing.
     pub missing: Vec<String>,
-    /// New files under a followed directory, with no card yet: fetch each and
-    /// append a `ViaDir` card for it.
+    /// New files under a followed directory that no card answers to: fetch
+    /// each and append a `ViaDir` card for it.
     pub create: Vec<String>,
     /// Paths of `ViaDir` cards the server says are gone. Each is refetched
     /// first, and its cards are removed only if the server confirms a 404, so
@@ -137,6 +138,11 @@ pub struct EventPlan {
 /// A file saved through `PUT` reaches other browsers as `changed`, not
 /// `added`, so a `changed` path with no card under a followed directory is
 /// treated as new too.
+///
+/// A path has a card when one answers to it, by its filename or its server
+/// path (`contract_set::answers_to`): a local card of a new file's name is
+/// that file's card, and is left alone. Which cards follow a path is another
+/// question, and is still read from where each came from.
 pub fn plan_event(
     contracts: &[Contract],
     event: &ChangeEvent,
@@ -153,7 +159,7 @@ pub fn plan_event(
             .iter()
             .any(|c| c.follow == state && c.server_path.as_ref() == Some(path))
     };
-    let has_card = |path: &String| contracts.iter().any(|c| c.server_path.as_ref() == Some(path));
+    let has_card = |path: &String| answers_to(contracts, path).is_some();
 
     let mut refetch: Vec<String> = event
         .added
@@ -381,39 +387,53 @@ pub fn remove_exclusion(exclusions: &mut Vec<String>, path: &str) -> bool {
 /// What the cards need when a directory's contract listing is in hand.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DirPlan {
-    /// Listed paths with no card and no exclusion: new `ViaDir` cards, in
+    /// Listed, unexcluded paths no card answers to: new `ViaDir` cards, in
     /// listing (sorted) order.
     pub create: Vec<String>,
-    /// `(card id, path)` of unfollowed, unexcluded cards to adopt as `ViaDir`
-    /// (each with the discard confirm). `Direct` and `ViaDir` cards are left
-    /// alone: adoption never downgrades `Direct`.
+    /// `(card id, path)` of unfollowed cards to adopt as `ViaDir` at an
+    /// unexcluded path (each with the discard confirm). `Direct` and `ViaDir`
+    /// cards are left alone: adoption never downgrades `Direct`.
     pub adopt: Vec<(String, String)>,
 }
 
 /// Plan following a directory (or re-listing a followed one) given every
 /// contract path under it on the server.
+///
+/// The card of a listed path is the one that answers to it, by its filename
+/// or its server path (`contract_set::answers_to`). A card that answers to
+/// two listed files follows its server path: it is adopted by its filename
+/// only when the listing does not have the file it came from. When the
+/// listing has that file, nothing is planned for the card's filename: the
+/// card still has the name. Once it is adopted the name is free, and
+/// whoever adopted it asks for a card for the file of that name
+/// (`follow_sync.rs`). If the file it came from is excluded the card is left
+/// alone, and keeps its name (`docs/design/contract-set.md`, "A name already
+/// taken").
 pub fn plan_dir_listing(contracts: &[Contract], listing: &[String], exclusions: &[String]) -> DirPlan {
     let mut paths: Vec<String> = listing.to_vec();
     sort_dedup(&mut paths);
+    let excluded = |path: &str| exclusions.iter().any(|e| e == path);
 
     let mut plan = DirPlan::default();
-    for path in paths {
-        if exclusions.contains(&path) {
+    for path in &paths {
+        if excluded(path) {
             continue;
         }
-        let cards: Vec<&Contract> = contracts
-            .iter()
-            .filter(|c| c.server_path.as_deref() == Some(path.as_str()))
-            .collect();
-        if cards.is_empty() {
-            plan.create.push(path);
-        } else {
-            plan.adopt.extend(
-                cards
-                    .iter()
-                    .filter(|c| c.follow == FollowState::Off)
-                    .map(|c| (c.id.clone(), path.clone())),
-            );
+        let Some(card) = answers_to(contracts, path) else {
+            plan.create.push(path.clone());
+            continue;
+        };
+        if card.follow != FollowState::Off {
+            continue;
+        }
+        // It answers by its filename, and the file it came from is listed
+        // too: that is where it is adopted, if anywhere.
+        let comes_from_another = card
+            .server_path
+            .as_deref()
+            .is_some_and(|from| from != path.as_str() && paths.iter().any(|p| p == from));
+        if !comes_from_another {
+            plan.adopt.push((card.id.clone(), path.clone()));
         }
     }
     plan
@@ -491,12 +511,12 @@ pub fn exclusion_on_release(
     dir_controls(path, followed_dirs, exclusions).then(|| path.to_string())
 }
 
-/// Excluded paths that have no card: the server browser marks these, since
-/// that is the only place to bring them back.
+/// Excluded paths that no card answers to: the server browser marks these,
+/// since that is the only place to bring them back.
 pub fn excluded_without_card(contracts: &[Contract], exclusions: &[String]) -> Vec<String> {
     exclusions
         .iter()
-        .filter(|e| !contracts.iter().any(|c| c.server_path.as_deref() == Some(e.as_str())))
+        .filter(|e| answers_to(contracts, e).is_none())
         .cloned()
         .collect()
 }
@@ -645,10 +665,15 @@ mod tests {
     const BAD: &str = "kind: Nonsense\nname: a\n";
     const BAD2: &str = "kind: Agent\n";
 
+    /// A card named for its server path, or one that came from nowhere.
     fn card(id: &str, path: Option<&str>, follow: FollowState, content: &str) -> Contract {
+        let filename = match path {
+            Some(path) => path.to_string(),
+            None => format!("local-{id}.yaml"),
+        };
         Contract {
             id: id.to_string(),
-            filename: path.unwrap_or("local.yaml").to_string(),
+            filename,
             content: content.to_string(),
             err: validate_contract_content(content),
             sims: HashSet::new(),
@@ -714,6 +739,9 @@ mod tests {
 
     #[test]
     fn follow_set_names_direct_files_and_dirs() {
+        // Two cards of `b.yaml` break the rule of the list
+        // (`contract_set.rs`); the stream would name the file once all the
+        // same.
         let cards = vec![
             card("1", Some("b.yaml"), FollowState::Direct, GOOD),
             card("2", Some("a/x.yaml"), FollowState::Direct, GOOD),
@@ -1097,12 +1125,108 @@ mod tests {
         let mut cards = vec![
             card("via", Some("d/a.yaml"), FollowState::ViaDir, GOOD),
             card("direct", Some("d/b.yaml"), FollowState::Direct, GOOD),
-            card("off", Some("d/a.yaml"), FollowState::Off, GOOD),
+            card("off", Some("d/c.yaml"), FollowState::Off, GOOD),
         ];
         assert!(remove_vanished(&mut cards, "d/a.yaml"));
         assert!(!remove_vanished(&mut cards, "d/b.yaml"));
+        assert!(!remove_vanished(&mut cards, "d/c.yaml"));
         let ids: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, vec!["direct", "off"]);
+    }
+
+    /// An unfollowed card of this filename that came from `from`.
+    fn named(id: &str, filename: &str, from: Option<&str>) -> Contract {
+        Contract {
+            filename: filename.to_string(),
+            ..card(id, from, FollowState::Off, GOOD)
+        }
+    }
+
+    #[test]
+    fn a_directory_adopts_a_local_card_by_its_filename() {
+        let cards = vec![
+            // It came from nowhere,
+            named("local", "d/a.yaml", None),
+            // and this one from a file the directory does not hold.
+            named("moved", "d/b.yaml", Some("other/b.yaml")),
+        ];
+        let listing = strs(&["d/a.yaml", "d/b.yaml", "d/new.yaml"]);
+        let plan = plan_dir_listing(&cards, &listing, &[]);
+        assert_eq!(
+            plan.adopt,
+            vec![
+                ("local".to_string(), "d/a.yaml".to_string()),
+                ("moved".to_string(), "d/b.yaml".to_string()),
+            ]
+        );
+        // No second card for a file a card is named for.
+        assert_eq!(plan.create, vec!["d/new.yaml"]);
+
+        // Cancel excluded it: it is left alone, and still no card is made.
+        let plan = plan_dir_listing(&cards, &listing, &strs(&["d/a.yaml"]));
+        assert_eq!(plan.adopt, vec![("moved".to_string(), "d/b.yaml".to_string())]);
+        assert_eq!(plan.create, vec!["d/new.yaml"]);
+    }
+
+    #[test]
+    fn a_card_that_answers_to_two_listed_files_follows_its_server_path() {
+        // It came from `d/a.yaml` and was renamed `d/b.yaml`.
+        let cards = vec![named("1", "d/b.yaml", Some("d/a.yaml"))];
+        let both = strs(&["d/a.yaml", "d/b.yaml"]);
+        let plan = plan_dir_listing(&cards, &both, &[]);
+        assert_eq!(plan.adopt, vec![("1".to_string(), "d/a.yaml".to_string())]);
+        // Nothing for `d/b.yaml` while the card has the name.
+        assert!(plan.create.is_empty());
+        // How the two names sort does not matter.
+        let cards = vec![named("1", "d/a.yaml", Some("d/b.yaml"))];
+        let plan = plan_dir_listing(&cards, &both, &[]);
+        assert_eq!(plan.adopt, vec![("1".to_string(), "d/b.yaml".to_string())]);
+        assert!(plan.create.is_empty());
+
+        // Adopted, its name is `d/a.yaml` again, and a listing finds
+        // `d/b.yaml` with no card.
+        let cards = vec![card("1", Some("d/a.yaml"), FollowState::ViaDir, GOOD)];
+        let plan = plan_dir_listing(&cards, &both, &[]);
+        assert!(plan.adopt.is_empty());
+        assert_eq!(plan.create, vec!["d/b.yaml"]);
+
+        // By its filename only when the listing does not have its server path.
+        let cards = vec![named("1", "d/b.yaml", Some("d/a.yaml"))];
+        let plan = plan_dir_listing(&cards, &strs(&["d/b.yaml"]), &[]);
+        assert_eq!(plan.adopt, vec![("1".to_string(), "d/b.yaml".to_string())]);
+        assert!(plan.create.is_empty());
+    }
+
+    #[test]
+    fn a_card_whose_listed_server_path_is_excluded_is_left_alone() {
+        let cards = vec![named("1", "d/b.yaml", Some("d/a.yaml"))];
+        let listing = strs(&["d/a.yaml", "d/b.yaml", "d/new.yaml"]);
+        let plan = plan_dir_listing(&cards, &listing, &strs(&["d/a.yaml"]));
+        // Not adopted at either path, and no card for the name it keeps.
+        assert!(plan.adopt.is_empty());
+        assert_eq!(plan.create, vec!["d/new.yaml"]);
+    }
+
+    #[test]
+    fn an_event_creates_nothing_for_a_path_a_card_answers_to_by_its_filename() {
+        let dirs = strs(&["d"]);
+        let cards = vec![
+            named("local", "d/a.yaml", None),
+            named("renamed", "d/b.yaml", Some("d/c.yaml")),
+        ];
+        let ev = ChangeEvent {
+            added: strs(&["d/a.yaml", "d/new.yaml"]),
+            changed: strs(&["d/b.yaml", "d/c.yaml"]),
+            removed: strs(&["d/a.yaml"]),
+        };
+        let plan = plan_event(&cards, &ev, &dirs, &[]);
+        assert_eq!(plan.create, vec!["d/new.yaml"]);
+        // Neither card follows, so nothing else is planned for them.
+        assert!(plan.refetch.is_empty() && plan.missing.is_empty() && plan.vanished.is_empty());
+
+        // An excluded path with such a card is not one "with no card".
+        let excl = strs(&["d/a.yaml", "d/c.yaml", "d/gone.yaml"]);
+        assert_eq!(excluded_without_card(&cards, &excl), strs(&["d/gone.yaml"]));
     }
 
     #[test]

@@ -1,4 +1,3 @@
-use crate::models::Contract;
 use promise_tracker::contract::{self, Problem, ProblemKind};
 
 /// Validates a contract filename according to the rules:
@@ -59,47 +58,6 @@ pub fn validate_filename(filename: &str) -> Option<String> {
     }
 
     None // Valid
-}
-
-/// Generates a random 8-character lowercase alphabetic filename with ".yaml" suffix
-pub fn generate_random_filename() -> String {
-    format!(
-        "{}.yaml",
-        super::superagent::random_name(&mut js_sys::Math::random)
-    )
-}
-
-/// Generates a unique random filename by checking against existing contracts
-pub fn generate_unique_random_filename(
-    existing_contracts: &[Contract],
-    max_attempts: usize,
-) -> String {
-    use js_sys::Date;
-    use std::collections::HashSet;
-
-    let existing_filenames: HashSet<&str> = existing_contracts
-        .iter()
-        .map(|c| c.filename.as_str())
-        .filter(|f| !f.trim().is_empty())
-        .collect();
-
-    for _ in 0..max_attempts {
-        let filename = generate_random_filename();
-        if !existing_filenames.contains(filename.as_str()) {
-            return filename;
-        }
-    }
-
-    // If we've exhausted attempts, append a timestamp to make it unique
-    let base_name = &generate_random_filename()[..8]; // Remove .yaml
-    let timestamp = Date::now() as u64;
-    // Convert to base36-like string (using simple hex for simplicity)
-    let timestamp_suffix = format!("{:x}", timestamp % 0xFFFF);
-    format!(
-        "{}{}.yaml",
-        base_name,
-        &timestamp_suffix[timestamp_suffix.len().saturating_sub(4)..]
-    )
 }
 
 /// One problem as the editor writes it (`docs/design/contract-reading.md`

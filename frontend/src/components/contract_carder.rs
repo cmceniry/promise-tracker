@@ -8,14 +8,35 @@ use wasm_bindgen::JsCast;
 use web_sys::{Event, FileReader, HtmlElement, HtmlInputElement, KeyboardEvent};
 
 use crate::components::{ContractBrowser, ContractCard, ContractEditModal, DiffStatus, FollowView};
-use crate::contract_set;
+use crate::contract_set::{self, Refused};
 use crate::follow::{card_state, card_tooltip, controlling_dir, dir_label, exclusions_under};
 use crate::follow_sync::FollowSync;
 use crate::models::{generate_id, Contract, FollowState};
 use crate::utils::{
-    check_filename_diff, compare_contracts, fetch_server_contract,
-    generate_unique_random_filename, push_contract_to_server, validate_filename,
+    check_filename_diff, compare_contracts, fetch_server_contract, push_contract_to_server,
 };
+
+/// What the upload dialog says of a refused file: the refusal's sentence, in
+/// the words the dialog has always had round a name that is taken and round
+/// one of the wrong form.
+fn upload_alert(refused: &Refused, file: &str) -> String {
+    match refused {
+        Refused::FilenameTaken { .. } | Refused::ServerPathTaken { .. } => format!(
+            "{} Please rename the file or remove the existing contract.",
+            refused
+        ),
+        Refused::NameForm(_) => format!("Invalid filename: {}\n\nFile: {}", refused, file),
+        _ => refused.to_string(),
+    }
+}
+
+/// Say something in an alert.
+fn alert(message: &str) {
+    web_sys::window()
+        .unwrap()
+        .alert_with_message(message)
+        .ok();
+}
 
 /// Container managing multiple contract cards with drag-and-drop.
 #[component]
@@ -91,10 +112,14 @@ pub fn ContractCarder(
 
     // Add a blank contract
     let add_blank_contract = move |_| {
-        let current = contracts.get_untracked();
-        let filename = generate_unique_random_filename(&current, 100);
         let sims = simulations.get_untracked();
-        set_contracts.update(|c| contract_set::add_blank(c, generate_id(), filename, &sims));
+        let mut added = Ok(());
+        set_contracts.update(|c| {
+            added = contract_set::add_blank(c, generate_id(), &mut js_sys::Math::random, &sims);
+        });
+        if let Err(refused) = added {
+            alert(&refused.to_string());
+        }
     };
 
     // Open upload modal
@@ -143,45 +168,25 @@ pub fn ContractCarder(
             if let Some(file) = files.get(0) {
                 let filename = file.name();
 
-                // Validate filename
-                if let Some(error) = validate_filename(&filename) {
-                    web_sys::window()
-                        .unwrap()
-                        .alert_with_message(&format!(
-                            "Invalid filename: {}\n\nFile: {}",
-                            error, filename
-                        ))
-                        .ok();
-                    return;
-                }
-
-                // Check for duplicate filename
-                let current = contracts.get_untracked();
-                if current.iter().any(|c| c.filename == filename) {
-                    web_sys::window()
-                        .unwrap()
-                        .alert_with_message(&format!(
-                            "A contract with filename \"{}\" already exists. Please rename the file or remove the existing contract.",
-                            filename
-                        ))
-                        .ok();
-                    return;
-                }
-
                 // Read file contents
                 let reader = FileReader::new().unwrap();
                 let reader_clone = reader.clone();
-                let filename_clone = filename.clone();
                 let sims = simulations.get_untracked();
 
+                // The set says at the write whether the name can be had, and
+                // the dialog stays open on a file that was not added.
                 let onload = Closure::wrap(Box::new(move |_: Event| {
                     if let Ok(result) = reader_clone.result() {
                         if let Some(text) = result.as_string() {
-                            let name = filename_clone.clone();
+                            let mut added = Ok(());
                             set_contracts.update(|c| {
-                                contract_set::add_upload(c, generate_id(), name, text, &sims)
+                                added =
+                                    contract_set::add_upload(c, generate_id(), &filename, text, &sims);
                             });
-                            set_show_upload_modal.set(false);
+                            match added {
+                                Ok(()) => set_show_upload_modal.set(false),
+                                Err(refused) => alert(&upload_alert(&refused, &filename)),
+                            }
                         }
                     }
                 }) as Box<dyn FnMut(_)>);
@@ -197,16 +202,25 @@ pub fn ContractCarder(
     };
 
     // Handle contract loaded from API browser, which gives the server path
-    // both as the id and as the filename
-    let handle_api_load = Callback::new(move |(path, _, content): (String, String, String)| {
-        let sims = simulations.get_untracked();
-        // Loading an excluded path brings it back under its directory.
-        let state = follow.loaded_from_server(&path);
-        set_contracts.update(|c| {
-            contract_set::add_from_server(c, generate_id(), path, content, &sims, state)
-        });
-        // Modal will stay open - user can close it manually
-    });
+    // both as the id and as the filename. A refusal goes back to the browser,
+    // which shows it.
+    let handle_api_load = Callback::new(
+        move |(path, _, content): (String, String, String)| -> Result<(), String> {
+            let sims = simulations.get_untracked();
+            // Loading an excluded path brings it back under its directory.
+            let state = follow.loading_comes_in_as(&path);
+            let mut added = Ok(());
+            set_contracts.update(|c| {
+                added =
+                    contract_set::add_from_server(c, generate_id(), &path, content, &sims, state);
+            });
+            added.map_err(|refused| refused.to_string())?;
+            // Only now that the card is in is the exclusion lifted.
+            follow.loaded_from_server(&path);
+            // Modal will stay open - user can close it manually
+            Ok(())
+        },
+    );
 
     // Delete a contract
     let delete_contract = Callback::new(move |contract_id: String| {
@@ -219,12 +233,23 @@ pub fn ContractCarder(
         {
             follow.release(card);
         }
-        set_contracts.update(|c| contract_set::delete(c, &contract_id));
+        let mut deleted = Ok(());
+        set_contracts.update(|c| deleted = contract_set::delete(c, &contract_id));
+        if let Err(refused) = deleted {
+            alert(&refused.to_string());
+        }
     });
 
     // Toggle simulation for a contract
     let toggle_sim = Callback::new(move |(contract_id, sim): (String, String)| {
-        set_contracts.update(|c| contract_set::toggle_simulation(c, &contract_id, &sim));
+        let sims = simulations.get_untracked();
+        let mut toggled = Ok(());
+        set_contracts.update(|c| {
+            toggled = contract_set::toggle_simulation(c, &contract_id, &sim, &sims);
+        });
+        if let Err(refused) = toggled {
+            alert(&refused.to_string());
+        }
     });
 
     // Open edit modal for a contract
@@ -264,39 +289,51 @@ pub fn ContractCarder(
         set_editing_contract.set(None);
     });
 
-    // Save edited contract
-    let save_contract = Callback::new(move |edited: Contract| {
+    // Save edited contract: gives the modal the name it was saved under, or
+    // why it was not saved
+    let save_contract = Callback::new(move |edited: Contract| -> Result<String, Refused> {
+        let mut saved = Err(Refused::Gone);
         set_contracts.update(|c| {
-            contract_set::save_edit(c, &edited.id, edited.filename, edited.content)
+            saved = contract_set::save_edit(
+                c,
+                &edited.id,
+                &edited.filename,
+                edited.content,
+                &mut js_sys::Math::random,
+            );
         });
+        saved
     });
 
     // Push contract to server (callback from edit modal)
-    let push_contract = Callback::new(move |pushed: Contract| {
+    let push_contract = Callback::new(move |pushed: Contract| -> Result<(), String> {
+        let mut recorded = Ok(());
         set_contracts.update(|c| {
-            contract_set::record_modal_push(
+            recorded = contract_set::record_modal_push(
                 c,
                 &pushed.id,
-                pushed.filename,
+                &pushed.filename,
                 pushed.content,
-                pushed.server_path,
-            )
+                pushed.server_path.as_deref(),
+            );
         });
+        recorded.map_err(|refused| refused.to_string())
     });
 
     // Update server_path after a successful push from the card
-    let update_server_path = Callback::new(move |(contract_id, new_server_path): (String, String)| {
-        set_contracts.update(|c| contract_set::record_push(c, &contract_id, new_server_path));
-    });
+    let update_server_path = Callback::new(
+        move |(contract_id, new_server_path): (String, String)| -> Result<(), String> {
+            let mut recorded = Ok(());
+            set_contracts.update(|c| {
+                recorded = contract_set::record_push(c, &contract_id, &new_server_path);
+            });
+            recorded.map_err(|refused| refused.to_string())
+        },
+    );
 
-    // Get downloaded contract paths for the browser (as a Memo for reactive tracking)
-    let downloaded_paths = Memo::new(move |_| {
-        contracts
-            .get()
-            .iter()
-            .filter_map(|c| c.server_path.clone())
-            .collect::<HashSet<String>>()
-    });
+    // Every name a card answers to, for the browser to mark as loaded (as a
+    // Memo for reactive tracking)
+    let downloaded_paths = Memo::new(move |_| contracts.with(|c| contract_set::names(c)));
 
     view! {
         <div style="height: 100vh; overflow-y: auto;">
@@ -610,7 +647,7 @@ fn DraggableContractCard(
     #[prop(into)] on_delete: Callback<String>,
     #[prop(into)] on_toggle_sim: Callback<(String, String)>,
     #[prop(into)] on_edit: Callback<String>,
-    #[prop(into)] on_push_complete: Callback<(String, String)>,
+    #[prop(into)] on_push_complete: Callback<(String, String), Result<(), String>>,
     #[prop(into)] simulations: Signal<Vec<String>>,
 ) -> impl IntoView {
     let drag = use_drag_reorder(contract_id.clone());
@@ -709,12 +746,23 @@ fn DraggableContractCard(
             match push_contract_to_server(&push_path, &content).await {
                 Ok(()) => {
                     let new_server_path = server_path.unwrap_or_else(|| filename.clone());
-                    on_push_complete.run((id, new_server_path));
-                    set_diff_status.set(DiffStatus {
-                        is_different: false,
-                        is_loading: false,
-                        error: None,
-                    });
+                    match on_push_complete.run((id, new_server_path)) {
+                        Ok(()) => set_diff_status.set(DiffStatus {
+                            is_different: false,
+                            is_loading: false,
+                            error: None,
+                        }),
+                        // The push worked, and the card was not linked to it:
+                        // said where a failed push is, in the set's sentence.
+                        Err(refused) => {
+                            set_diff_status.set(DiffStatus {
+                                is_different: true,
+                                is_loading: false,
+                                error: Some(refused.clone()),
+                            });
+                            alert(&refused);
+                        }
+                    }
                 }
                 Err(e) => {
                     set_diff_status.set(DiffStatus {
@@ -757,5 +805,38 @@ fn DraggableContractCard(
                 on_toggle_follow=on_toggle_follow
             />
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_upload_dialog_keeps_its_words_round_the_sets_sentence() {
+        let taken = Refused::FilenameTaken {
+            name: "b.yaml".to_string(),
+        };
+        assert_eq!(
+            upload_alert(&taken, "b.yaml"),
+            "A contract with filename \"b.yaml\" already exists. Please rename the file or remove the existing contract."
+        );
+        let came_from = Refused::ServerPathTaken {
+            name: "b.yaml".to_string(),
+            card: "a.yaml".to_string(),
+        };
+        assert_eq!(
+            upload_alert(&came_from, "b.yaml"),
+            "\"b.yaml\" is the server file the contract \"a.yaml\" came from. Please rename the file or remove the existing contract."
+        );
+        let form = Refused::NameForm("Filename must end with \".yaml\"".to_string());
+        assert_eq!(
+            upload_alert(&form, "b.txt"),
+            "Invalid filename: Filename must end with \".yaml\"\n\nFile: b.txt"
+        );
+        let id = Refused::IdTaken {
+            id: "x".to_string(),
+        };
+        assert_eq!(upload_alert(&id, "b.yaml"), id.to_string());
     }
 }

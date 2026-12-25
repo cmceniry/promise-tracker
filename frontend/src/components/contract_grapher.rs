@@ -72,8 +72,9 @@ pub fn ContractGrapher(
     ready: Signal<bool>,
     on_add_simulation: Callback<()>,
     on_remove_simulation: Callback<()>,
-    /// Adds a new contract card: the simulation it joins, and its text
-    on_add_contract: Callback<(String, String)>,
+    /// Adds a new contract card: the simulation it joins, and its text. Gives
+    /// back why the card was not added
+    on_add_contract: Callback<(String, String), Result<(), String>>,
 ) -> impl IntoView {
     // Active tab state
     let (active_view, set_active_view) = signal("overview".to_string());
@@ -121,8 +122,7 @@ pub fn ContractGrapher(
                 &declared_names(&all_items),
                 &mut js_sys::Math::random,
             )?;
-            on_add_contract.run((sim, content));
-            Ok(())
+            on_add_contract.run((sim, content))
         },
     );
 

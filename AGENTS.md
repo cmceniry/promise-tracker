@@ -212,8 +212,13 @@ just test-page        # Test what the page draws, in headless Chrome
   expanded error. The graph and the card's names take the `items`. Stored
   cards are read again on load
 - `contract_set.rs`: every write to the list of cards is a named function
-  there, each with a host test (see `docs/design/contract-set.md`). The rules
-  of the list come in #61
+  there, and the rules of the list are applied there, each with a host test:
+  an id and a name (a filename or a server path, `answers_to`) are used once,
+  a card's error follows its text, a followed card is not edited. What a user
+  asks for gives `Result<_, Refused>`, and a refusal is a sentence the view
+  shows. `load` puts right a stored list that breaks a rule, and
+  `repaired_strip.rs` says once what it changed (see
+  `docs/design/contract-set.md`)
 - `cycle_banner.rs`: the strip above each view reads `Tracker::problems()`:
   the two loop blocks, then a block for each other kind in the list, under
   the core's heading (a new kind needs no edit here); a note's block is in a
@@ -302,8 +307,9 @@ Key concepts:
 ## Known Issues
 
 - Little tests what the page draws: `just test-page` covers the Overview's
-  messages, the edit modal's error and the panel toolbar. The rest, and how the
-  graph is drawn, is only checked by hand in a browser
+  messages, the edit modal's error, the panel toolbar and the strip for
+  repaired stored cards. The rest, and how the graph is drawn, is only checked
+  by hand in a browser
 - No CI: nothing runs the tests but whoever makes a change
 
 ## Testing

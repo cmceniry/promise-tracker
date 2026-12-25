@@ -74,9 +74,10 @@ This is a base API server capability, not a server mode. There is no flag.
 
 Who owns the cards and their names is decided in `contract-set.md` (#58): a
 card answers to a server path by its filename as well as its `server_path`,
-and at most one card answers to any path. Where this document says a card
-has "the same `server_path`", or that cards dedupe by it, read it that way
-once #61 is in.
+and at most one card answers to any path. Where following asks whether a
+path has a card, to make one or to adopt one, that is the card it finds
+(`contract_set::answers_to`). Which card follows a path is still read from
+its `server_path`.
 
 New localStorage keys:
 
@@ -156,15 +157,19 @@ nodes placed incrementally; vanished nodes dropped.
 - Following a directory:
   - Creates a `ViaDir` card for every contract under it (recursive), enabled
     in all simulations, appended to the card list.
-  - **Adopts** an existing card with the same `server_path` (flip to
-    `ViaDir`), using the differs confirm/cancel per card.
+  - **Adopts** the existing card that answers to a file's path, by its
+    filename or its `server_path` (flip to `ViaDir`; both become the path),
+    using the differs confirm/cancel per card. A card that answers to two
+    listed files follows its `server_path` (`contract-set.md`, "A name
+    already taken").
   - Adds the dir to `followed_dirs`.
 - Followed dirs render as chips above the cards: "📡 `sub/` · live" with the
   same live/stale status and an unfollow ✕. Chip shows "N excluded" when
   relevant.
 - New files under a followed dir → new followed card appended, all sims, flash.
-- Overlapping dirs (`a/` and `a/b/`) are allowed; cards dedupe by
-  `server_path`; a card is dir-controlled while any followed dir contains it.
+- Overlapping dirs (`a/` and `a/b/`) are allowed; no file gets two cards,
+  since at most one card answers to a path (`contract-set.md`); a card is
+  dir-controlled while any followed dir contains it.
 
 ### Exclusions
 
@@ -242,16 +247,21 @@ Choices made where the design was silent (commit 3):
 - **Following inside a followed directory is `ViaDir`.** Turning follow on
   from a card, a browser file row, or loading a path from the browser yields
   `ViaDir` when a followed directory contains it, `Direct` otherwise; any
-  exclusion is lifted first. Pre-existing `Direct` cards are never downgraded.
+  exclusion is lifted, once the card is in or follows (a load or a follow
+  that the set refuses lifts none). Pre-existing `Direct` cards are never
+  downgraded.
 - **Removal is confirmed.** A `removed` event for a `ViaDir` card refetches
   it; the card is dropped only on a 404, so a remove racing a re-create never
   loses a live card. The same path drops cards whose files vanished while
   disconnected (every open refetches all followed cards).
 - **Re-list on every open** walks each followed directory: creates cards for
-  new unexcluded files with no card, and prunes exclusions under it whose
-  files are gone (only when the whole walk succeeded). It never adopts.
-- An unfollowed card at an unexcluded path inside a followed directory (e.g.
-  pushed there) is left alone: no duplicate card is created for it.
+  new unexcluded files that no card answers to, and prunes exclusions under
+  it whose files are gone (only when the whole walk succeeded). It never
+  adopts.
+- An unfollowed card that answers to an unexcluded path inside a followed
+  directory, by its `server_path` (e.g. pushed there) or by its filename (a
+  local card of that name), is left alone by a re-list and by the stream's
+  events: no second card is created for it (`contract-set.md`).
 - The root is followable from a "/ (everything on the server)" row in the
   browser; its chip reads `/`. Overlapping directories name the innermost one
   in tooltips ("via `sub/inner/`").

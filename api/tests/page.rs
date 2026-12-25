@@ -145,6 +145,61 @@ fn the_buttons_of_a_narrow_panel_keep_clear_of_its_title() {
     assert!(faults.is_empty(), "{}", faults.join("\n"));
 }
 
+#[test]
+#[ignore = "needs Chrome and the network: just test-page"]
+fn two_stored_cards_of_one_name_are_told_apart_and_the_strip_says_so() {
+    let page = Page::start();
+    // What an older build could leave: one filename twice.
+    page.open_with_cards(json!([
+        {
+            "id": "first",
+            "filename": "x.yaml",
+            "content": "kind: Agent\nname: one\n",
+            "sims": ["A", "B"],
+        },
+        {
+            "id": "second",
+            "filename": "x.yaml",
+            "content": "kind: Agent\nname: two\n",
+            "sims": ["A", "B"],
+        },
+    ]));
+
+    let strip = "document.querySelector('.repaired-strip')?.innerText ?? ''";
+    page.wait_for("the strip that says what was changed", &format!("{strip} !== ''"));
+    let said = page.eval(strip).unwrap();
+    let said = said.as_str().unwrap();
+    for sentence in [
+        "Stored contracts were changed so that each name and id is used once.",
+        "\"x.yaml\" is now \"x-2.yaml\": another contract has that name.",
+    ] {
+        assert!(said.contains(sentence), "the strip said:\n{said}");
+    }
+    assert!(!said.contains("It no longer follows"), "the strip said:\n{said}");
+
+    // No card is dropped: both are on the page, the later one renamed.
+    let names = "[...document.querySelectorAll('[class*=contract-card] strong')]
+        .map(name => name.innerText.trim())
+        .filter(name => name.endsWith('.yaml'))";
+    page.wait_for(
+        "both cards, the second renamed",
+        &format!("JSON.stringify({names}) === JSON.stringify(['x.yaml', 'x-2.yaml'])"),
+    );
+    // The list as put right is what is stored from here on.
+    page.wait_for(
+        "the stored cards to be the ones shown",
+        "JSON.stringify(JSON.parse(localStorage.getItem('contracts')).map(card => card.filename))
+            === JSON.stringify(['x.yaml', 'x-2.yaml'])",
+    );
+
+    page.click(".repaired-strip button");
+    page.wait_for(
+        "the strip to go once it is dismissed",
+        "document.querySelector('.repaired-strip') === null",
+    );
+    assert_eq!(page.eval(&format!("{names}.length")), Ok(json!(2)));
+}
+
 /// Pixels that count as none.
 const ROUNDING: f64 = 0.5;
 
@@ -293,15 +348,20 @@ impl Page {
     /// Open the page as someone does who left it with this one card.
     #[track_caller]
     fn open_with_card(&self, filename: &str, content: &str) {
-        // Stored from another address of the server: the page itself would
-        // write its own cards over it.
-        self.open("/contracts");
-        let cards = json!([{
+        self.open_with_cards(json!([{
             "id": "card",
             "filename": filename,
             "content": content,
             "sims": ["A", "B"],
-        }]);
+        }]));
+    }
+
+    /// Open the page as someone does who left it with these cards stored.
+    #[track_caller]
+    fn open_with_cards(&self, cards: Value) {
+        // Stored from another address of the server: the page itself would
+        // write its own cards over it.
+        self.open("/contracts");
         self.eval(&format!(
             "localStorage.setItem('contracts', JSON.stringify({cards})) ?? null"
         ))

@@ -39,8 +39,8 @@ use crate::components::collect_contracts_under;
 use crate::contract_set;
 use crate::follow::{
     add_exclusion, controlling_dir, dir_controls, dir_label, excluded_without_card,
-    exclusion_on_release, follow_mode_for, follow_set, followed_paths, needs_discard_confirm,
-    normalize_dir, plan_dir_listing, plan_event, prune_exclusions_listed,
+    exclusion_on_release, follow_mode_for, follow_set, followed_paths, is_under_dir,
+    needs_discard_confirm, normalize_dir, plan_dir_listing, plan_event, prune_exclusions_listed,
     prune_exclusions_to_dirs, remove_exclusion, ChangeEvent, FetchStatus,
 };
 use crate::models::{generate_id, Contract, FollowState};
@@ -196,7 +196,7 @@ impl FollowSync {
         }
     }
 
-    /// Fetch one server path again and land it on every card following it.
+    /// Fetch one server path again and land it on the card following it.
     pub fn refetch(self, path: String) {
         let seq = self.issue(&path);
 
@@ -279,8 +279,8 @@ impl FollowSync {
     }
 
     /// Fetch each path and append a `ViaDir` card for it, in order, if it is
-    /// still dir-controlled and still has no card once its text is in hand
-    /// (so overlapping directories and racing events never duplicate).
+    /// still dir-controlled and no card answers to it once its text is in
+    /// hand (so overlapping directories and racing events never duplicate).
     async fn create_cards(self, paths: Vec<String>) {
         let mut fetched = Vec::new();
         for path in paths {
@@ -305,8 +305,10 @@ impl FollowSync {
                 }
                 let id = generate_id();
                 let state = FollowState::ViaDir;
-                if contract_set::add_followed(list, id, path, text, &sims, state) {
-                    added.push(path.clone());
+                match contract_set::add_followed(list, id, path, text, &sims, state) {
+                    Ok(true) => added.push(path.clone()),
+                    Ok(false) => {}
+                    Err(refused) => report_refused(path, &refused),
                 }
             }
         });
@@ -412,30 +414,40 @@ impl FollowSync {
         }
     }
 
-    /// A file was just loaded from the server browser; gives what its card
-    /// comes in as. Loading an excluded path lifts the exclusion, and anything
-    /// a followed directory now controls comes in following it.
-    pub fn loaded_from_server(self, path: &str) -> FollowState {
-        self.exclusions.update(|e| {
-            remove_exclusion(e, path);
-        });
-        let dirs = self.followed_dirs.get_untracked();
-        if dir_controls(path, &dirs, &self.exclusions.get_untracked()) {
-            self.mark_fetched(path, false);
+    /// What the card of a file loaded from the server browser comes in as:
+    /// following its directory when a followed one contains the path, since
+    /// loading lifts any exclusion, and an ordinary card otherwise. It changes
+    /// nothing; `loaded_from_server` does, once the card is in.
+    pub fn loading_comes_in_as(self, path: &str) -> FollowState {
+        if self.in_followed_dir(path) {
             FollowState::ViaDir
         } else {
             FollowState::Off
         }
     }
 
-    /// Follow from a server browser file row: follow its card if there is one,
-    /// else load it as a new followed card.
+    /// The card of a file loaded from the server browser was added: lift the
+    /// exclusion of its path, and note the fetch if the card follows.
+    pub fn loaded_from_server(self, path: &str) {
+        self.exclusions.update(|e| {
+            remove_exclusion(e, path);
+        });
+        if self.in_followed_dir(path) {
+            self.mark_fetched(path, false);
+        }
+    }
+
+    /// Whether a followed directory contains the path, excluded or not.
+    fn in_followed_dir(self, path: &str) -> bool {
+        controlling_dir(path, &self.followed_dirs.get_untracked()).is_some()
+    }
+
+    /// Follow from a server browser file row: follow the card that answers to
+    /// the path if there is one, else load it as a new followed card.
     pub fn follow_file(self, path: String) {
         let existing = self
             .contracts
-            .get_untracked()
-            .into_iter()
-            .find(|c| c.server_path.as_deref() == Some(path.as_str()));
+            .with_untracked(|list| contract_set::answers_to(list, &path).cloned());
         if let Some(card) = existing {
             if card.follow == FollowState::Off {
                 spawn_local(async move { self.begin(card.id, path).await });
@@ -456,26 +468,32 @@ impl FollowSync {
                     return;
                 }
             };
-            self.exclusions.update(|e| {
-                remove_exclusion(e, &path);
-            });
             let mode = follow_mode_for(&path, &self.followed_dirs.get_untracked());
             let sims = self.simulations.get_untracked();
-            let mut added = false;
+            let mut added = Ok(false);
             self.set_contracts.update(|list| {
                 added =
                     contract_set::add_followed(list, generate_id(), &path, &text, &sims, mode);
             });
-            if added {
-                self.mark_fetched(&path, true);
+            match added {
+                // Following lifts any exclusion, once the card is in.
+                Ok(true) => {
+                    self.exclusions.update(|e| {
+                        remove_exclusion(e, &path);
+                    });
+                    self.mark_fetched(&path, true);
+                }
+                // A card that answers to the path came while the text was out.
+                Ok(false) => {}
+                Err(refused) => report_refused(&path, &refused),
             }
         });
     }
 
     /// Follow a server directory: a `ViaDir` card for every contract under it,
-    /// adopting unfollowed cards of the same path (with the discard confirm;
-    /// Cancel leaves the card as it is and excludes it, so it is not adopted
-    /// behind the user's back later).
+    /// adopting the unfollowed card that answers to a path (with the discard
+    /// confirm; Cancel leaves the card as it is and excludes it, so it is not
+    /// adopted behind the user's back later).
     pub fn follow_dir(self, dir: String) {
         let dir = normalize_dir(&dir);
         if self.followed_dirs.get_untracked().contains(&dir)
@@ -504,6 +522,8 @@ impl FollowSync {
                 &self.exclusions.get_untracked(),
             );
 
+            // Files whose name an adopted card gave up: each has no card now.
+            let mut freed = Vec::new();
             for (id, path) in plan.adopt {
                 let text = match self.fetch_latest(&path).await {
                     Ok(Some(text)) => text,
@@ -533,12 +553,20 @@ impl FollowSync {
                         continue;
                     }
                 }
-                let mut landed = false;
+                let mut started = None;
                 self.set_contracts.update(|list| {
-                    landed = contract_set::start_following(list, &id, &text, FollowState::ViaDir)
-                        .is_some_and(|applied| applied.landed());
+                    let state = FollowState::ViaDir;
+                    started = contract_set::start_following(list, &id, &path, &text, state);
                 });
-                self.mark_fetched(&path, landed);
+                // Nothing, if the card no longer answers to the path.
+                if let Some(applied) = started {
+                    self.mark_fetched(&path, applied.landed());
+                    let dirs = self.followed_dirs.get_untracked();
+                    let exclusions = self.exclusions.get_untracked();
+                    freed.extend(given_up(&card, &path).into_iter().filter(|name| {
+                        is_under_dir(name, &dir) || dir_controls(name, &dirs, &exclusions)
+                    }));
+                }
             }
 
             // Followed from here on, so the new cards are dir-controlled.
@@ -552,7 +580,9 @@ impl FollowSync {
                 self.exclusions
                     .update(|e| prune_exclusions_listed(e, &dir, &listing));
             }
-            self.create_cards(plan.create).await;
+            let mut create = plan.create;
+            create.extend(freed);
+            self.create_cards(create).await;
             self.busy_dirs.update(|b| {
                 b.remove(&dir);
             });
@@ -591,6 +621,8 @@ impl FollowSync {
             .collect()
     }
 
+    /// The card starts following `path`, which it answers to: the text is
+    /// fetched, the user is asked if it differs, and the set does the rest.
     async fn begin(self, contract_id: String, path: String) {
         let window = web_sys::window().expect("no global window exists");
         let text = match self.fetch_latest(&path).await {
@@ -632,19 +664,54 @@ impl FollowSync {
             }
         }
 
-        // Following again lifts any exclusion; inside a followed directory the
-        // card follows through it, elsewhere directly.
+        // Inside a followed directory the card follows through it, elsewhere
+        // directly.
+        let mode = follow_mode_for(&path, &self.followed_dirs.get_untracked());
+        let mut started = None;
+        self.set_contracts.update(|list| {
+            started = contract_set::start_following(list, &contract_id, &path, &text, mode);
+        });
+        // Nothing, if the card no longer answers to the path.
+        let Some(applied) = started else {
+            return;
+        };
+        // Following again lifts any exclusion.
         self.exclusions.update(|e| {
             remove_exclusion(e, &path);
         });
-        let mode = follow_mode_for(&path, &self.followed_dirs.get_untracked());
-        let mut landed = false;
-        self.set_contracts.update(|list| {
-            landed = contract_set::start_following(list, &contract_id, &text, mode)
-                .is_some_and(|applied| applied.landed());
-        });
-        self.mark_fetched(&path, landed);
+        self.mark_fetched(&path, applied.landed());
+
+        // A file under a followed directory whose name the card gave up has
+        // no card now.
+        let dirs = self.followed_dirs.get_untracked();
+        let exclusions = self.exclusions.get_untracked();
+        let freed: Vec<String> = given_up(&card, &path)
+            .into_iter()
+            .filter(|name| dir_controls(name, &dirs, &exclusions))
+            .collect();
+        if !freed.is_empty() {
+            self.create_cards(freed).await;
+        }
     }
+}
+
+/// The names `card` answered to before it began to follow `path`, and gives
+/// up for it: its filename, and where it came from. One with an empty segment
+/// is left out, since a fetch of it would reach another file's path.
+fn given_up(card: &Contract, path: &str) -> Vec<String> {
+    let mut names: Vec<String> = [Some(card.filename.clone()), card.server_path.clone()]
+        .into_iter()
+        .flatten()
+        .filter(|name| name != path && !name.split('/').any(str::is_empty))
+        .collect();
+    names.dedup();
+    names
+}
+
+/// Following was refused a card nobody asked for, so there is no view to say
+/// it in: the console has it.
+fn report_refused(path: &str, refused: &contract_set::Refused) {
+    web_sys::console::error_1(&format!("No card was made for {}: {}", path, refused).into());
 }
 
 /// The live stream and its handlers; dropping it closes the stream.

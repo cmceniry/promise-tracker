@@ -1,6 +1,6 @@
 # The loaded contract set
 
-**Status**: Decided (#58). #59 is in; #61 to #64 build the rest
+**Status**: Decided (#58). #59 and #61 are in; #62 to #64 build the rest
 **Date**: 2026-12-25
 
 ## Goal
@@ -19,13 +19,14 @@ apart (#65) and is built on these operations.
 
 ## Why
 
-The cards are a bare signal holding a list. Twenty places write it, in
-`app.rs`, `contract_carder.rs` and `follow_sync.rs`, and each applies the
-rules it remembers: a card's error is read from its text in some writes and
-left empty in others, a filename is set in nine places and checked in three,
-and two cards for one server file can be made by a write that lands after a
-wait. No rule has one place. Until #59 none had a test; its tests show each
-write as it is, and #61 changes them.
+The cards were a bare signal holding a list. Twenty places wrote it, in
+`app.rs`, `contract_carder.rs` and `follow_sync.rs`, and each applied the
+rules it remembered: a card's error was read from its text in some writes
+and left empty in others, a filename was set in nine places and checked in
+three, and two cards for one server file could be made by a write that
+landed after a wait. No rule had one place, and none had a test. #59 made
+each write a named function with a test of what it did, and #61 put the
+rules in those functions. The signal still holds the plain list, until #64.
 
 ## The shape
 
@@ -122,17 +123,22 @@ server shows how the two differ, and following adopts it.
 | a file that appears later under a followed directory, or in the listing made on reconnect | left alone, and no second card. A listing made on reconnect never adopts |
 
 Following tolerated two cards of one server path: a refetch landed on every
-card of a path, and tests in `follow.rs` build such lists. Those tests
-change (#61), and "cards dedupe by `server_path`"
-(`follow-server-files.md`) becomes true of every write.
+card of a path, and tests in `follow.rs` built such lists. Those tests
+changed with #61 (one that only names the stream's files still builds such
+a list, and says so), and `follow-server-files.md` now says of every write
+what it said of following's: no file gets two cards.
 
 **A card that answers to two listed files follows its server path.** A card
 that came from `a.yaml` and was renamed `b.yaml`, in a directory that holds
 both, is adopted at `a.yaml`. Its name goes back to `a.yaml`; `b.yaml` then
-has no card and gets one, as any file under a followed directory does. A
-card is adopted by its filename only when the listing does not have its
-server path. If it has it but the path is excluded, the card is left alone,
-and no card is made for `b.yaml` while the card keeps that name. Where a
+has no card and gets one, as any file under a followed directory does:
+whoever adopted the card asks for it at once, as for any name or server
+path a card gives up when it starts to follow. (A name given up another
+way, by a rename or a delete, is found by the next listing of the directory
+or the file's next change.) A card is adopted by its filename only when the
+listing does not have its server path. If it has it but the path is
+excluded, the card is left alone, and no card is made for `b.yaml` while
+the card keeps that name. Where a
 card came from is what following has always matched on, and the rename is a
 local edit that following discards like any other.
 
@@ -305,7 +311,8 @@ it is put right:
 **The user is told once**, in a strip at the top of the page, under the one
 for held lists, with a Dismiss button. It does not block the first draw, as
 an alert would. Its heading is `Stored contracts were changed so that each
-name and id is used once.`, and it has one line for each change:
+name and id is used once.`, and it has one line for each change (a card
+renamed from the very name its server path had has the rename's line only):
 
 - `"b.yaml" is now "b-2.yaml": another contract has that name.`, followed by
   ` It no longer follows the server.` if it was following.
@@ -348,6 +355,17 @@ the caller does not repeat it (#63).
 | #62 | the modal returns an edit (the id, the name, the text, and after a push the path) and builds no `Contract`. `save_edit` picks the name for an empty one |
 | #63 | the check at the write for the four writes above |
 | #64 | the list and `Contract`'s fields close; `Contract::new` and `with_default_sims` go; `follow-server-files.md` and AGENTS.md describe the set |
+
+**What #61 left.** Two things it was not the part for:
+
+- *The name mode.* #76 and #80 were open when #61 landed, so the set has no
+  mode: it refuses nothing for a capital, and marks no card. #76 adds it
+  ("The name mode", above).
+- *Nobody is notified of a refused operation.* The operations are still
+  functions over the list, called inside the signal's `update`, which
+  notifies whatever the operation answers. A refused operation changes
+  nothing in the list all the same. The rest holds when the signal holds the
+  type (#64).
 
 ## What stays as it is
 

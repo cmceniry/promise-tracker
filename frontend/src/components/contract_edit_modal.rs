@@ -10,11 +10,12 @@ use web_sys::{
 };
 
 use super::contract_card::DiffStatus;
+use crate::contract_set::Refused;
 use crate::models::{Contract, FollowState};
 use crate::utils::{
     check_filename_diff, compare_contracts, compute_side_by_side_diff, contract_error_detail,
-    fetch_server_contract, generate_unique_random_filename, push_contract_to_server,
-    validate_contract_content, validate_filename, DiffLineType, SideBySideDiff,
+    fetch_server_contract, push_contract_to_server, validate_contract_content, validate_filename,
+    DiffLineType, SideBySideDiff,
 };
 
 /// The first line of an error, cut to fit the collapsed error button: past
@@ -30,13 +31,17 @@ fn summary_line(error: &str) -> String {
 }
 
 /// Modal for editing contracts with diff view and push capability.
+///
+/// `on_save` gives back the name the card was saved under, which the set
+/// picks when none was typed, or why it was not saved. `on_push` records a
+/// push that worked, and gives back why it could not.
 #[component]
 pub fn ContractEditModal(
     show: ReadSignal<bool>,
     contract: ReadSignal<Option<Contract>>,
     #[prop(into)] on_hide: Callback<()>,
-    #[prop(into)] on_save: Callback<Contract>,
-    #[prop(into)] on_push: Callback<Contract>,
+    #[prop(into)] on_save: Callback<Contract, Result<String, Refused>>,
+    #[prop(into)] on_push: Callback<Contract, Result<(), String>>,
     diff_status: DiffStatus,
 ) -> impl IntoView {
     let _ = diff_status; // Initial diff status passed from parent (we compute our own)
@@ -274,91 +279,85 @@ pub fn ContractEditModal(
         }
     };
 
-    // Handle save (local only)
-    let handle_save = move |_| {
-        let id = contract_id.get();
-        let mut filename = edited_filename.get();
-        let content = edited_content.get();
-
-        // Generate unique filename if empty
-        if filename.trim().is_empty() {
-            if let Some(c) = contract.get() {
-                // We need to pass the full contract list, but we don't have it here
-                // Use a simple random filename instead
-                filename = generate_unique_random_filename(&[c], 100);
-                set_edited_filename.set(filename.clone());
+    // What is typed is checked here before it is saved: the name's form,
+    // unless there is none (the set picks a name then), and that the text
+    // reads. False, with the error shown, when it is not to be saved.
+    let typed_is_ready = move |filename: &str, content: &str| {
+        if !filename.trim().is_empty() {
+            if let Some(error) = validate_filename(filename) {
+                set_filename_error.set(Some(error));
+                return false;
             }
         }
-
-        // Validate filename
-        if let Some(error) = validate_filename(&filename) {
-            set_filename_error.set(Some(error));
-            return;
-        }
-
-        // Validate content
-        let err = validate_contract_content(&content);
+        let err = validate_contract_content(content);
         if !err.is_empty() {
             set_validation_error.set(Some(err));
-            return;
+            return false;
         }
+        true
+    };
 
-        // Create the edited contract and save
+    // Save what is typed to the card. Gives the name it was saved under,
+    // shown in the field when it is not the one typed. A refused save is
+    // shown, one about the name under the filename field and any other in
+    // the modal's error line, and gives nothing.
+    let save_typed = move |filename: String, content: String| -> Option<String> {
         let edited = Contract {
-            id,
-            filename,
+            id: contract_id.get_untracked(),
+            filename: filename.clone(),
             content,
             err: String::new(),
             sims: HashSet::new(),
-            server_path: original_server_path.get(),
+            server_path: original_server_path.get_untracked(),
             follow: FollowState::Off,
             pending: None,
         };
+        match on_save.run(edited) {
+            Ok(saved_as) => {
+                if saved_as != filename {
+                    set_edited_filename.set(saved_as.clone());
+                }
+                Some(saved_as)
+            }
+            Err(refused) => {
+                if refused.is_about_the_name() {
+                    set_filename_error.set(Some(refused.to_string()));
+                } else {
+                    set_push_error.set(Some(refused.to_string()));
+                }
+                None
+            }
+        }
+    };
 
-        on_save.run(edited);
-        on_hide.run(());
+    // Handle save (local only)
+    let handle_save = move |_| {
+        let filename = edited_filename.get();
+        let content = edited_content.get();
+        if !typed_is_ready(&filename, &content) {
+            return;
+        }
+        // The modal stays open on a save that was refused.
+        if save_typed(filename, content).is_some() {
+            on_hide.run(());
+        }
     };
 
     // Handle push to server
     let handle_push = move |_| {
         let id = contract_id.get();
-        let mut filename = edited_filename.get();
+        let typed = edited_filename.get();
         let content = edited_content.get();
         let server_path = original_server_path.get();
-
-        // Generate unique filename if empty
-        if filename.trim().is_empty() {
-            if let Some(c) = contract.get() {
-                filename = generate_unique_random_filename(&[c], 100);
-                set_edited_filename.set(filename.clone());
-            }
-        }
-
-        // Validate filename
-        if let Some(error) = validate_filename(&filename) {
-            set_filename_error.set(Some(error));
+        if !typed_is_ready(&typed, &content) {
             return;
         }
 
-        // Validate content
-        let err = validate_contract_content(&content);
-        if !err.is_empty() {
-            set_validation_error.set(Some(err));
+        // Save locally first. Nothing is pushed for a save that was refused,
+        // and the push goes to the name the save gave back.
+        let Some(filename) = save_typed(typed, content.clone()) else {
             return;
-        }
-
-        // Save locally first
-        let edited = Contract {
-            id: id.clone(),
-            filename: filename.clone(),
-            content: content.clone(),
-            err: String::new(),
-            sims: HashSet::new(),
-            server_path: server_path.clone(),
-            follow: FollowState::Off,
-            pending: None,
         };
-        on_save.run(edited);
 
         set_is_pushing.set(true);
         set_push_error.set(None);
@@ -390,15 +389,19 @@ pub fn ContractEditModal(
                         follow: FollowState::Off,
                         pending: None,
                     };
-                    on_push.run(pushed);
-
-                    // Update local state to reflect sync
-                    set_local_diff_status.set(DiffStatus {
-                        is_different: false,
-                        is_loading: false,
-                        error: None,
-                    });
-                    set_push_error.set(None);
+                    match on_push.run(pushed) {
+                        Ok(()) => {
+                            // Update local state to reflect sync
+                            set_local_diff_status.set(DiffStatus {
+                                is_different: false,
+                                is_loading: false,
+                                error: None,
+                            });
+                            set_push_error.set(None);
+                        }
+                        // Pushed, and the card could not be told so.
+                        Err(refused) => set_push_error.set(Some(refused)),
+                    }
                 }
                 Err(e) => {
                     set_push_error.set(Some(e));

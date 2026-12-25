@@ -82,7 +82,8 @@ async fn fetch_contract(contract_id: &str) -> Result<String, String> {
 pub fn ContractBrowser(
     show: ReadSignal<bool>,
     #[prop(into)] on_hide: Callback<()>,
-    #[prop(into)] on_select_contract: Callback<(String, String, String)>, // (id, filename, content)
+    // (id, filename, content); gives back why the contract was not added
+    #[prop(into)] on_select_contract: Callback<(String, String, String), Result<(), String>>,
     #[prop(into)] downloaded_contract_paths: Signal<HashSet<String>>,
 ) -> impl IntoView {
     // State signals
@@ -196,6 +197,16 @@ pub fn ContractBrowser(
         }
     };
 
+    // Report a problem without discarding one already on screen.
+    let append_error = move |message: String| {
+        set_error.update(|err| {
+            *err = Some(match err.take() {
+                Some(previous) => format!("{}; {}", previous, message),
+                None => message,
+            });
+        });
+    };
+
     // Download a contract
     let download_contract = move |path: String, _name: String| {
         // Check if already downloading or downloaded
@@ -215,17 +226,12 @@ pub fn ContractBrowser(
             match fetch_contract(&path_clone).await {
                 Ok(content) => {
                     // Use full path as filename to match subsequent server calls
-                    on_select.run((path_clone.clone(), path_clone.clone(), content));
+                    let added = on_select.run((path_clone.clone(), path_clone.clone(), content));
+                    if let Err(refused) = added {
+                        append_error(refused);
+                    }
                 }
-                Err(e) => {
-                    set_error.update(|err| {
-                        let msg = format!("{}: {}", path_clone, e);
-                        *err = Some(match err.take() {
-                            Some(prev) => format!("{}; {}", prev, msg),
-                            None => msg,
-                        });
-                    });
-                }
+                Err(e) => append_error(format!("{}: {}", path_clone, e)),
             }
             set_downloading_contracts.update(|paths| {
                 paths.remove(&path_clone);
@@ -236,16 +242,6 @@ pub fn ContractBrowser(
     // Dismiss error
     let dismiss_error = move |_| {
         set_error.set(None);
-    };
-
-    // Report a problem without discarding one already on screen.
-    let append_error = move |message: String| {
-        set_error.update(|err| {
-            *err = Some(match err.take() {
-                Some(previous) => format!("{}; {}", previous, message),
-                None => message,
-            });
-        });
     };
 
     // Fetch contracts and hand them to the carder.
@@ -265,7 +261,10 @@ pub fn ContractBrowser(
                 wasm_bindgen_futures::spawn_local(async move {
                     match fetch_contract(&path).await {
                         Ok(content) => {
-                            on_select.run((path.clone(), path.clone(), content));
+                            let added = on_select.run((path.clone(), path.clone(), content));
+                            if let Err(refused) = added {
+                                append_error(refused);
+                            }
                         }
                         Err(e) => append_error(format!("{}: {}", path, e)),
                     }

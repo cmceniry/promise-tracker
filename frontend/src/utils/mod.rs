@@ -17,7 +17,4 @@ pub use download::download_html;
 #[allow(unused_imports)]
 pub use export::{escape_html, generated_at, html_document, slugify};
 pub use search::search_key;
-pub use validation::{
-    contract_error_detail, generate_unique_random_filename, validate_contract_content,
-    validate_filename,
-};
+pub use validation::{contract_error_detail, validate_contract_content, validate_filename};
