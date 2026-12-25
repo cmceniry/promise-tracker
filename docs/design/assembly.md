@@ -231,10 +231,14 @@ out a binding, it would name the base, which is right for the other.
 A working agent shows the comment written on the thing it stands for: the
 Agent's, the SuperAgent's or the Instance's own. An Instance without one shows
 its base's. Where several documents declare one thing, the first that has a
-comment gives it.
+comment gives it. A collective without one shows none, whatever its members
+say.
 
-Today an Instance and a folded collective show none, not even their own, which
-is a bug (#96). It is fixed by itself, not as part of these issues.
+A collective, an Instance and an Agent of one name can stand as one working
+agent. It shows the first of their own comments, in that order, which is the
+order they are merged. It shows a base's only if none of them has its own, and
+of several bases the first that has one. So assembly keeps a base's comment
+apart from the copy until everything of one name is merged.
 
 ## Which issue does what
 

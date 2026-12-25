@@ -166,6 +166,11 @@ impl Instance {
         &self.name
     }
 
+    /// The comment written on the instance, empty when there is none.
+    pub fn get_comment(&self) -> &str {
+        &self.comment
+    }
+
     pub fn get_base(&self) -> &BaseRef {
         &self.base
     }
@@ -183,9 +188,12 @@ impl Instance {
     }
 
     /// The working agent this instance stands for: the base's promises and
-    /// needs with `bindings` substituted through, plus its own.
+    /// needs with `bindings` substituted through, plus its own. Its comment is
+    /// the instance's own, never the base's.
     pub fn materialize(&self, base: &Agent) -> Agent {
-        let mut agent = base.make_instance(&self.name, &self.bindings);
+        let mut agent = base
+            .make_instance(&self.name, &self.bindings)
+            .with_comment(&self.comment);
         for p in &self.provides {
             agent.add_provide(p.bind_self(&self.name));
         }

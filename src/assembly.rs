@@ -129,13 +129,22 @@ struct AgentSources {
 struct Traced {
     agent: Agent,
     sources: AgentSources,
+    /// What a copy's base says of itself, empty for anything else. It is kept
+    /// apart from the copy's own comment until everything of one name is
+    /// merged, so that it gives way to any of theirs.
+    base_comment: String,
 }
 
 impl Traced {
     fn new(agent: Agent, sources: AgentSources) -> Traced {
         debug_assert_eq!(agent.provides().len(), sources.promises.len());
         debug_assert_eq!(agent.wants().len(), sources.wants.len());
-        Traced { agent, sources }
+        let base_comment = String::new();
+        Traced {
+            agent,
+            sources,
+            base_comment,
+        }
     }
 
     fn empty(name: &str) -> Traced {
@@ -144,7 +153,10 @@ impl Traced {
 
     /// `{{!self}}` filled in, which moves nothing.
     fn bind_self(self) -> Traced {
-        Traced::new(self.agent.bind_self(), self.sources)
+        Traced {
+            agent: self.agent.bind_self(),
+            ..self
+        }
     }
 
     /// The copy an instance makes of this, its base: everything here, then
@@ -167,7 +179,10 @@ impl Traced {
             promises: copied(self.sources.promises).chain(own.promises).collect(),
             wants: copied(self.sources.wants).chain(own.wants).collect(),
         };
-        Traced::new(agent, sources)
+        Traced {
+            base_comment: self.agent.get_comment().to_string(),
+            ..Traced::new(agent, sources)
+        }
     }
 
     fn merge(&mut self, other: &Traced) {
@@ -187,6 +202,9 @@ impl Traced {
             promises,
         );
         join(&mut self.sources.wants, &other.sources.wants, wants);
+        if self.base_comment.is_empty() {
+            self.base_comment.clone_from(&other.base_comment);
+        }
     }
 
     fn reduce(&mut self, elsewhere: impl Fn(&str, &Behavior) -> bool) {
@@ -600,7 +618,13 @@ fn by_name(agents: Vec<Traced>) -> (BTreeMap<String, Agent>, BTreeMap<String, Ag
         }
     }
     (merged.into_iter())
-        .map(|(name, one)| ((name.clone(), one.agent), (name, one.sources)))
+        .map(|(name, one)| {
+            let mut agent = one.agent;
+            if agent.get_comment().is_empty() {
+                agent = agent.with_comment(&one.base_comment);
+            }
+            ((name.clone(), agent), (name, one.sources))
+        })
         .unzip()
 }
 
@@ -622,7 +646,7 @@ impl Declared<'_> {
         if fold {
             for name in membership.standing_folded() {
                 standing.push(Standing {
-                    whole: flatten_collective(name, membership, &agents),
+                    whole: self.flatten_collective(name, membership, &agents),
                     collective: true,
                 });
             }
@@ -631,7 +655,7 @@ impl Declared<'_> {
             let name = instance.get_base().name();
             let named = membership.base_of(instance);
             let base = match named {
-                Named::Collective => flatten_collective(name, membership, &agents),
+                Named::Collective => self.flatten_collective(name, membership, &agents),
                 Named::Agent => agent_named(name, &agents),
                 // The instance still carries what it declares itself, and
                 // `dangling_instance_bases` reports the base.
@@ -661,6 +685,27 @@ impl Declared<'_> {
         (declarations, standing)
     }
 
+    /// One collective folded into a single agent, every one of `agents` it
+    /// reaches merged in, in the order the walk meets them. Its conditions are
+    /// as its members wrote them: reducing it is left to `assemble`, once
+    /// everything it is to stand among is known. Its comment is the
+    /// collective's own, never a member's.
+    fn flatten_collective(&self, name: &str, membership: &Membership, agents: &[Traced]) -> Traced {
+        let mut stub = Traced::empty(name);
+        for member in membership.reached_from([name]).agents {
+            // `{{!self}}` is the member, not the collective it is folded into,
+            // so the text reads the same unfolded.
+            stub.merge(&agent_named(member, agents).bind_self());
+        }
+        // Over what merging the members brought along.
+        let documents = self.superagents.iter().filter(|sa| sa.get_name() == name);
+        let comment = documents
+            .map(SuperAgent::get_comment)
+            .find(|c| !c.is_empty());
+        stub.agent = stub.agent.with_comment(comment.unwrap_or_default());
+        stub
+    }
+
     /// Instances whose base names nothing; see
     /// [`crate::Tracker::dangling_instance_bases`].
     pub(crate) fn dangling_instance_bases(&self, membership: &Membership) -> Vec<(String, String)> {
@@ -682,20 +727,6 @@ fn agent_named(name: &str, agents: &[Traced]) -> Traced {
         agent
     });
     merged.unwrap_or_else(|| Traced::empty(name))
-}
-
-/// One collective folded into a single agent, every one of `agents` it reaches
-/// merged in, in the order the walk meets them. Its conditions are as its
-/// members wrote them: reducing it is left to `assemble`, once everything
-/// it is to stand among is known.
-fn flatten_collective(name: &str, membership: &Membership, agents: &[Traced]) -> Traced {
-    let mut stub = Traced::empty(name);
-    for member in membership.reached_from([name]).agents {
-        // `{{!self}}` is the member, not the collective it is folded into,
-        // so the text reads the same unfolded.
-        stub.merge(&agent_named(member, agents).bind_self());
-    }
-    stub
 }
 
 #[cfg(test)]
@@ -1930,6 +1961,271 @@ provides:
         assert!(
             hoisting > 50 && copies > 500 && to_correct > 100,
             "{hoisting}, {copies} and {to_correct}"
+        );
+    }
+
+    /// Every working agent with its comment, empty when it has none.
+    fn comments(t: &Tracker) -> Vec<(String, String)> {
+        let names = t.get_working_agent_names().into_iter();
+        names
+            .map(|n| (n.clone(), t.get_agent_comment(n).unwrap_or_default()))
+            .collect()
+    }
+
+    /// `comments` of `yaml`, folded and then unfolded.
+    fn assert_comments(yaml: &str, folded: &[(&str, &str)], unfolded: &[(&str, &str)]) {
+        let mut t = load(yaml);
+        for (fold, expected) in [(true, folded), (false, unfolded)] {
+            t.set_fold_collectives(fold);
+            let expected: Vec<(String, String)> = (expected.iter())
+                .map(|(name, comment)| (name.to_string(), comment.to_string()))
+                .collect();
+            assert_eq!(comments(&t), expected, "fold: {fold}");
+        }
+    }
+
+    #[test]
+    fn an_agent_an_instance_and_a_collective_show_their_own_comments() {
+        assert_comments(
+            "kind: Agent
+name: a
+comment: from-a
+provides:
+  - name: p
+---
+kind: Instance
+name: i
+comment: from-i
+base: a
+---
+kind: SuperAgent
+name: s
+comment: from-s
+agents: [a]
+",
+            &[("i", "from-i"), ("s", "from-s")],
+            &[("a", "from-a"), ("i", "from-i")],
+        );
+    }
+
+    #[test]
+    fn an_instance_without_a_comment_shows_its_bases() {
+        let yaml = "kind: Agent
+name: a
+comment: from-a
+---
+kind: Agent
+name: m
+comment: from-m
+---
+kind: SuperAgent
+name: s
+comment: from-s
+agents: [m]
+---
+kind: Agent
+name: bare
+---
+kind: SuperAgent
+name: bare-s
+agents: [m]
+---
+kind: Instance
+name: of-a
+base: a
+---
+kind: Instance
+name: of-s
+base: s
+---
+kind: Instance
+name: of-bare
+base: bare
+---
+kind: Instance
+name: of-bare-s
+base: bare-s
+---
+kind: Instance
+name: thrice
+base: bare
+---
+kind: Instance
+name: thrice
+base: a
+---
+kind: Instance
+name: thrice
+base: s
+";
+        let all = [
+            ("of-a", "from-a"),
+            ("of-bare", ""),
+            ("of-bare-s", ""),
+            ("of-s", "from-s"),
+            // Of its three bases, the first that has one.
+            ("thrice", "from-a"),
+        ];
+        // Everything else is only copied, so it stands neither way.
+        assert_comments(yaml, &all, &all);
+    }
+
+    #[test]
+    fn a_collective_without_a_comment_shows_none_of_its_members() {
+        assert_comments(
+            "kind: Agent
+name: a
+comment: from-a
+---
+kind: SuperAgent
+name: inner
+comment: from-inner
+agents: [a]
+---
+kind: SuperAgent
+name: outer
+agents: [inner, a]
+---
+kind: SuperAgent
+name: copied
+agents: [a]
+---
+kind: Instance
+name: i
+base: copied
+",
+            &[("i", ""), ("outer", "")],
+            &[("a", "from-a"), ("i", "")],
+        );
+    }
+
+    #[test]
+    fn the_first_document_with_a_comment_gives_it() {
+        assert_comments(
+            "kind: Agent
+name: a
+---
+kind: Agent
+name: a
+comment: a-one
+---
+kind: Agent
+name: a
+comment: a-two
+---
+kind: SuperAgent
+name: s
+agents: [a]
+---
+kind: SuperAgent
+name: s
+comment: s-one
+agents: [a]
+---
+kind: SuperAgent
+name: s
+comment: s-two
+agents: [a]
+---
+kind: Instance
+name: i
+base: a
+---
+kind: Instance
+name: i
+comment: i-one
+base: a
+---
+kind: Instance
+name: i
+comment: i-two
+base: a
+---
+kind: Instance
+name: of-a
+base: a
+",
+            &[("i", "i-one"), ("of-a", "a-one"), ("s", "s-one")],
+            &[("a", "a-one"), ("i", "i-one"), ("of-a", "a-one")],
+        );
+    }
+
+    #[test]
+    fn an_instances_own_comment_in_a_later_document_is_shown_over_its_bases() {
+        let all = [("i", "from-i")];
+        assert_comments(
+            "kind: Agent
+name: a
+comment: from-a
+---
+kind: Instance
+name: i
+base: a
+---
+kind: Instance
+name: i
+comment: from-i
+base: a
+",
+            &all,
+            &all,
+        );
+    }
+
+    #[test]
+    fn an_instance_and_an_agent_of_one_name_show_an_own_comment_before_a_bases() {
+        let yaml = |instance: &str, agent: &str| {
+            format!(
+                "kind: Agent
+name: a
+comment: from-a
+---
+kind: Instance
+name: x
+comment: \"{instance}\"
+base: a
+---
+kind: Agent
+name: x
+comment: \"{agent}\"
+"
+            )
+        };
+        for (instance, agent, shown) in [
+            ("from-i", "from-x", "from-i"),
+            ("", "from-x", "from-x"),
+            ("", "", "from-a"),
+        ] {
+            let all = [("x", shown)];
+            assert_comments(&yaml(instance, agent), &all, &all);
+        }
+    }
+
+    #[test]
+    fn a_collective_of_the_same_name_gives_its_comment_first() {
+        assert_comments(
+            "kind: Agent
+name: m
+---
+kind: SuperAgent
+name: x
+comment: from-s
+agents: [m]
+---
+kind: Agent
+name: b
+---
+kind: Instance
+name: x
+comment: from-i
+base: b
+---
+kind: Agent
+name: x
+comment: from-a
+",
+            &[("x", "from-s")],
+            &[("m", ""), ("x", "from-i")],
         );
     }
 }

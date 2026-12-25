@@ -39,6 +39,11 @@ impl SuperAgent {
         &self.name
     }
 
+    /// The comment written on the collective, empty when there is none.
+    pub fn get_comment(&self) -> &str {
+        &self.comment
+    }
+
     pub fn get_agent_names(&self) -> Vec<String> {
         self.agents.clone()
     }

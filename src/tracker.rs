@@ -455,8 +455,10 @@ impl Tracker {
             .map(|p| p.marked())
     }
 
-    /// The comment on a working agent, if it has one. An Instance and a
-    /// folded collective have none yet, not even their own (#96).
+    /// The comment on a working agent, if it has one: the one written on the
+    /// Agent, SuperAgent or Instance it stands for, from the first document
+    /// that has one. An Instance without one shows its base's; a collective
+    /// never shows a member's. See `docs/design/assembly.md`, Comments.
     pub fn get_agent_comment(&self, agent_name: &str) -> Option<String> {
         let comment = self.working_agents.get(agent_name)?.get_comment();
         (!comment.is_empty()).then(|| comment.to_string())

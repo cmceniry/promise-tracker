@@ -126,6 +126,11 @@ impl Agent {
         self
     }
 
+    pub fn with_comment(mut self, comment: &str) -> Agent {
+        self.comment = comment.to_string();
+        self
+    }
+
     // Does not provide a global_conditions since that could be modified after the fact
 
     pub fn get_name(&self) -> &String {
@@ -254,7 +259,8 @@ impl Agent {
         }) || self.wants.iter().any(|w| w.get_name() == behavior_name)
     }
 
-    /// Take in what `other` promises and wants, but for what is here already.
+    /// Take in what `other` promises and wants, but for what is here already,
+    /// and its comment where this agent has none.
     ///
     /// Returns where each of its promises, then each of its wants, now is in
     /// this agent. What was not here is added at the end, in order.
@@ -274,6 +280,9 @@ impl Agent {
         for w in &other.wants {
             let at = self.wants.iter().position(|own| own == w);
             wants.push(place(&mut self.wants, w, at));
+        }
+        if self.comment.is_empty() {
+            self.comment.clone_from(&other.comment);
         }
         (provides, wants)
     }
