@@ -29,4 +29,5 @@ libc = "0.2"
 [dev-dependencies]
 headless_chrome = "1.0"
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 

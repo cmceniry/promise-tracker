@@ -18,11 +18,13 @@ This is a base API server capability, not a server mode. There is no flag.
 ### `GET /events` (SSE)
 
 - Query params name the follow set: `?file=<path>&file=<path>&dir=<path>`.
-  Paths are relative to `--base-dir`, `/`-separated, with no empty
-  segment, `..`, `.` or dot-name. `PUT` asks more of a name (below). It is
-  decided that the query asks the store's one name rule, of a `file` as a
-  contract path and of a `dir` as a directory path, and is refused when a
-  link is in the way (`contract-store.md`, "Refusals"); #73 builds it.
+  Paths are relative to `--base-dir`. The query asks the store's one name
+  rule (`contract-store.md`, "The name rule"), of a `file` as a contract
+  path and of a `dir` as a directory path; `dir=` alone is the base
+  directory. A path the rule refuses is `400`, with the rule's sentence as
+  plain text. A trailing `/` is refused, so `dir=sub/` is no longer trimmed.
+  It is decided that the query is also refused when a link is in the way
+  (`contract-store.md`, "Refusals"); #74 builds that.
 - The browser opens one shared stream and **reconnects whenever its follow
   set changes**. On every connect/reconnect the browser refetches everything
   it follows (via the existing `GET /contracts/*path`), so the stream never
@@ -46,9 +48,8 @@ This is a base API server capability, not a server mode. There is no flag.
     what the store's walk finds (`contract-store.md`): `.yaml`/`.yml` files
     whose names the name rule accepts, with hidden entries and every link
     passed by. A watch is taken on a real directory only.
-    - *Until #73 and #74 land*, the filters are the startup scan's as it is
-      now: `.yaml`/`.yml`, skip hidden entries, and a symlink is followed if
-      it resolves inside the base dir.
+    - *Until #74 lands*, a symlink is still followed if it resolves inside
+      the base dir, by the scan and by a watch.
 - Watches are **shared and reference-counted** across connected clients and
   dropped when the last subscriber disconnects.
 - The store keeps no path map, and every read looks at the disk
@@ -69,15 +70,15 @@ This is a base API server capability, not a server mode. There is no flag.
     `changed`.
 - `PUT /contracts/*path`, `GET` and the follow query ask one name rule, and
   none goes over or through a link: the rule, the two name modes and what
-  each refusal answers are in `contract-store.md`. `PUT` already does
-  (#72): it refuses a name that is not a contract path (segments separated
-  by `/`, each of `a-z`, `A-Z`, `0-9`, `-`, `_` and `.`, none empty or
-  starting with `.`, the last ending in `.yaml` or `.yml`), and it refuses
-  to write over a link, or under a link or a file.
-  - *Until #73 and #74 land*, what reads the disk asks less: a `.yaml` or
-    `.yml` file that is refused only for a character, a space say, or that
-    is reached through a link inside the base dir, is still listed, served
-    and followed.
+  each refusal answers are in `contract-store.md`. All three ask the rule
+  (#73): segments separated by `/`, each of `a-z`, `A-Z`, `0-9`, `-`, `_`
+  and `.`, none empty or starting with `.`, and for a contract the last
+  ending in `.yaml` or `.yml`. A name on disk is asked it too, so a file or
+  directory it refuses, for a space say, is not listed, served or followed.
+  `PUT` refuses to write over a link, or under a link or a file (#72).
+  - *Until #74 lands*, what reads the disk still follows a link: a contract
+    reached through a link inside the base dir is listed, served and
+    followed.
 
 ## Frontend
 

@@ -10,19 +10,23 @@ use axum::{
     Router,
 };
 use futures_util::StreamExt;
+use promise_tracker::contract_path::{ContractPath, DirPath, NameMode, NotAPath};
 use std::convert::Infallible;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 
 use crate::static_files::serve_static_or_proxy;
-use crate::storage::{DirectoryEntry, EntryType, SaveError, Storage};
+use crate::storage::{DirectoryEntry, EntryType, Refused, Storage};
 use crate::validation::{validate_contract, ReportedProblem};
-use crate::watch::{FollowSet, WatchManager};
+use crate::watch::{BadQuery, FollowSet, WatchManager};
 
 /// Application state containing the storage
 #[derive(Clone)]
 pub struct AppState {
     storage: Arc<tokio::sync::RwLock<Storage>>,
+    /// The storage's name mode, fixed at start: what every path a client
+    /// sends is parsed in.
+    names: NameMode,
     watcher: WatchManager,
     dev_mode: bool,
     dev_server_url: Arc<String>,
@@ -32,10 +36,12 @@ impl AppState {
     /// Must be called inside a Tokio runtime (the watcher spawns a task).
     pub fn new(storage: Storage, dev_mode: bool, dev_server_url: String) -> anyhow::Result<Self> {
         let base_dir = storage.base_dir().to_path_buf();
+        let names = storage.name_mode();
         let storage = Arc::new(tokio::sync::RwLock::new(storage));
         let watcher = WatchManager::new(storage.clone(), base_dir)?;
         Ok(Self {
             storage,
+            names,
             watcher,
             dev_mode,
             dev_server_url: Arc::new(dev_server_url),
@@ -87,6 +93,25 @@ fn response_form(headers: &HeaderMap) -> ResponseForm {
     }
 }
 
+/// The way in a refusal is answered on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Put,
+    Get,
+    Follow,
+}
+
+/// The status a refusal answers with: the one place that decides it
+/// (`docs/design/contract-store.md`, "Refusals"). `GET` answers every refusal
+/// as a path with nothing there.
+fn refused_status(refused: &Refused, way: Way) -> StatusCode {
+    match (refused, way) {
+        (Refused::Disk(_), _) => StatusCode::INTERNAL_SERVER_ERROR,
+        (_, Way::Get) => StatusCode::NOT_FOUND,
+        (_, Way::Put | Way::Follow) => StatusCode::BAD_REQUEST,
+    }
+}
+
 /// The JSON body of a `PUT` error: the sentence the plain body carries, and
 /// for a validation rejection the problems.
 #[derive(Debug, serde::Serialize)]
@@ -123,6 +148,48 @@ fn put_error(
         .header(header::CONTENT_TYPE, content_type)
         .body(Body::from(body))
         .unwrap()
+}
+
+/// What `PUT` answers a refusal: `Cannot save contract: REASON`, or
+/// `Failed to save contract: DETAIL` when the disk failed.
+fn put_refused(form: ResponseForm, refused: &Refused) -> Response {
+    let message = match refused {
+        Refused::Disk(e) => format!("Failed to save contract: {}", e),
+        reason => format!("Cannot save contract: {}", reason),
+    };
+    put_error(form, refused_status(refused, Way::Put), message, None)
+}
+
+/// A `GET` error response, as HTML or plain text.
+fn get_error(wants_html: bool, status: StatusCode, message: String) -> Response {
+    let (content_type, body) = if wants_html {
+        (
+            "text/html; charset=utf-8",
+            render_error_html(status, &message),
+        )
+    } else {
+        ("text/plain", message)
+    };
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(body))
+        .unwrap()
+}
+
+/// What `GET` answers when nothing is at `path`: the plain not-found, which
+/// says no more than the path asked for.
+fn get_nothing_there(wants_html: bool, path: &str) -> Response {
+    let message = format!("Contract not found: {}", path);
+    get_error(wants_html, StatusCode::NOT_FOUND, message)
+}
+
+/// What `GET` answers for a `path` the name rule refuses: the same sentence
+/// as for nothing there, so the server does not describe what it passes by.
+fn get_refused(wants_html: bool, path: &str, reason: NotAPath) -> Response {
+    let message = format!("Contract not found: {}", path);
+    let status = refused_status(&Refused::NotAPath(reason), Way::Get);
+    get_error(wants_html, status, message)
 }
 
 /// Render directory listing as HTML
@@ -363,13 +430,18 @@ async fn static_file_handler(State(state): State<AppState>, uri: Uri) -> Respons
 /// contracts. Each debounced batch of file changes is one event whose data is
 /// `{"added": [...], "changed": [...], "removed": [...]}`.
 async fn follow_events(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
-    let follow = match FollowSet::from_query(query.as_deref().unwrap_or("")) {
+    let follow = match FollowSet::from_query(query.as_deref().unwrap_or(""), state.names) {
         Ok(follow) => follow,
-        Err(msg) => {
+        Err(bad) => {
+            // The reason alone, as plain text.
+            let status = match &bad {
+                BadQuery::Refused(refused) => refused_status(refused, Way::Follow),
+                BadQuery::UnknownParameter(_) => StatusCode::BAD_REQUEST,
+            };
             return Response::builder()
-                .status(StatusCode::BAD_REQUEST)
+                .status(status)
                 .header(header::CONTENT_TYPE, "text/plain")
-                .body(Body::from(msg))
+                .body(Body::from(bad.to_string()))
                 .unwrap();
         }
     };
@@ -391,7 +463,7 @@ async fn list_contracts(State(state): State<AppState>, headers: HeaderMap) -> im
     let storage = state.storage.read().await;
     let wants_html = prefers_html(&headers);
 
-    match storage.list_directory(None) {
+    match storage.list_directory(&DirPath::root()) {
         Ok(entries) => {
             if wants_html {
                 let html = render_directory_html(&entries, None);
@@ -429,34 +501,44 @@ async fn list_contracts(State(state): State<AppState>, headers: HeaderMap) -> im
 }
 
 /// GET /contracts/{contract_id} - Get a specific contract or list directory
+///
+/// The path arrives decoded once, by the `Path` extractor, and is asked the
+/// name rule as a directory path: the name alone cannot say whether it is a
+/// directory or a contract. A file is served only when the path is a contract
+/// path too.
 async fn get_contract(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // URL decode the contract_id (axum Path doesn't decode automatically)
-    let contract_id = urlencoding::decode(&contract_id)
-        .map(|decoded| decoded.to_string())
-        .unwrap_or(contract_id);
+    let wants_html = prefers_html(&headers);
+
+    let dir = match DirPath::parse(&contract_id, state.names) {
+        Ok(dir) => dir,
+        Err(reason) => return get_refused(wants_html, &contract_id, reason),
+    };
+    let contract = dir.as_contract().ok();
 
     // The path map follows the disk only while a watch covers the file, so a
     // contract created at any other time is listed but not yet in the map.
-    let adoptable = {
-        let storage = state.storage.read().await;
-        !storage.knows_contract(&contract_id) && storage.is_scannable_contract(&contract_id)
-    };
-    if adoptable {
-        state.storage.write().await.adopt_contract(&contract_id);
+    if let Some(contract) = &contract {
+        let adoptable = {
+            let storage = state.storage.read().await;
+            !storage.knows_contract(contract) && storage.is_scannable_contract(contract)
+        };
+        if adoptable {
+            state.storage.write().await.adopt_contract(contract);
+        }
     }
 
     let storage = state.storage.read().await;
-    let wants_html = prefers_html(&headers);
 
     // First, check if it's a directory
-    if let Ok(entries) = storage.list_directory(Some(&contract_id)) {
+    if let Ok(entries) = storage.list_directory(&dir) {
         // It's a directory, return the listing
         if wants_html {
-            let html = render_directory_html(&entries, Some(&contract_id));
+            let current_path = (!dir.is_root()).then(|| dir.as_str());
+            let html = render_directory_html(&entries, current_path);
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -472,10 +554,13 @@ async fn get_contract(
     }
 
     // Otherwise, try to load it as a contract file
-    match storage.load_contract(&contract_id) {
+    let Some(contract) = contract else {
+        return get_nothing_there(wants_html, &contract_id);
+    };
+    match storage.load_contract(&contract) {
         Ok(content) => {
             if wants_html {
-                let html = render_contract_html(&contract_id, &content);
+                let html = render_contract_html(contract.as_str(), &content);
                 Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -489,38 +574,21 @@ async fn get_contract(
                     .unwrap()
             }
         }
-        Err(e) => {
-            let error_msg = format!("Contract not found: {}", e);
-            if wants_html {
-                let html = render_error_html(StatusCode::NOT_FOUND, &error_msg);
-                Response::builder()
-                    .status(StatusCode::NOT_FOUND)
-                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                    .body(Body::from(html))
-                    .unwrap()
-            } else {
-                Response::builder()
-                    .status(StatusCode::NOT_FOUND)
-                    .header(header::CONTENT_TYPE, "text/plain")
-                    .body(Body::from(error_msg))
-                    .unwrap()
-            }
-        }
+        // Not in the map, or not read: either way it is not served.
+        Err(_) => get_nothing_there(wants_html, &contract_id),
     }
 }
 
 /// PUT /contracts/{contract_id} - Create or update a contract
+///
+/// The text is looked at first, then the name: the path arrives decoded
+/// once, by the `Path` extractor, and is asked the name rule.
 async fn put_contract(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    // URL decode the contract_id (axum Path doesn't decode automatically)
-    let contract_id = urlencoding::decode(&contract_id)
-        .map(|decoded| decoded.to_string())
-        .unwrap_or(contract_id);
-
     let form = response_form(&headers);
 
     // Parse the request body as string
@@ -535,9 +603,14 @@ async fn put_contract(
     // Validate the contract
     match validate_contract(&content) {
         Ok(_) => {
+            let contract = match ContractPath::parse(&contract_id, state.names) {
+                Ok(contract) => contract,
+                Err(reason) => return put_refused(form, &Refused::NotAPath(reason)),
+            };
+
             // Save the contract
             let mut storage = state.storage.write().await;
-            match storage.save_contract(&contract_id, &content) {
+            match storage.save_contract(&contract, &content) {
                 Ok(_) => {
                     // A success is plain text unless HTML is asked for,
                     // whatever else Accept names.
@@ -556,14 +629,7 @@ async fn put_contract(
                             .unwrap()
                     }
                 }
-                Err(SaveError::Refused(reason)) => {
-                    let error_msg = format!("Cannot save contract: {}", reason);
-                    put_error(form, StatusCode::BAD_REQUEST, error_msg, None)
-                }
-                Err(SaveError::Disk(e)) => {
-                    let error_msg = format!("Failed to save contract: {}", e);
-                    put_error(form, StatusCode::INTERNAL_SERVER_ERROR, error_msg, None)
-                }
+                Err(refused) => put_refused(form, &refused),
             }
         }
         Err(rejection) => {
@@ -872,40 +938,215 @@ mod tests {
         assert_eq!(state.storage.read().await.list_contracts(), known);
     }
 
+    /// The cases are the rule's own (`contract_path.rs`); this one shows that
+    /// `PUT` asks it.
     #[tokio::test]
     async fn put_refuses_a_name_that_is_not_a_contract_path() {
         let dir = BaseDir::new("names");
         let state = state(&dir);
-        for path in ["notes", "new/notes.txt", "a.YAML", "yaml"] {
-            let reason = format!("'{}' does not end in .yaml or .yml", path);
-            assert_refused(&state, path, &reason).await;
-        }
-        for path in ["new//b.yaml", "/b.yaml", "new/b.yaml/"] {
-            let reason = format!("'{}' has an empty path segment", path);
-            assert_refused(&state, path, &reason).await;
-        }
-        for (path, segment) in [
-            (".yaml", ".yaml"),
-            ("new/.b.yaml", ".b.yaml"),
-            (".new/b.yaml", ".new"),
-            ("new/./b.yaml", "."),
-            ("new/../b.yaml", ".."),
-        ] {
-            let reason = format!("'{}' starts with '.'", segment);
-            assert_refused(&state, path, &reason).await;
-        }
-        for (path, c) in [
-            ("new/a b.yaml", ' '),
-            ("n\u{e9}w/b.yaml", '\u{e9}'),
-            ("new\\b.yaml", '\\'),
-        ] {
-            let reason = format!(
-                "{:?} is not allowed in a contract path, only a-z, A-Z, 0-9, '-', '_' and '.'",
-                c
-            );
-            assert_refused(&state, path, &reason).await;
-        }
+        let reason = "' ' is not allowed in a contract path, only a-z, A-Z, 0-9, '-', '_' and '.'";
+        assert_refused(&state, "new/a b.yaml", reason).await;
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    /// What `GET /contracts/{path}` answers from a server already running.
+    async fn get_from(
+        state: &AppState,
+        path: &str,
+        headers: HeaderMap,
+    ) -> (StatusCode, String, String) {
+        let response = get_contract(State(state.clone()), Path(path.to_string()), headers)
+            .await
+            .into_response();
+        parts(response).await
+    }
+
+    /// `GET` answers that nothing is at `path`, in both of its forms.
+    async fn assert_nothing_there(state: &AppState, path: &str) {
+        let sentence = format!("Contract not found: {}", path);
+
+        let (status, content_type, body) = get_from(state, path, HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{}: {}", path, body);
+        assert_eq!(content_type, "text/plain");
+        assert_eq!(body, sentence);
+
+        let (status, content_type, body) = get_from(state, path, accept("text/html")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(content_type, "text/html; charset=utf-8");
+        assert_eq!(body, render_error_html(StatusCode::NOT_FOUND, &sentence));
+    }
+
+    #[tokio::test]
+    async fn get_serves_a_contract_and_lists_a_directory() {
+        let dir = BaseDir::new("get");
+        std::fs::create_dir(dir.0.join("sub")).unwrap();
+        std::fs::write(dir.0.join("sub/a.yaml"), READABLE).unwrap();
+        std::fs::write(dir.0.join("sub/notes.txt"), "x").unwrap();
+        let state = state(&dir);
+
+        let (status, content_type, body) = get_from(&state, "sub/a.yaml", HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK, "{}", body);
+        assert_eq!(content_type, "application/x-yaml");
+        assert_eq!(body.as_bytes(), READABLE);
+
+        let (status, content_type, body) = get_from(&state, "sub", HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK, "{}", body);
+        assert_eq!(content_type, "application/json");
+        assert_eq!(body, r#"[{"name":"a.yaml","type":"contract"}]"#);
+
+        // Made while nothing watched: served all the same.
+        std::fs::write(dir.0.join("late.yaml"), READABLE).unwrap();
+        let (status, _, body) = get_from(&state, "late.yaml", HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK, "{}", body);
+
+        // A contract path with nothing there, and a file that is not a
+        // contract, get the plain not-found.
+        assert_nothing_there(&state, "sub/b.yaml").await;
+        assert_nothing_there(&state, "sub/notes.txt").await;
+    }
+
+    #[tokio::test]
+    async fn get_of_a_hidden_directory_answers_as_for_one_that_is_not_there() {
+        let dir = BaseDir::new("get-hidden");
+        std::fs::create_dir_all(dir.0.join(".git/refs")).unwrap();
+        std::fs::write(dir.0.join(".git/a.yaml"), READABLE).unwrap();
+        std::fs::create_dir(dir.0.join("sub")).unwrap();
+        let state = state(&dir);
+
+        // The two answers differ only in the path each was asked for.
+        for form in [HeaderMap::new(), accept("text/html"), accept("application/json")] {
+            let hidden = get_from(&state, ".git", form.clone()).await;
+            let missing = get_from(&state, "nope", form).await;
+            assert_eq!(hidden.0, StatusCode::NOT_FOUND);
+            assert_eq!((hidden.0, &hidden.1), (missing.0, &missing.1));
+            assert_eq!(hidden.2.replace(".git", "nope"), missing.2);
+        }
+        for path in [".git", ".git/refs", ".git/a.yaml", "sub/..", "nope", "nope/a.yaml"] {
+            assert_nothing_there(&state, path).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn get_does_not_serve_a_file_under_a_name_the_rule_refuses() {
+        let dir = BaseDir::new("get-refused");
+        std::fs::write(dir.0.join("a b.yaml"), READABLE).unwrap();
+        std::fs::create_dir(dir.0.join("my docs")).unwrap();
+        std::fs::write(dir.0.join("my docs/a.yaml"), READABLE).unwrap();
+        let state = state(&dir);
+
+        for path in ["a b.yaml", "my docs", "my docs/a.yaml"] {
+            assert_nothing_there(&state, path).await;
+        }
+        let listing = list_contracts(State(state.clone()), HeaderMap::new()).await;
+        let (status, _, body) = parts(listing.into_response()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "[]");
+    }
+
+    #[tokio::test]
+    async fn get_answers_not_found_for_a_contract_it_cannot_read() {
+        let dir = BaseDir::new("get-unreadable");
+        std::fs::write(dir.0.join("a.yaml"), [0xff, 0xfe]).unwrap();
+        std::fs::create_dir(dir.0.join("gone")).unwrap();
+        std::fs::write(dir.0.join("gone/b.yaml"), READABLE).unwrap();
+        let state = state(&dir);
+
+        // Both are in the map. One is not text, and the other's directory
+        // has become a file.
+        std::fs::remove_dir_all(dir.0.join("gone")).unwrap();
+        std::fs::write(dir.0.join("gone"), "a file").unwrap();
+        for path in ["a.yaml", "gone/b.yaml"] {
+            assert_nothing_there(&state, path).await;
+        }
+    }
+
+    /// The handlers above are called with the path already taken out of the
+    /// URL. This one goes through the router, which decodes it, to show that
+    /// nothing decodes it a second time.
+    #[tokio::test]
+    async fn a_path_is_decoded_once() {
+        use axum::http::{Method, Request};
+        use tower::ServiceExt;
+
+        let dir = BaseDir::new("decoded-once");
+        std::fs::write(dir.0.join("a-b.yaml"), READABLE).unwrap();
+        let state = state(&dir);
+        let ask = |method: Method, uri: &str, body: &'static [u8]| {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::from(body))
+                .unwrap();
+            let router = create_router(state.clone());
+            async move { parts(router.oneshot(request).await.unwrap()).await }
+        };
+
+        // `%2D` is `-`: decoded once it names the file, in a directory too.
+        let (status, _, body) = ask(Method::GET, "/contracts/a%2Db.yaml", b"").await;
+        assert_eq!(status, StatusCode::OK, "{}", body);
+        let (status, _, body) = ask(Method::PUT, "/contracts/new%2Fc%2Dd.yaml", READABLE).await;
+        assert_eq!(status, StatusCode::OK, "{}", body);
+        assert_eq!(std::fs::read(dir.0.join("new/c-d.yaml")).unwrap(), READABLE);
+
+        // `%252D` is `%2D` once decoded, and `%` is outside the rule. Decoded
+        // twice it would be `a-b.yaml`.
+        let (status, content_type, body) =
+            ask(Method::PUT, "/contracts/a%252Db.yaml", b"kind: Agent\nname: b\n").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(content_type, "text/plain");
+        assert_eq!(
+            body,
+            "Cannot save contract: '%' is not allowed in a contract path, only a-z, A-Z, 0-9, '-', '_' and '.'"
+        );
+        assert_eq!(std::fs::read(dir.0.join("a-b.yaml")).unwrap(), READABLE);
+        assert!(!dir.0.join("a%2Db.yaml").exists());
+
+        let (status, _, body) = ask(Method::GET, "/contracts/a%252Db.yaml", b"").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "Contract not found: a%2Db.yaml");
+        let (status, _, body) = ask(Method::GET, "/contracts/new%252Fc-d.yaml", b"").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "Contract not found: new%2Fc-d.yaml");
+    }
+
+    #[tokio::test]
+    async fn the_follow_query_is_refused_with_the_reason_alone() {
+        let dir = BaseDir::new("follow-query");
+        let state = state(&dir);
+        for (query, reason) in [
+            ("dir=sub/", "'sub/' has an empty path segment"),
+            ("file=.a.yaml", "'.a.yaml' starts with '.'"),
+            ("other=x", "Unknown parameter: 'other'"),
+        ] {
+            let response =
+                follow_events(State(state.clone()), RawQuery(Some(query.to_string()))).await;
+            let (status, content_type, body) = parts(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{}", query);
+            assert_eq!(content_type, "text/plain");
+            assert_eq!(body, reason);
+        }
+    }
+
+    #[test]
+    fn a_refusal_has_one_status_for_each_way_in() {
+        let refusals = [
+            Refused::NotAPath(NotAPath::Hidden(".git".to_string())),
+            Refused::Link("in.yaml".to_string()),
+            Refused::NotADirectory("a.yaml".to_string()),
+        ];
+        for refused in &refusals {
+            assert_eq!(refused_status(refused, Way::Put), StatusCode::BAD_REQUEST);
+            assert_eq!(refused_status(refused, Way::Get), StatusCode::NOT_FOUND);
+        }
+        // The follow query is refused for a name, and nothing else so far.
+        assert_eq!(
+            refused_status(&refusals[0], Way::Follow),
+            StatusCode::BAD_REQUEST
+        );
+        let disk = Refused::Disk(anyhow::anyhow!("disk full"));
+        for way in [Way::Put, Way::Follow, Way::Get] {
+            assert_eq!(refused_status(&disk, way), StatusCode::INTERNAL_SERVER_ERROR);
+        }
     }
 
     #[tokio::test]
@@ -974,7 +1215,9 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{}: {}", path, body);
             assert_eq!(std::fs::read(dir.0.join(path)).unwrap(), READABLE);
         }
-        assert_eq!(state.storage.read().await.list_contracts(), names);
+        let known = state.storage.read().await.list_contracts();
+        let known: Vec<&str> = known.iter().map(|path| path.as_str()).collect();
+        assert_eq!(known, names);
     }
 
     #[tokio::test]

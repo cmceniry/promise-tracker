@@ -1,6 +1,7 @@
 mod assembly;
 pub mod components;
 pub mod contract;
+pub mod contract_path;
 pub mod diagram;
 pub mod display;
 pub mod fold;

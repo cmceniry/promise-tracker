@@ -1,7 +1,7 @@
 # The contract store
 
-**Status**: Decided (issue #71). #72 is built; #73 to #77 and #80 build the
-rest
+**Status**: Decided (issue #71). #72 and #73 are built; #74 to #77 and #80
+build the rest
 **Date**: 2026-12-25 (the owner's decisions are of 2026-12-05)
 
 ## Goal
@@ -22,7 +22,7 @@ small interface, not only the fixes.
 ## Why
 
 This is the code as it stood when the decisions were made (5713ba8). Each
-part below changes its share of it; only #72 has landed.
+part below changes its share of it; #72 and #73 have landed.
 
 What counted as a contract path, and how a directory was walked, was decided
 where each caller stood. Nine ways in (the startup scan, the listing's
@@ -33,7 +33,7 @@ What followed from it:
 
 - `PUT` saved under any name that was not hidden, and wrote through whatever
   was already at the path (#72, since fixed).
-- `GET` of a hidden directory listed it.
+- `GET` of a hidden directory listed it (#73, since fixed).
 - The CLI read contracts out of dot-directories the server would never
   serve, and walked a link that loops until the operating system refused.
 - The editor would not save `controller-manager.yaml` under its own name,
@@ -87,7 +87,8 @@ listing shows can be fetched, saved and followed under the same name, and
 there is one answer to "is this a contract path".
 
 **It arrives decoded once.** A handler decodes the URL and hands the string
-to the rule. The listing's second decoding goes (#73).
+to the rule. #73 took out the listing's second decoding, and the handlers'
+own as well: axum's `Path` had decoded the string before they did.
 
 ### In code
 
@@ -408,14 +409,21 @@ reason, beside the contract paths, and the caller says it:
 |---|---|
 | #71 | these decisions |
 | #72 | `PUT` refuses what is not a contract name, and never writes through a link (built first, in `api/src/storage.rs`, for `PUT` alone) |
-| #73 | the rule in the core, with the table as its test; every way in asks it; names on disk are asked too |
+| #73 | the rule in the core, with the table as its test; every way in asks it; names on disk are asked too (built, with one mode) |
 | #74 | the crate and the one walk; no link is followed; the CLI uses it |
 | #80 | the name mode, the guard, `--lowercase-names`, `GET /store` |
 | #75 | the map goes; the watcher remembers what it watches; `added` for a new file |
 | #76 | the editor asks the rule, in the server's mode |
 | #77 | one refusal type and one place for statuses; the docs and AGENTS.md describe the store |
 
-#73 takes the rule with one mode, as written; #80 adds lowercase and its
-refusal. Until a part lands, the code is as the part's issue describes it,
-and `follow-server-files.md` says which of its lines still describe the old
-way.
+#73 is built with one mode, as written: `NameMode` has that one case and
+`NotAPath` the first four. #80 adds lowercase and its refusal. #73 also gave
+the server `Refused`, with the cases there are so far, and the one function
+that gives a refusal its status (`api/src/server.rs`); #77 finishes both. The
+startup scan and the watcher say the names they pass by. Until #74, the CLI
+passes a refused file by without a word and still walks into a directory
+whatever its name, a dot-directory included; and a link is still followed
+when reading.
+
+Until a part lands, the code is as the part's issue describes it, and
+`follow-server-files.md` says which of its lines still describe the old way.

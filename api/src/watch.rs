@@ -10,8 +10,10 @@
 use futures_util::Stream;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{new_debouncer, DebounceEventResult, Debouncer, RecommendedCache};
+use promise_tracker::contract_path::{ContractPath, DirPath, NameMode};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,70 +22,69 @@ use std::time::Duration;
 use tokio::sync::{mpsc, RwLock};
 use tracing::warn;
 
-use crate::storage::{self, Storage};
+use crate::storage::{self, Refused, Storage};
 
 /// How long the debouncer waits for a burst of events (an editor's
 /// temp-file-and-rename save, a `git checkout`) to settle.
 const DEBOUNCE: Duration = Duration::from_millis(200);
 
-/// What one client follows: single contract files and whole directories, as
-/// `/`-separated paths relative to the base directory. The empty directory
-/// path is the base directory itself.
+/// What one client follows: single contract files and whole directories,
+/// each a path the name rule accepts. The empty directory path is the base
+/// directory itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FollowSet {
-    pub files: BTreeSet<String>,
-    pub dirs: BTreeSet<String>,
+    pub files: BTreeSet<ContractPath>,
+    pub dirs: BTreeSet<DirPath>,
+}
+
+/// Why a follow query was not taken. Its `Display` is what the client is
+/// answered.
+#[derive(Debug)]
+pub enum BadQuery {
+    /// A `file` or `dir` was refused.
+    Refused(Refused),
+    /// A key that is neither `file` nor `dir`. Holds the key.
+    UnknownParameter(String),
+}
+
+impl fmt::Display for BadQuery {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            BadQuery::Refused(refused) => write!(f, "{}", refused),
+            BadQuery::UnknownParameter(key) => write!(f, "Unknown parameter: '{}'", key),
+        }
+    }
 }
 
 impl FollowSet {
     /// Parse `file=<path>&dir=<path>` from a raw query string. Both keys may
     /// repeat; unknown keys are an error so a typo is not silently ignored.
-    pub fn from_query(query: &str) -> Result<Self, String> {
+    ///
+    /// Each `file` is asked the name rule as a contract path and each `dir`
+    /// as a directory path, so `dir=` alone is the base directory and a
+    /// trailing `/` is refused.
+    pub fn from_query(query: &str, mode: NameMode) -> Result<Self, BadQuery> {
+        let refused = |reason| BadQuery::Refused(Refused::NotAPath(reason));
         let mut follow = FollowSet::default();
         for (key, value) in form_urlencoded::parse(query.as_bytes()) {
             match key.as_ref() {
                 "file" => {
-                    validate_follow_path(&value)?;
-                    if !storage::is_contract_file(Path::new(value.as_ref())) {
-                        return Err(format!("Not a contract file (.yaml/.yml): '{}'", value));
-                    }
-                    follow.files.insert(value.into_owned());
+                    let file = ContractPath::parse(&value, mode).map_err(refused)?;
+                    follow.files.insert(file);
                 }
                 "dir" => {
-                    let dir = value.trim_end_matches('/');
-                    if !dir.is_empty() {
-                        validate_follow_path(dir)?;
-                    }
-                    follow.dirs.insert(dir.to_string());
+                    let dir = DirPath::parse(&value, mode).map_err(refused)?;
+                    follow.dirs.insert(dir);
                 }
-                other => return Err(format!("Unknown parameter: '{}'", other)),
+                other => return Err(BadQuery::UnknownParameter(other.to_string())),
             }
         }
         Ok(follow)
     }
 
-    fn under_dir(&self, path: &str) -> bool {
-        self.dirs.iter().any(|dir| {
-            dir.is_empty()
-                || path
-                    .strip_prefix(dir.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
+    fn contains(&self, path: &ContractPath) -> bool {
+        self.files.contains(path) || self.dirs.iter().any(|dir| dir.is_above(path))
     }
-
-    fn contains(&self, path: &str) -> bool {
-        self.files.contains(path) || self.under_dir(path)
-    }
-}
-
-/// The rules of `validate_contract_path`, plus no empty segments, since the
-/// follow set is matched against path-map keys as plain strings. `PUT` asks
-/// more of a name.
-fn validate_follow_path(path: &str) -> Result<(), String> {
-    if path.split('/').any(str::is_empty) {
-        return Err(format!("Empty path segment in '{}'", path));
-    }
-    storage::validate_contract_path(path).map_err(|e| e.to_string())
 }
 
 /// One debounced batch of changes, as sent in an SSE `data:` line.
@@ -111,7 +112,7 @@ struct Observed {
 /// One watched directory. It may be reached under several relative names
 /// (a symlinked directory and its target), each with its own counts.
 struct Root {
-    names: HashMap<String, Counts>,
+    names: HashMap<DirPath, Counts>,
     /// The mode the OS watch is currently registered with.
     mode: RecursiveMode,
 }
@@ -133,7 +134,7 @@ impl Root {
 }
 
 /// A watch one subscriber holds: canonical directory, relative name, recursive.
-type Hold = (PathBuf, String, bool);
+type Hold = (PathBuf, DirPath, bool);
 
 struct Subscriber {
     follow: FollowSet,
@@ -237,13 +238,13 @@ impl WatchManager {
         let wanted = follow
             .files
             .iter()
-            .map(|file| (file.rsplit_once('/').map_or("", |(dir, _)| dir), false))
-            .chain(follow.dirs.iter().map(|dir| (dir.as_str(), true)));
+            .map(|file| (file.dir(), false))
+            .chain(follow.dirs.iter().map(|dir| (dir.clone(), true)));
 
         let mut holds = Vec::new();
         for (name, recursive) in wanted {
-            if let Some(canonical) = self.shared.acquire(&mut inner, name, recursive) {
-                holds.push((canonical, name.to_string(), recursive));
+            if let Some(canonical) = self.shared.acquire(&mut inner, &name, recursive) {
+                holds.push((canonical, name, recursive));
             }
         }
 
@@ -294,9 +295,9 @@ impl Shared {
         }
     }
 
-    /// Take one reference on the watch for directory `name` (relative).
-    fn acquire(&self, inner: &mut Inner, name: &str, recursive: bool) -> Option<PathBuf> {
-        let path = self.base_dir.join(name);
+    /// Take one reference on the watch for directory `name`.
+    fn acquire(&self, inner: &mut Inner, name: &DirPath, recursive: bool) -> Option<PathBuf> {
+        let path = self.base_dir.join(name.as_str());
         let Some(canonical) = storage::resolve_within(&path, &self.base_dir) else {
             warn!("Not watching {:?}: missing or outside the base directory", path);
             return None;
@@ -314,7 +315,7 @@ impl Shared {
             names: HashMap::new(),
             mode: RecursiveMode::NonRecursive,
         });
-        let counts = root.names.entry(name.to_string()).or_default();
+        let counts = root.names.entry(name.clone()).or_default();
         if recursive {
             counts.recursive += 1;
         } else {
@@ -429,14 +430,14 @@ impl Shared {
                     let root_gone = depth == 0 && !canonical.exists();
                     for (name, counts) in &root.names {
                         if root_gone {
-                            *candidates.entry(name.clone()).or_default() = true;
+                            *candidates.entry(name.to_string()).or_default() = true;
                             continue;
                         }
                         let recursive = counts.recursive > 0;
                         if depth == 0 || (!recursive && depth != 1) {
                             continue;
                         }
-                        let relative = if name.is_empty() {
+                        let relative = if name.is_root() {
                             rest.clone()
                         } else {
                             format!("{}/{}", name, rest)
@@ -459,7 +460,7 @@ impl Shared {
 
         let observed = {
             let mut storage = self.storage.write().await;
-            let mut observed: BTreeMap<String, Observed> = BTreeMap::new();
+            let mut observed: BTreeMap<ContractPath, Observed> = BTreeMap::new();
             for (relative, recursive) in &candidates {
                 for (path, seen) in observe(&mut storage, relative, *recursive) {
                     // A path seen twice in one batch (via its directory and
@@ -507,23 +508,37 @@ fn relative_str(path: &Path) -> Option<String> {
 /// Bring the path map in line with what is on disk at `relative`, and report
 /// the contract paths affected. A directory under a recursive watch is
 /// rescanned when present (new contracts) or swept from the map when gone.
-fn observe(storage: &mut Storage, relative: &str, recursive: bool) -> Vec<(String, Observed)> {
-    if storage::has_hidden_segment(relative) {
-        return Vec::new();
-    }
+///
+/// `relative` is what the watcher saw, so it is asked the name rule first. A
+/// name it refuses is passed by, with a warning when the scan would have
+/// given one and it is there.
+fn observe(
+    storage: &mut Storage,
+    relative: &str,
+    recursive: bool,
+) -> Vec<(ContractPath, Observed)> {
+    let dir = match DirPath::parse(relative, storage.name_mode()) {
+        Ok(dir) => dir,
+        Err(reason) => {
+            if storage::is_said(&reason, relative, &storage.base_dir().join(relative)) {
+                warn!("Passing by '{}': {}", relative, reason);
+            }
+            return Vec::new();
+        }
+    };
 
-    if storage::is_contract_file(Path::new(relative)) {
-        let was_known = storage.knows_contract(relative);
-        let exists = storage.contract_exists(relative);
+    if let Ok(file) = dir.as_contract() {
+        let was_known = storage.knows_contract(&file);
+        let exists = storage.contract_exists(&file);
         if exists && !was_known {
-            storage.register_contract(relative);
+            storage.register_contract(&file);
         } else if !exists && was_known {
-            storage.forget_contract(relative);
+            storage.forget_contract(&file);
         }
         if !exists && !was_known {
             return Vec::new();
         }
-        return vec![(relative.to_string(), Observed { exists, was_known })];
+        return vec![(file, Observed { exists, was_known })];
     }
 
     if !recursive {
@@ -532,13 +547,13 @@ fn observe(storage: &mut Storage, relative: &str, recursive: bool) -> Vec<(Strin
 
     if storage.base_dir().join(relative).is_dir() {
         storage
-            .scan_new_under(relative)
+            .scan_new_under(&dir)
             .into_iter()
             .map(|path| (path, Observed { exists: true, was_known: false }))
             .collect()
     } else {
         storage
-            .forget_contracts_under(relative)
+            .forget_contracts_under(&dir)
             .into_iter()
             .map(|path| (path, Observed { exists: false, was_known: true }))
             .collect()
@@ -546,7 +561,7 @@ fn observe(storage: &mut Storage, relative: &str, recursive: bool) -> Vec<(Strin
 }
 
 /// The part of a batch one subscriber follows.
-fn classify(follow: &FollowSet, observed: &BTreeMap<String, Observed>) -> ChangeBatch {
+fn classify(follow: &FollowSet, observed: &BTreeMap<ContractPath, Observed>) -> ChangeBatch {
     let mut batch = ChangeBatch::default();
     for (path, seen) in observed {
         if !follow.contains(path) {
@@ -554,18 +569,18 @@ fn classify(follow: &FollowSet, observed: &BTreeMap<String, Observed>) -> Change
         }
         match (seen.exists, seen.was_known) {
             (true, true) => {
-                batch.changed.insert(path.clone());
+                batch.changed.insert(path.to_string());
             }
             // A directly followed file coming back is a change to it; only a
             // followed directory gains new files.
             (true, false) if follow.files.contains(path) => {
-                batch.changed.insert(path.clone());
+                batch.changed.insert(path.to_string());
             }
             (true, false) => {
-                batch.added.insert(path.clone());
+                batch.added.insert(path.to_string());
             }
             (false, true) => {
-                batch.removed.insert(path.clone());
+                batch.removed.insert(path.to_string());
             }
             (false, false) => {}
         }
@@ -641,7 +656,7 @@ mod tests {
         async fn subscribe(&self, query: &str) -> Subscription {
             let sub = self
                 .manager
-                .subscribe(FollowSet::from_query(query).expect("query"))
+                .subscribe(FollowSet::from_query(query, NameMode::AsWritten).expect("query"))
                 .await;
             // Let the native watcher settle so setup writes are not reported
             // and the first test write is.
@@ -690,31 +705,68 @@ mod tests {
         paths.iter().map(|p| p.to_string()).collect()
     }
 
+    /// Whether the path map has `path` and its file can be read.
+    fn loads(storage: &Storage, path: &str) -> bool {
+        let path = ContractPath::parse(path, NameMode::AsWritten).expect("a contract path");
+        storage.load_contract(&path).is_ok()
+    }
+
+    /// The path map's contracts, sorted.
+    fn known(storage: &Storage) -> Vec<String> {
+        let contracts = storage.list_contracts();
+        contracts.iter().map(|path| path.to_string()).collect()
+    }
+
+    /// The cases are the rule's own (`contract_path.rs`); the refused ones
+    /// here show that the query asks it, of a `file` and of a `dir`.
     #[test]
     fn follow_query_parses_repeats_and_rejects_bad_paths() {
-        let follow = FollowSet::from_query("file=a.yaml&file=sub%2Fb.yml&dir=sub/&dir=x").unwrap();
-        assert_eq!(follow.files, set(&["a.yaml", "sub/b.yml"]));
-        assert_eq!(follow.dirs, set(&["sub", "x"]));
+        let query = |query| FollowSet::from_query(query, NameMode::AsWritten);
+        let texts = |follow: &FollowSet| -> (BTreeSet<String>, BTreeSet<String>) {
+            (
+                follow.files.iter().map(|file| file.to_string()).collect(),
+                follow.dirs.iter().map(|dir| dir.to_string()).collect(),
+            )
+        };
 
-        assert_eq!(FollowSet::from_query("dir=").unwrap().dirs, set(&[""]));
-        assert_eq!(FollowSet::from_query("").unwrap(), FollowSet::default());
+        let follow = query("file=a.yaml&file=sub%2Fb.yml&dir=sub&dir=x&dir=a.yaml").unwrap();
+        assert_eq!(
+            texts(&follow),
+            (set(&["a.yaml", "sub/b.yml"]), set(&["a.yaml", "sub", "x"]))
+        );
 
-        for bad in [
-            "file=../x.yaml",
-            "file=a/../x.yaml",
-            "file=./x.yaml",
-            "file=.hidden.yaml",
-            "file=.git/x.yaml",
-            "file=/etc/x.yaml",
-            "file=a//x.yaml",
-            "file=notes.txt",
-            "dir=..",
-            "dir=.git",
-            "dir=/abs",
-            "other=x",
+        // `dir=` alone is the base directory.
+        assert_eq!(texts(&query("dir=").unwrap()), (set(&[]), set(&[""])));
+        assert_eq!(query("").unwrap(), FollowSet::default());
+
+        for (bad, reason) in [
+            ("file=notes.txt", "'notes.txt' does not end in .yaml or .yml"),
+            // A trailing `/` is an empty segment.
+            ("dir=sub/", "'sub/' has an empty path segment"),
+            ("other=x", "Unknown parameter: 'other'"),
         ] {
-            assert!(FollowSet::from_query(bad).is_err(), "accepted {}", bad);
+            assert_eq!(query(bad).unwrap_err().to_string(), reason, "{}", bad);
         }
+    }
+
+    /// What the watcher saw is asked the rule before anything is done with it.
+    #[test]
+    fn a_name_the_rule_refuses_is_passed_by_when_it_is_seen() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut storage = Storage::new(dir.path()).expect("storage");
+        for file in ["a b.yaml", "my docs/in.yaml", ".git/in.yaml", "sub/ok.yaml"] {
+            write(&dir.path().join(file), "kind: Agent\nname: a\n");
+        }
+
+        for seen in ["a b.yaml", "my docs", "my docs/in.yaml", ".git", ".git/in.yaml"] {
+            assert!(observe(&mut storage, seen, true).is_empty(), "{}", seen);
+        }
+        assert!(known(&storage).is_empty());
+
+        let observed = observe(&mut storage, "sub", true);
+        let paths: Vec<&str> = observed.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, vec!["sub/ok.yaml"]);
+        assert_eq!(known(&storage), vec!["sub/ok.yaml"]);
     }
 
     #[tokio::test]
@@ -750,8 +802,8 @@ mod tests {
         // New files are in the path map, so GET would serve them.
         {
             let storage = fx.storage.read().await;
-            assert!(storage.load_contract("sub/two.yaml").is_ok());
-            assert!(storage.load_contract("sub/deep/three.yml").is_ok());
+            assert!(loads(&storage, "sub/two.yaml"));
+            assert!(loads(&storage, "sub/deep/three.yml"));
         }
         drain(&mut sub).await;
 
@@ -762,7 +814,7 @@ mod tests {
         std::fs::remove_file(fx.path("sub/one.yaml")).unwrap();
         let got = until(&mut sub, |b| b.removed.contains("sub/one.yaml")).await;
         assert!(got.added.is_empty(), "{:?}", got);
-        assert!(fx.storage.read().await.load_contract("sub/one.yaml").is_err());
+        assert!(!loads(&*fx.storage.read().await, "sub/one.yaml"));
         drain(&mut sub).await;
 
         // Removing a whole directory removes everything under it.
@@ -788,7 +840,7 @@ mod tests {
         write(&fx.path("kube.yaml"), "kind: Agent\nname: back\n");
         let got = until(&mut sub, |b| b.changed.contains("kube.yaml")).await;
         assert!(got.added.is_empty(), "{:?}", got);
-        assert!(fx.storage.read().await.load_contract("kube.yaml").is_ok());
+        assert!(loads(&*fx.storage.read().await, "kube.yaml"));
     }
 
     #[tokio::test]
@@ -850,7 +902,7 @@ mod tests {
         assert_eq!(got.removed, set(&["sub/deep/two.yaml", "sub/one.yaml"]));
         assert!(got.added.is_empty() && got.changed.is_empty(), "{:?}", got);
         assert_eq!(
-            fx.storage.read().await.list_contracts(),
+            known(&*fx.storage.read().await),
             vec!["other.yaml".to_string()]
         );
     }
@@ -877,11 +929,11 @@ mod tests {
         write(&fx.path("lone.yaml"), "kind: Agent\nname: lone\n");
         std::fs::remove_file(fx.path("sub/old.yaml")).unwrap();
         std::fs::remove_file(fx.path("gone.yaml")).unwrap();
-        assert!(fx.storage.read().await.load_contract("sub/new.yaml").is_err());
+        assert!(!loads(&*fx.storage.read().await, "sub/new.yaml"));
 
         let mut sub = fx.subscribe("dir=sub&file=lone.yaml&file=gone.yaml").await;
         assert_eq!(
-            fx.storage.read().await.list_contracts(),
+            known(&*fx.storage.read().await),
             vec!["lone.yaml".to_string(), "sub/new.yaml".to_string()]
         );
 

@@ -1,5 +1,6 @@
 use promise_tracker::components::Item;
 use promise_tracker::contract::{self, ProblemKind, Reading};
+use promise_tracker::contract_path::{ContractPath, NameMode};
 use promise_tracker::display::ViewOptions;
 use promise_tracker::Tracker;
 use std::collections::HashSet;
@@ -119,12 +120,20 @@ impl ManifestList {
                 Ok(e) => e,
                 Err(e) => return Err(e),
             };
-            // A directory is walked the way the API server scans one: only
-            // contract files are taken, and dot-files are left alone. A file
-            // named on the command line is taken as given.
+            // A file in a directory is taken when the one name rule says
+            // its name is a contract path, as written, so a dot-file and a
+            // name the server would not serve are left alone. A directory
+            // in it is walked whatever its name. A file named on the
+            // command line is taken as given.
             let entry_path = entry.path();
-            if entry_path.is_file() && !is_contract_file(&entry_path) {
-                continue;
+            if entry_path.is_file() {
+                let name = entry.file_name();
+                let is_contract = name
+                    .to_str()
+                    .is_some_and(|name| ContractPath::parse(name, NameMode::AsWritten).is_ok());
+                if !is_contract {
+                    continue;
+                }
             }
             match entry_path.to_str() {
                 Some(p) => self.add(p)?,
@@ -138,19 +147,6 @@ impl ManifestList {
         }
         Ok(())
     }
-}
-
-/// True for a `.yaml` or `.yml` file whose name does not start with a dot.
-fn is_contract_file(path: &std::path::Path) -> bool {
-    let hidden = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with('.'));
-    let yaml = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e == "yaml" || e == "yml");
-    yaml && !hidden
 }
 
 /// Read one contract file. A reading problem (a syntax error, or a document
@@ -353,7 +349,15 @@ mod tests {
     fn a_directory_walk_takes_only_contract_files() {
         let dir = std::env::temp_dir().join(format!("pt-manifest-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
-        for name in ["a.yaml", "b.yml", "README.md", ".hidden.yaml", "sub/c.yaml"] {
+        let names = [
+            "a.yaml",
+            "b.yml",
+            "README.md",
+            ".hidden.yaml",
+            "a b.yaml",
+            "sub/c.yaml",
+        ];
+        for name in names {
             std::fs::write(dir.join(name), "").unwrap();
         }
         let list = ManifestList::new(&vec![dir.to_str().unwrap().to_string()]).unwrap();

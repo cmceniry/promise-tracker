@@ -168,16 +168,24 @@ just test-page        # Test what the page draws, in headless Chrome
   member, dangling base, non-ground want, unnamable variable, dependency loop,
   work limit, and a note, `is_note()`: kept but not looked at in full); its
   `Display` is the sentence and `heading(n)` its kind's heading
+- `contract_path.rs` - The one rule for what a contract path is:
+  `ContractPath::parse(text, mode)` and `DirPath::parse` give the path or a
+  `NotAPath`, whose `Display` is the sentence shown. Its test is the one
+  table of cases. No filesystem access (see
+  `docs/design/contract-store.md`, "The name rule")
 - `components/` - Domain models: `Agent`, `Behavior`, `SuperAgent`, `Item`
 
 ### API Server (`api/`)
 - REST endpoints (served at the root, not under `/api`):
   - `GET /contracts` - list the base directory (JSON, or HTML for browsers)
-  - `GET /contracts/{path}` - a contract's YAML, or a subdirectory listing
+  - `GET /contracts/{path}` - a contract's YAML, or a subdirectory listing.
+    The path is asked the one name rule (`contract_path.rs`); one it
+    refuses is 404, as if nothing were there
   - `PUT /contracts/{path}` - read (`contract::read`) and save a contract.
-    The path is `/`-separated segments of `a-z A-Z 0-9 - _ .`, none empty or
-    starting with `.`, ending in `.yaml` or `.yml`. Any other path, one with
-    a link at it, or one under a link or a file is refused (400), nothing written.
+    The path is asked the same rule: `/`-separated segments of
+    `a-z A-Z 0-9 - _ .`, none empty or starting with `.`, ending in `.yaml`
+    or `.yml`. Any other path, one with a link at it, or one under a link or
+    a file is refused (400), nothing written.
     Answers HTML if `Accept` names `text/html`, else JSON if it names
     `application/json`, else plain text. A JSON error is
     `{"error": "<the plain sentence>"}`, plus `problems` (kind, document,
@@ -185,8 +193,9 @@ just test-page        # Test what the page draws, in headless Chrome
     (`docs/design/contract-reading.md` §8)
   - `GET /events?file=<path>&file=<path>&dir=<path>` - Server-Sent Events for
     followed contracts (`file`/`dir` repeatable; paths relative to
-    `--base-dir`, `/`-separated, no `..`/`.`/dot-names; `dir=` alone follows
-    the whole base dir). One event per ~200 ms debounced batch, data:
+    `--base-dir` and asked the same rule, a `dir` as a directory path, so
+    `dir=sub/` is refused, 400; `dir=` alone follows the whole base dir).
+    One event per ~200 ms debounced batch, data:
     `{"added":[...],"changed":[...],"removed":[...]}` (sorted relative paths;
     `added` only for files under a followed `dir`). No history replay:
     clients refetch via `GET /contracts/{path}` on (re)connect. Implemented in
@@ -195,9 +204,10 @@ just test-page        # Test what the page draws, in headless Chrome
 - Use following via http://localhost:8080 with `just run-dev`; the API serves
   `/events` itself (Trunk's :3000 proxy for it is best-effort only).
 - The contract store (#70) is decided in `docs/design/contract-store.md`
-  and built in parts (#73 to #77, #80): one name rule, one walk, no link
-  followed, no path map. Read it before changing `storage.rs`, `watch.rs`
-  or the CLI's walk; the endpoints above are as the code is now.
+  and built in parts (#73 to #77, #80): one name rule (built: a name on
+  disk it refuses is not scanned, listed, served or followed), one walk, no
+  link followed, no path map. Read it before changing `storage.rs`,
+  `watch.rs` or the CLI's walk; the endpoints above are as the code is now.
 - Static file serving for frontend
 - Dev mode proxies to Trunk server (port 3000)
 
