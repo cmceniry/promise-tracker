@@ -1,6 +1,6 @@
 # A simulation as displayed
 
-**Status**: Decided, not yet implemented; issues #45 to #49 implement it
+**Status**: Decided; #45 is in, issues #46 to #49 implement the rest
 **Date**: 2026-12-24
 
 ## Goal

@@ -6,6 +6,7 @@ pub mod fold;
 pub mod marks;
 pub mod promise_graph;
 pub mod query;
+pub mod text;
 pub mod trace;
 mod tracker;
 
