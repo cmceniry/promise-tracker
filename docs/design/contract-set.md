@@ -1,6 +1,7 @@
 # The loaded contract set
 
-**Status**: Decided (#58). #59 and #61 to #63 are in; #64 builds the rest
+**Status**: Built, but for the name mode, which waits for #76. #58 decided
+it; #59 and #61 to #64 built it
 **Date**: 2026-12-25
 
 ## Goal
@@ -26,17 +27,20 @@ and left empty in others, a filename was set in nine places and checked in
 three, and two cards for one server file could be made by a write that
 landed after a wait. No rule had one place, and none had a test. #59 made
 each write a named function with a test of what it did, and #61 put the
-rules in those functions. The signal still holds the plain list, until #64.
+rules in those functions. Since #64 the signal holds the set, and the list
+and a card's fields are private to it.
 
 ## The shape
 
 - **A type that holds the list privately**: `ContractSet`, in
   `frontend/src/contract_set.rs`, beside `follow.rs`. It is plain data. It
   names nothing of Leptos, `js_sys` or `web_sys`, so every rule has a test
-  that runs with `cargo test -p promise_tracker_frontend`.
+  that runs with `cargo test -p promise_tracker_frontend`. A card, `Contract`,
+  is in a child of that module, `frontend/src/contract_set/card.rs`.
 - **The app keeps it in one signal.** Views read the cards from it and call
-  its operations. An operation that is refused changes nothing, and nobody
-  is notified.
+  its operations, through the two functions of `frontend/src/cards_signal.rs`:
+  `ask` for what a user asks, `land` for what following does. An operation
+  that is refused changes nothing, and nobody is notified.
 - **Storage stays at the edge.** `app.rs` loads the stored list through
   `utils/stored.rs` and saves the cards on every change, as now. What is
   stored does not change: a JSON list of cards under `contracts`. A new field
@@ -53,8 +57,8 @@ rules in those functions. The signal still holds the plain list, until #64.
   order is an operation.
 - **A card is read-only outside the set.** The set gives out `&Contract`
   only, so nothing else can change a card it holds. `Contract`'s fields are
-  private, and read through accessors. `err` has one writer, private to the
-  set, which reads the text.
+  private to the set's module, and read through accessors. `err` has one
+  writer, private to the set, which reads the text.
 - **Seven functions of `follow.rs` change a card or the list** and stay
   there for step 1, called by the set: `apply_server_text`, `begin_follow`,
   `end_follow`, `followed_card`, `remove_vanished`, `release_uncovered` and
@@ -235,7 +239,8 @@ card. Nobody asked, so following writes that refusal to the console.
 - `ContractSet::load(stored, new_id)` reads every stored card again
   (`recheck_stored`), puts right a list that breaks a rule, and gives back
   what it changed (below).
-- `cards()` is the list in order, and `answers_to(name)` the card of a name.
+- `cards()` is the list in order, `answers_to(name)` the card of a name, and
+  `names()` every name a card answers to.
 
 **The twenty writes, and the operation each becomes**
 
@@ -358,13 +363,12 @@ the caller does not repeat it (#63).
 **What #61 left.** Two things it was not the part for:
 
 - *The name mode.* #76 and #80 were open when #61 landed, so the set has no
-  mode: it refuses nothing for a capital, and marks no card. #76 adds it
-  ("The name mode", above).
-- *Nobody is notified of a refused operation.* The operations are still
-  functions over the list, called inside the signal's `update`, which
-  notifies whatever the operation answers. A refused operation changes
-  nothing in the list all the same. The rest holds when the signal holds the
-  type (#64).
+  mode: it refuses nothing for a capital, and marks no card. This still waits
+  for #76, which adds it ("The name mode", above).
+- *Nobody is notified of a refused operation.* This holds since #64: `ask`
+  (`cards_signal.rs`) notifies only when the operation was not refused.
+  `land` runs one of following's and notifies only when it says it changed
+  something; stopping following says nothing, and always notifies.
 
 ## What stays as it is
 

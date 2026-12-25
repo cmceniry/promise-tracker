@@ -1,9 +1,10 @@
 use leptos::prelude::*;
 
+use crate::cards_signal::ask;
 use crate::components::{ContractCarder, ContractGrapher, HeldStrip, RepairedStrip};
-use crate::contract_set::{self, Repair};
+use crate::contract_set::{Contract, ContractSet, Repair};
 use crate::follow_sync::FollowSync;
-use crate::models::{generate_id, Contract};
+use crate::models::generate_id;
 use crate::utils::stored::{load, save, HeldLists, StoredList};
 
 const CONTRACTS: StoredList = StoredList {
@@ -26,9 +27,9 @@ const FOLLOW_EXCLUSIONS: StoredList = StoredList {
 /// Load contracts from localStorage, through the set: each is read again
 /// (its stored error is what the build that saved it said), and a list that
 /// breaks a rule of the set is put right. Gives what was changed with it.
-fn load_contracts(held: HeldLists) -> (Vec<Contract>, Vec<Repair>) {
+fn load_contracts(held: HeldLists) -> (ContractSet, Vec<Repair>) {
     let stored: Vec<Contract> = load(held, CONTRACTS, vec![]);
-    contract_set::load(stored, &mut generate_id)
+    ContractSet::load(stored, &mut generate_id)
 }
 
 #[component]
@@ -77,7 +78,7 @@ pub fn App() -> impl IntoView {
     Effect::new(move |_| simulations.with(|s| save(held, SIMULATIONS, s)));
 
     // Persist contracts to localStorage whenever they change
-    Effect::new(move |_| contracts.with(|c| save(held, CONTRACTS, c)));
+    Effect::new(move |_| contracts.with(|c| save(held, CONTRACTS, c.cards())));
 
     // Add simulation callback
     let add_simulation = move |_| {
@@ -129,19 +130,20 @@ pub fn App() -> impl IntoView {
         });
 
         // Clean up all contracts: remove deleted simulation from their sims HashSet
-        set_contracts.update(|c| contract_set::drop_simulation(c, &removed_sim));
+        let _ = ask(set_contracts, |c| {
+            c.drop_simulation(&removed_sim);
+            Ok(())
+        });
     };
 
     // New cards made from the graph side, e.g. a SuperAgent from a selection.
     // The set picks the name; a refusal goes back to the graph, which shows it.
     let add_contract =
         Callback::new(move |(sim, text): (String, String)| -> Result<(), String> {
-            let mut added = Ok(());
-            set_contracts.update(|c| {
-                let random = &mut js_sys::Math::random;
-                added = contract_set::add_from_graph(c, generate_id(), random, text, &sim);
-            });
-            added.map_err(|refused| refused.to_string())
+            ask(set_contracts, |c| {
+                c.add_from_graph(generate_id(), &mut js_sys::Math::random, text, &sim)
+            })
+            .map_err(|refused| refused.to_string())
         });
 
     view! {

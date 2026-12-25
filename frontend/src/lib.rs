@@ -1,4 +1,5 @@
 mod app;
+mod cards_signal;
 mod components;
 mod contract_set;
 mod follow;
@@ -6,7 +7,7 @@ mod follow_sync;
 mod models;
 mod utils;
 
-pub use models::Contract;
+pub use contract_set::Contract;
 
 use wasm_bindgen::prelude::*;
 

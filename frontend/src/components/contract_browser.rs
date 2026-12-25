@@ -211,7 +211,7 @@ pub fn ContractBrowser(
     let download_contract = move |path: String, _name: String| {
         // Already downloading or downloaded. The check saves a fetch, and
         // nothing rests on it: the set refuses a second card for a name at the
-        // write (contract_set::add_from_server), and a refusal is put on
+        // write (ContractSet::add_from_server), and a refusal is put on
         // this panel's error line, which opening the panel clears.
         if downloading_contracts.get().contains(&path) || downloaded_paths.get().contains(&path) {
             return;
@@ -737,7 +737,7 @@ fn is_directory_path(
 /// Drop paths that are already in the carder or on their way there, and any
 /// duplicate reached through more than one selected directory. This saves
 /// fetches, and nothing rests on it: the set refuses a second card for a name
-/// at the write (`contract_set::add_from_server`).
+/// at the write (`ContractSet::add_from_server`).
 fn filter_addable(
     paths: Vec<String>,
     downloaded: &HashSet<String>,

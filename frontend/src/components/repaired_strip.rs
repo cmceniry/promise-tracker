@@ -1,7 +1,7 @@
 //! RepairedStrip component - says what loading changed in the stored cards.
 //!
 //! A stored list that breaks a rule of the set (two cards of one name or one
-//! id) is put right when it is loaded (`contract_set::load`), and the user is
+//! id) is put right when it is loaded (`ContractSet::load`), and the user is
 //! told once, here, without holding back the first draw. The lines are not
 //! stored: the list as put right is what is saved from then on.
 

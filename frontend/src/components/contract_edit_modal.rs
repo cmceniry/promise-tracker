@@ -9,8 +9,8 @@ use web_sys::{
 };
 
 use super::contract_card::DiffStatus;
-use crate::contract_set::{Edit, Refused};
-use crate::models::{Contract, FollowState};
+use crate::contract_set::{Contract, Edit, Refused};
+use crate::models::FollowState;
 use crate::utils::{
     check_filename_diff, compare_contracts, compute_side_by_side_diff, contract_error_detail,
     fetch_server_contract, push_contract_to_server, validate_contract_content, validate_filename,
@@ -82,11 +82,11 @@ pub fn ContractEditModal(
     let read_only = Memo::new(move |_| {
         contract.with(|c| {
             c.as_ref()
-                .map(|c| c.follow != FollowState::Off)
+                .map(|c| c.follow() != FollowState::Off)
                 .unwrap_or(false)
         })
     });
-    let pending = Memo::new(move |_| contract.with(|c| c.as_ref().and_then(|c| c.pending.clone())));
+    let pending = Memo::new(move |_| contract.with(|c| c.as_ref().and_then(|c| c.pending().cloned())));
 
     // Debounce timeout reference
     let debounce_timeout: Rc<RefCell<Option<Timeout>>> = Rc::new(RefCell::new(None));
@@ -97,14 +97,14 @@ pub fn ContractEditModal(
         move |_| {
             if show.get() {
                 if let Some(c) = contract.get() {
-                    set_contract_id.set(c.id.clone());
-                    set_edited_filename.set(c.filename.clone());
-                    set_edited_content.set(c.content.clone());
-                    set_original_server_path.set(c.server_path.clone());
+                    set_contract_id.set(c.id().to_string());
+                    set_edited_filename.set(c.filename().to_string());
+                    set_edited_content.set(c.content().to_string());
+                    set_original_server_path.set(c.server_path().map(str::to_string));
 
                     // The error of the text shown, if it has one; none of the
                     // others yet
-                    set_validation_error.set((!c.err.is_empty()).then(|| c.err.clone()));
+                    set_validation_error.set((!c.err().is_empty()).then(|| c.err().to_string()));
                     set_filename_error.set(None);
                     set_push_error.set(None);
 
@@ -129,14 +129,14 @@ pub fn ContractEditModal(
 
                     // Following: the content is the server copy (or its last
                     // good version), so there is no diff to fetch.
-                    if c.follow != FollowState::Off {
+                    if c.follow() != FollowState::Off {
                         return;
                     }
 
                     // Fetch server version for diff
-                    let server_path = c.server_path.clone();
-                    let filename = c.filename.clone();
-                    let content = c.content.clone();
+                    let server_path = c.server_path().map(str::to_string);
+                    let filename = c.filename().to_string();
+                    let content = c.content().to_string();
 
                     spawn_local(async move {
                         let path_to_check = server_path.as_deref().unwrap_or(&filename);

@@ -163,7 +163,7 @@ pub fn held_file(held: &[Held]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Contract;
+    use crate::contract_set::Contract;
 
     const CARDS: StoredList = StoredList {
         key: "contracts",
@@ -194,7 +194,7 @@ mod tests {
             {"id":"2","filename":"b.yaml","content":"b"},
             {"id":"3","filename":"c.yaml","content":"c","sims":[]}]"#;
         let (cards, unread) = read::<Contract>(CARDS, Some(text.to_string()), vec![]);
-        let ids: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
+        let ids: Vec<&str> = cards.iter().map(|c| c.id()).collect();
         assert_eq!(ids, ["1", "3"]);
         let unread = unread.expect("the list is held");
         assert_eq!(unread, held(CARDS, Some((1, 3)), text));

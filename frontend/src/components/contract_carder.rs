@@ -7,11 +7,12 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{Event, FileReader, HtmlElement, HtmlInputElement, KeyboardEvent};
 
+use crate::cards_signal::ask;
 use crate::components::{ContractBrowser, ContractCard, ContractEditModal, DiffStatus, FollowView};
-use crate::contract_set::{self, Edit, Refused};
+use crate::contract_set::{Contract, ContractSet, Edit, Refused};
 use crate::follow::{card_state, card_tooltip, controlling_dir, dir_label, exclusions_under};
 use crate::follow_sync::FollowSync;
-use crate::models::{generate_id, Contract, FollowState};
+use crate::models::{generate_id, FollowState};
 use crate::utils::{
     check_filename_diff, compare_contracts, fetch_server_contract, push_contract_to_server,
 };
@@ -41,8 +42,8 @@ fn alert(message: &str) {
 /// Container managing multiple contract cards with drag-and-drop.
 #[component]
 pub fn ContractCarder(
-    contracts: ReadSignal<Vec<Contract>>,
-    set_contracts: WriteSignal<Vec<Contract>>,
+    contracts: ReadSignal<ContractSet>,
+    set_contracts: WriteSignal<ContractSet>,
     simulations: ReadSignal<Vec<String>>,
 ) -> impl IntoView {
     // Modal visibility signals
@@ -61,19 +62,21 @@ pub fn ContractCarder(
     let panel_order: RwSignal<Vec<Oco<'static, str>>> = RwSignal::new(
         contracts
             .get_untracked()
+            .cards()
             .iter()
-            .map(|c| Oco::from(c.id.clone()))
+            .map(|c| Oco::from(c.id().to_string()))
             .collect::<Vec<_>>(),
     );
 
     // Sync panel_order when contracts change (e.g., add/delete)
     Effect::new(move |_| {
-        let current_contracts = contracts.get();
+        let current = contracts.get();
+        let current_contracts = current.cards();
         let current_order = panel_order.get();
 
         // Get IDs from contracts
         let contract_ids: HashSet<String> =
-            current_contracts.iter().map(|c| c.id.clone()).collect();
+            current_contracts.iter().map(|c| c.id().to_string()).collect();
         let order_ids: HashSet<String> = current_order.iter().map(|o| o.to_string()).collect();
 
         // Check if we need to update (new contracts added or contracts removed)
@@ -88,12 +91,12 @@ pub fn ContractCarder(
                 .collect();
 
             // Add any new contracts at the end
-            for contract in &current_contracts {
+            for contract in current_contracts {
                 if !new_order
                     .iter()
-                    .any(|id| id.as_ref() as &str == contract.id.as_str())
+                    .any(|id| id.as_ref() as &str == contract.id())
                 {
-                    new_order.push(Oco::from(contract.id.clone()));
+                    new_order.push(Oco::from(contract.id().to_string()));
                 }
             }
 
@@ -104,7 +107,10 @@ pub fn ContractCarder(
     // Sync contracts order when panel_order changes (from drag reorder)
     Effect::new(move |_| {
         let order: Vec<String> = panel_order.get().iter().map(|o| o.to_string()).collect();
-        set_contracts.update(|c| contract_set::reorder(c, &order));
+        let _ = ask(set_contracts, |c| {
+            c.reorder(&order);
+            Ok(())
+        });
     });
 
     // Provide drag reorder context (single column)
@@ -113,9 +119,8 @@ pub fn ContractCarder(
     // Add a blank contract
     let add_blank_contract = move |_| {
         let sims = simulations.get_untracked();
-        let mut added = Ok(());
-        set_contracts.update(|c| {
-            added = contract_set::add_blank(c, generate_id(), &mut js_sys::Math::random, &sims);
+        let added = ask(set_contracts, |c| {
+            c.add_blank(generate_id(), &mut js_sys::Math::random, &sims)
         });
         if let Err(refused) = added {
             alert(&refused.to_string());
@@ -179,10 +184,8 @@ pub fn ContractCarder(
                     if let Ok(result) = reader_clone.result() {
                         if let Some(text) = result.as_string() {
                             let sims = simulations.get_untracked();
-                            let mut added = Ok(());
-                            set_contracts.update(|c| {
-                                added =
-                                    contract_set::add_upload(c, generate_id(), &filename, text, &sims);
+                            let added = ask(set_contracts, |c| {
+                                c.add_upload(generate_id(), &filename, text, &sims)
                             });
                             match added {
                                 Ok(()) => set_show_upload_modal.set(false),
@@ -210,12 +213,10 @@ pub fn ContractCarder(
             let sims = simulations.get_untracked();
             // Loading an excluded path brings it back under its directory.
             let state = follow.loading_comes_in_as(&path);
-            let mut added = Ok(());
-            set_contracts.update(|c| {
-                added =
-                    contract_set::add_from_server(c, generate_id(), &path, content, &sims, state);
-            });
-            added.map_err(|refused| refused.to_string())?;
+            ask(set_contracts, |c| {
+                c.add_from_server(generate_id(), &path, content, &sims, state)
+            })
+            .map_err(|refused| refused.to_string())?;
             // Only now that the card is in is the exclusion lifted.
             follow.loaded_from_server(&path);
             // Modal will stay open - user can close it manually
@@ -229,14 +230,13 @@ pub fn ContractCarder(
         // directory would bring it back on the next refetch.
         if let Some(card) = contracts
             .get_untracked()
+            .cards()
             .iter()
-            .find(|c| c.id == contract_id)
+            .find(|c| c.id() == contract_id)
         {
             follow.release(card);
         }
-        let mut deleted = Ok(());
-        set_contracts.update(|c| deleted = contract_set::delete(c, &contract_id));
-        if let Err(refused) = deleted {
+        if let Err(refused) = ask(set_contracts, |c| c.delete(&contract_id)) {
             alert(&refused.to_string());
         }
     });
@@ -244,10 +244,7 @@ pub fn ContractCarder(
     // Toggle simulation for a contract
     let toggle_sim = Callback::new(move |(contract_id, sim): (String, String)| {
         let sims = simulations.get_untracked();
-        let mut toggled = Ok(());
-        set_contracts.update(|c| {
-            toggled = contract_set::toggle_simulation(c, &contract_id, &sim, &sims);
-        });
+        let toggled = ask(set_contracts, |c| c.toggle_simulation(&contract_id, &sim, &sims));
         if let Err(refused) = toggled {
             alert(&refused.to_string());
         }
@@ -256,7 +253,7 @@ pub fn ContractCarder(
     // Open edit modal for a contract
     let open_edit = Callback::new(move |contract_id: String| {
         let current = contracts.get_untracked();
-        if let Some(contract) = current.iter().find(|c| c.id == contract_id) {
+        if let Some(contract) = current.cards().iter().find(|c| c.id() == contract_id) {
             set_editing_contract.set(Some(contract.clone()));
             set_show_edit_modal.set(true);
         }
@@ -265,16 +262,16 @@ pub fn ContractCarder(
     // A followed card can change under an open (read-only) modal: keep the
     // modal showing the card's current server copy.
     Effect::new(move |_| {
-        let list = contracts.get();
+        let current_contracts = contracts.get();
         if !show_edit_modal.get_untracked() {
             return;
         }
         let Some(current) = editing_contract.get_untracked() else {
             return;
         };
-        if let Some(fresh) = list.iter().find(|c| c.id == current.id) {
+        if let Some(fresh) = current_contracts.cards().iter().find(|c| c.id() == current.id()) {
             let was_or_is_followed =
-                current.follow != FollowState::Off || fresh.follow != FollowState::Off;
+                current.follow() != FollowState::Off || fresh.follow() != FollowState::Off;
             if was_or_is_followed && *fresh != current {
                 set_editing_contract.set(Some(fresh.clone()));
             }
@@ -293,28 +290,21 @@ pub fn ContractCarder(
     // Save edited contract: gives the modal the name it was saved under, or
     // why it was not saved
     let save_contract = Callback::new(move |edit: Edit| -> Result<String, Refused> {
-        let mut saved = Err(Refused::Gone);
-        set_contracts.update(|c| {
-            saved = contract_set::save_edit(c, edit, &mut js_sys::Math::random);
-        });
-        saved
+        ask(set_contracts, |c| c.save_edit(edit, &mut js_sys::Math::random))
     });
 
     // Update server_path after a successful push, from the card or from the
     // edit modal
     let update_server_path = Callback::new(
         move |(contract_id, new_server_path): (String, String)| -> Result<(), String> {
-            let mut recorded = Ok(());
-            set_contracts.update(|c| {
-                recorded = contract_set::record_push(c, &contract_id, &new_server_path);
-            });
-            recorded.map_err(|refused| refused.to_string())
+            ask(set_contracts, |c| c.record_push(&contract_id, &new_server_path))
+                .map_err(|refused| refused.to_string())
         },
     );
 
     // Every name a card answers to, for the browser to mark as loaded (as a
     // Memo for reactive tracking)
-    let downloaded_paths = Memo::new(move |_| contracts.with(|c| contract_set::names(c)));
+    let downloaded_paths = Memo::new(move |_| contracts.with(|c| c.names()));
 
     view! {
         <div style="height: 100vh; overflow-y: auto;">
@@ -389,13 +379,14 @@ pub fn ContractCarder(
                             .enumerate()
                             .filter_map(|(index, id)| {
                                 all_contracts
+                                    .cards()
                                     .iter()
-                                    .find(|c| c.id == id)
+                                    .find(|c| id == c.id())
                                     .map(|c| (index, c.clone()))
                             })
                             .collect::<Vec<_>>()
                     }
-                    key=|(_, c)| c.id.clone()
+                    key=|(_, c)| c.id().to_string()
                     children=move |(index, contract)| {
                         let card_class = if index % 2 == 0 {
                             "contract-card-even"
@@ -404,78 +395,84 @@ pub fn ContractCarder(
                         };
 
                         // Create reactive signals for this contract's properties
-                        let contract_id_for_reactive = contract.id.clone();
+                        let contract_id_for_reactive = contract.id().to_string();
                         let contract_sims_signal = Memo::new(move |_| {
                             contracts
                                 .get()
+                                .cards()
                                 .iter()
-                                .find(|c| c.id == contract_id_for_reactive)
-                                .map(|c| c.sims.clone())
+                                .find(|c| c.id() == contract_id_for_reactive)
+                                .map(|c| c.sims().clone())
                                 .unwrap_or_default()
                         });
 
-                        let contract_id_for_filename = contract.id.clone();
+                        let contract_id_for_filename = contract.id().to_string();
                         let contract_filename_signal = Memo::new(move |_| {
                             contracts
                                 .get()
+                                .cards()
                                 .iter()
-                                .find(|c| c.id == contract_id_for_filename)
-                                .map(|c| c.filename.clone())
+                                .find(|c| c.id() == contract_id_for_filename)
+                                .map(|c| c.filename().to_string())
                                 .unwrap_or_default()
                         });
 
-                        let contract_id_for_content = contract.id.clone();
+                        let contract_id_for_content = contract.id().to_string();
                         let contract_content_signal = Memo::new(move |_| {
                             contracts
                                 .get()
+                                .cards()
                                 .iter()
-                                .find(|c| c.id == contract_id_for_content)
-                                .map(|c| c.content.clone())
+                                .find(|c| c.id() == contract_id_for_content)
+                                .map(|c| c.content().to_string())
                                 .unwrap_or_default()
                         });
 
-                        let contract_id_for_error = contract.id.clone();
+                        let contract_id_for_error = contract.id().to_string();
                         let contract_error_signal = Memo::new(move |_| {
                             contracts
                                 .get()
+                                .cards()
                                 .iter()
-                                .find(|c| c.id == contract_id_for_error)
-                                .map(|c| c.err.clone())
+                                .find(|c| c.id() == contract_id_for_error)
+                                .map(|c| c.err().to_string())
                                 .unwrap_or_default()
                         });
 
-                        let contract_id_for_server_path = contract.id.clone();
+                        let contract_id_for_server_path = contract.id().to_string();
                         let contract_server_path_signal = Memo::new(move |_| {
                             contracts
                                 .get()
+                                .cards()
                                 .iter()
-                                .find(|c| c.id == contract_id_for_server_path)
-                                .and_then(|c| c.server_path.clone())
+                                .find(|c| c.id() == contract_id_for_server_path)
+                                .and_then(|c| c.server_path().map(str::to_string))
                         });
 
-                        let contract_id_for_follow = contract.id.clone();
+                        let contract_id_for_follow = contract.id().to_string();
                         let contract_follow_signal = Memo::new(move |_| {
                             contracts
                                 .get()
+                                .cards()
                                 .iter()
-                                .find(|c| c.id == contract_id_for_follow)
-                                .map(|c| c.follow)
+                                .find(|c| c.id() == contract_id_for_follow)
+                                .map(|c| c.follow())
                                 .unwrap_or_default()
                         });
 
-                        let contract_id_for_follow_view = contract.id.clone();
+                        let contract_id_for_follow_view = contract.id().to_string();
                         let follow_view_signal = Memo::new(move |_| {
                             let list = contracts.get();
-                            let c = list.iter().find(|c| c.id == contract_id_for_follow_view)?;
-                            if c.follow == FollowState::Off {
+                            let c = list.cards().iter().find(|c| c.id() == contract_id_for_follow_view)?;
+                            if c.follow() == FollowState::Off {
                                 return None;
                             }
-                            let path = c.server_path.clone()?;
+                            let path = c.server_path()?.to_string();
                             let statuses = follow.statuses.get();
                             let status = statuses.get(&path);
                             let state = card_state(c, status, follow.connected.get());
                             let dirs = follow.followed_dirs.get();
-                            let via = if c.follow == FollowState::ViaDir {
+                            let via = if c.follow() == FollowState::ViaDir {
                                 controlling_dir(&path, &dirs)
                             } else {
                                 None
@@ -484,13 +481,13 @@ pub fn ContractCarder(
                                 state,
                                 tooltip: card_tooltip(&path, via, state, status),
                                 flash: status.map(|s| s.flash).unwrap_or(0),
-                                pending_err: c.pending.as_ref().map(|p| p.err.clone()),
+                                pending_err: c.pending().map(|p| p.err.clone()),
                             })
                         });
 
                         view! {
                             <DraggableContractCard
-                                contract_id=contract.id.clone()
+                                contract_id=contract.id().to_string()
                                 card_class=card_class.to_string()
                                 contract_filename=contract_filename_signal
                                 contract_content=contract_content_signal

@@ -14,9 +14,9 @@
 
 use serde::Deserialize;
 
-use crate::contract_set::answers_to;
-use crate::models::{Contract, FollowState, PendingServerCopy};
-use crate::utils::{compare_contracts, validate_contract_content};
+use crate::contract_set::{answers_to, Contract, ReadText};
+use crate::models::FollowState;
+use crate::utils::compare_contracts;
 
 /// What the browser follows: the query of the one shared `/events` stream.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,8 +57,8 @@ impl FollowSet {
 pub fn follow_set(contracts: &[Contract], followed_dirs: &[String]) -> FollowSet {
     let mut files: Vec<String> = contracts
         .iter()
-        .filter(|c| c.follow == FollowState::Direct)
-        .filter_map(|c| c.server_path.clone())
+        .filter(|c| c.follow() == FollowState::Direct)
+        .filter_map(|c| c.server_path().map(str::to_string))
         .filter(|p| !p.trim().is_empty())
         .collect();
     files.sort();
@@ -77,8 +77,8 @@ pub fn follow_set(contracts: &[Contract], followed_dirs: &[String]) -> FollowSet
 pub fn followed_paths(contracts: &[Contract]) -> Vec<String> {
     let mut paths: Vec<String> = contracts
         .iter()
-        .filter(|c| c.follow != FollowState::Off)
-        .filter_map(|c| c.server_path.clone())
+        .filter(|c| c.follow() != FollowState::Off)
+        .filter_map(|c| c.server_path().map(str::to_string))
         .collect();
     paths.sort();
     paths.dedup();
@@ -152,12 +152,12 @@ pub fn plan_event(
     let followed = |path: &String| {
         contracts
             .iter()
-            .any(|c| c.follow != FollowState::Off && c.server_path.as_ref() == Some(path))
+            .any(|c| c.follow() != FollowState::Off && c.server_path() == Some(path.as_str()))
     };
     let with_follow = |path: &String, state: FollowState| {
         contracts
             .iter()
-            .any(|c| c.follow == state && c.server_path.as_ref() == Some(path))
+            .any(|c| c.follow() == state && c.server_path() == Some(path.as_str()))
     };
     let has_card = |path: &String| answers_to(contracts, path).is_some();
 
@@ -247,39 +247,20 @@ impl Applied {
 /// `pending` and the content left alone; otherwise the bad text becomes the
 /// content with its error, so the card shows the error and the graph skips it.
 pub fn apply_server_text(contract: &mut Contract, text: &str, mode: ApplyMode) -> Applied {
-    let err = validate_contract_content(text);
-    let has_good = contract.err.is_empty();
-
-    if err.is_empty() {
-        let same = contract.content == text && contract.pending.is_none() && has_good;
-        contract.content = text.to_string();
-        contract.err = String::new();
-        contract.pending = None;
-        return if same {
-            Applied::Unchanged
+    let read = ReadText::of(text.to_string());
+    let has_good = contract.err().is_empty();
+    if mode == ApplyMode::Follow && has_good && !read.reads() {
+        return if contract.keep_server_text_aside(read) {
+            Applied::KeptLastGood
         } else {
-            Applied::Updated
+            Applied::Unchanged
         };
     }
 
-    if mode == ApplyMode::Follow && has_good {
-        let pending = PendingServerCopy {
-            text: text.to_string(),
-            err,
-        };
-        if contract.pending.as_ref() == Some(&pending) {
-            return Applied::Unchanged;
-        }
-        contract.pending = Some(pending);
-        return Applied::KeptLastGood;
-    }
-
-    let same = contract.content == text && contract.err == err && contract.pending.is_none();
-    contract.content = text.to_string();
-    contract.err = err;
-    contract.pending = None;
-    if same {
+    if !contract.show_server_text(read) {
         Applied::Unchanged
+    } else if contract.err().is_empty() {
+        Applied::Updated
     } else {
         Applied::NoGoodVersion
     }
@@ -287,26 +268,20 @@ pub fn apply_server_text(contract: &mut Contract, text: &str, mode: ApplyMode) -
 
 /// Whether turning follow on would throw away local edits, so needs a confirm.
 pub fn needs_discard_confirm(contract: &Contract, server_text: &str) -> bool {
-    compare_contracts(&contract.content, server_text)
+    compare_contracts(contract.content(), server_text)
 }
 
 /// Turn following on (`Direct` or `ViaDir`), with the server's text already
 /// in hand.
 pub fn begin_follow(contract: &mut Contract, server_text: &str, state: FollowState) -> Applied {
-    if let Some(path) = contract.server_path.clone() {
-        // The filename is locked while following; it is the server's.
-        contract.filename = path;
-    }
-    contract.follow = state;
-    contract.pending = None;
+    contract.follow_server_path(state);
     apply_server_text(contract, server_text, ApplyMode::Adopt)
 }
 
 /// Stop following: the card keeps its content and `server_path` and becomes
 /// an ordinary, editable card again.
 pub fn end_follow(contract: &mut Contract) {
-    contract.follow = FollowState::Off;
-    contract.pending = None;
+    contract.follow_nothing();
 }
 
 // ---------------------------------------------------------------------------
@@ -423,17 +398,16 @@ pub fn plan_dir_listing(contracts: &[Contract], listing: &[String], exclusions: 
             plan.create.push(path.clone());
             continue;
         };
-        if card.follow != FollowState::Off {
+        if card.follow() != FollowState::Off {
             continue;
         }
         // It answers by its filename, and the file it came from is listed
         // too: that is where it is adopted, if anywhere.
         let comes_from_another = card
-            .server_path
-            .as_deref()
+            .server_path()
             .is_some_and(|from| from != path.as_str() && paths.iter().any(|p| p == from));
         if !comes_from_another {
-            plan.adopt.push((card.id.clone(), path.clone()));
+            plan.adopt.push((card.id().to_string(), path.clone()));
         }
     }
     plan
@@ -448,25 +422,15 @@ pub fn followed_card(
     simulations: &[String],
     state: FollowState,
 ) -> Contract {
-    let mut card = Contract {
-        id,
-        filename: path.to_string(),
-        content: String::new(),
-        err: String::new(),
-        sims: simulations.iter().cloned().collect(),
-        server_path: Some(path.to_string()),
-        follow: state,
-        pending: None,
-    };
-    apply_server_text(&mut card, server_text, ApplyMode::Adopt);
-    card
+    let sims = simulations.iter().cloned().collect();
+    Contract::following(id, path, server_text, sims, state)
 }
 
 /// Drop the `ViaDir` cards of a path that is gone from the server. True if
 /// any went.
 pub fn remove_vanished(contracts: &mut Vec<Contract>, path: &str) -> bool {
     let before = contracts.len();
-    contracts.retain(|c| !(c.follow == FollowState::ViaDir && c.server_path.as_deref() == Some(path)));
+    contracts.retain(|c| !(c.follow() == FollowState::ViaDir && c.server_path() == Some(path)));
     contracts.len() != before
 }
 
@@ -475,10 +439,9 @@ pub fn remove_vanished(contracts: &mut Vec<Contract>, path: &str) -> bool {
 /// are untouched. Returns how many were released.
 pub fn release_uncovered(contracts: &mut [Contract], followed_dirs: &[String]) -> usize {
     let mut released = 0;
-    for c in contracts.iter_mut().filter(|c| c.follow == FollowState::ViaDir) {
+    for c in contracts.iter_mut().filter(|c| c.follow() == FollowState::ViaDir) {
         let covered = c
-            .server_path
-            .as_deref()
+            .server_path()
             .is_some_and(|p| controlling_dir(p, followed_dirs).is_some());
         if !covered {
             end_follow(c);
@@ -507,7 +470,7 @@ pub fn exclusion_on_release(
     followed_dirs: &[String],
     exclusions: &[String],
 ) -> Option<String> {
-    let path = contract.server_path.as_deref()?;
+    let path = contract.server_path()?;
     dir_controls(path, followed_dirs, exclusions).then(|| path.to_string())
 }
 
@@ -536,8 +499,7 @@ pub fn exclusions_under<'a>(exclusions: &'a [String], dir: &str) -> Vec<&'a str>
 /// reads becomes the content.
 pub fn recheck_stored(contracts: &mut [Contract]) {
     for contract in contracts {
-        contract.err = validate_contract_content(&contract.content);
-        if let Some(pending) = contract.pending.take() {
+        if let Some(pending) = contract.read_again() {
             apply_server_text(contract, &pending.text, ApplyMode::Follow);
         }
     }
@@ -546,7 +508,7 @@ pub fn recheck_stored(contracts: &mut [Contract]) {
 /// Whether a card's content goes into the graph. A followed card is in when
 /// it has a good version (its last good content); a broken one is left out.
 pub fn in_graph(contract: &Contract) -> bool {
-    contract.err.is_empty() && !contract.content.trim().is_empty()
+    contract.err().is_empty() && !contract.content().trim().is_empty()
 }
 
 /// Whether the cards as a whole hold back a graph rebuild. Only an unfollowed
@@ -559,8 +521,8 @@ pub fn blocks_graph(contracts: &[Contract]) -> bool {
 pub fn blocking_cards(contracts: &[Contract]) -> Vec<String> {
     contracts
         .iter()
-        .filter(|c| c.follow == FollowState::Off && !c.err.is_empty())
-        .map(|c| c.filename.clone())
+        .filter(|c| c.follow() == FollowState::Off && !c.err().is_empty())
+        .map(|c| c.filename().to_string())
         .collect()
 }
 
@@ -613,7 +575,7 @@ pub fn card_state(contract: &Contract, status: Option<&FetchStatus>, connected: 
     let status = status.cloned().unwrap_or_default();
     if status.missing {
         CardState::Missing
-    } else if contract.pending.is_some() || !contract.err.is_empty() {
+    } else if contract.pending().is_some() || !contract.err().is_empty() {
         CardState::Error
     } else if status.fetch_error.is_some() {
         CardState::Stale
@@ -658,83 +620,89 @@ pub fn card_tooltip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use crate::contract_set::CardParts;
+    use crate::models::PendingServerCopy;
+    use crate::utils::validate_contract_content;
 
     const GOOD: &str = "kind: Agent\nname: a\n";
     const GOOD2: &str = "kind: Agent\nname: b\n";
     const BAD: &str = "kind: Nonsense\nname: a\n";
     const BAD2: &str = "kind: Agent\n";
 
-    /// A card named for its server path, or one that came from nowhere.
-    fn card(id: &str, path: Option<&str>, follow: FollowState, content: &str) -> Contract {
+    /// The parts of a card named for its server path, or of one that came from
+    /// nowhere. Its error is that of its text until a test says otherwise.
+    fn parts(id: &str, path: Option<&str>, follow: FollowState, content: &str) -> CardParts {
         let filename = match path {
             Some(path) => path.to_string(),
             None => format!("local-{id}.yaml"),
         };
-        Contract {
+        CardParts {
             id: id.to_string(),
             filename,
             content: content.to_string(),
             err: validate_contract_content(content),
-            sims: HashSet::new(),
             server_path: path.map(str::to_string),
             follow,
-            pending: None,
+            ..CardParts::default()
         }
+    }
+
+    fn card(id: &str, path: Option<&str>, follow: FollowState, content: &str) -> Contract {
+        parts(id, path, follow, content).card()
     }
 
     #[test]
     fn a_stored_error_is_judged_again() {
         // What an older build stored: an error for text that is valid now,
         // none for text that is not, and an error in the old words.
-        let mut now_valid = card("1", None, FollowState::Off, "kind: Agent\nname: a\n---\n");
+        let mut now_valid = parts("1", None, FollowState::Off, "kind: Agent\nname: a\n---\n");
         now_valid.err = "Document 2: missing field `kind`".to_string();
-        let mut now_bad = card("2", None, FollowState::Off, BAD2);
+        let mut now_bad = parts("2", None, FollowState::Off, BAD2);
         now_bad.err = String::new();
-        let mut old_words = card("3", None, FollowState::Off, BAD);
+        let mut old_words = parts("3", None, FollowState::Off, BAD);
         old_words.err = "Document 1: something at line 1 column 7".to_string();
-        let mut cards = vec![now_valid, now_bad, old_words];
+        let mut cards = vec![now_valid.card(), now_bad.card(), old_words.card()];
         recheck_stored(&mut cards);
-        assert_eq!(cards[0].err, "");
+        assert_eq!(cards[0].err(), "");
         assert!(in_graph(&cards[0]));
-        assert_eq!(cards[1].err, validate_contract_content(BAD2));
-        assert!(!cards[1].err.is_empty());
-        assert_eq!(cards[2].err, validate_contract_content(BAD));
+        assert_eq!(cards[1].err(), validate_contract_content(BAD2));
+        assert!(!cards[1].err().is_empty());
+        assert_eq!(cards[2].err(), validate_contract_content(BAD));
         assert!(
-            cards[2].err.starts_with("Line 1, column 7: "),
+            cards[2].err().starts_with("Line 1, column 7: "),
             "{}",
-            cards[2].err
+            cards[2].err()
         );
     }
 
     #[test]
     fn a_stored_server_copy_is_judged_again() {
         // Still bad: it stays parked, with the error in this build's words.
-        let mut kept = card("1", Some("a.yaml"), FollowState::Direct, GOOD);
+        let mut kept = parts("1", Some("a.yaml"), FollowState::Direct, GOOD);
         kept.pending = Some(PendingServerCopy {
             text: BAD.to_string(),
             err: "old words".to_string(),
         });
         // Valid now: it becomes the content.
         let now_valid = "kind: Agent\nname: b\n---\n";
-        let mut taken = card("2", Some("b.yaml"), FollowState::Direct, GOOD);
+        let mut taken = parts("2", Some("b.yaml"), FollowState::Direct, GOOD);
         taken.pending = Some(PendingServerCopy {
             text: now_valid.to_string(),
             err: "Document 2: missing field `kind`".to_string(),
         });
-        let mut cards = vec![kept, taken];
+        let mut cards = vec![kept.card(), taken.card()];
         recheck_stored(&mut cards);
-        assert_eq!(cards[0].content, GOOD);
+        assert_eq!(cards[0].content(), GOOD);
         assert_eq!(
-            cards[0].pending,
-            Some(PendingServerCopy {
+            cards[0].pending(),
+            Some(&PendingServerCopy {
                 text: BAD.to_string(),
                 err: validate_contract_content(BAD),
             })
         );
-        assert_eq!(cards[1].content, now_valid);
-        assert_eq!(cards[1].err, "");
-        assert_eq!(cards[1].pending, None);
+        assert_eq!(cards[1].content(), now_valid);
+        assert_eq!(cards[1].err(), "");
+        assert_eq!(cards[1].pending(), None);
     }
 
     #[test]
@@ -816,8 +784,8 @@ mod tests {
             apply_server_text(&mut c, GOOD2, ApplyMode::Follow),
             Applied::Updated
         );
-        assert_eq!(c.content, GOOD2);
-        assert!(c.err.is_empty() && c.pending.is_none());
+        assert_eq!(c.content(), GOOD2);
+        assert!(c.err().is_empty() && c.pending().is_none());
 
         assert_eq!(
             apply_server_text(&mut c, GOOD2, ApplyMode::Follow),
@@ -832,9 +800,9 @@ mod tests {
             apply_server_text(&mut c, BAD, ApplyMode::Follow),
             Applied::KeptLastGood
         );
-        assert_eq!(c.content, GOOD);
-        assert!(c.err.is_empty());
-        let pending = c.pending.clone().unwrap();
+        assert_eq!(c.content(), GOOD);
+        assert!(c.err().is_empty());
+        let pending = c.pending().cloned().unwrap();
         assert_eq!(pending.text, BAD);
         assert!(!pending.err.is_empty());
         assert!(in_graph(&c));
@@ -848,16 +816,16 @@ mod tests {
             apply_server_text(&mut c, BAD2, ApplyMode::Follow),
             Applied::KeptLastGood
         );
-        assert_eq!(c.pending.as_ref().unwrap().text, BAD2);
-        assert_eq!(c.content, GOOD);
+        assert_eq!(c.pending().unwrap().text, BAD2);
+        assert_eq!(c.content(), GOOD);
 
         // A fix clears the pending copy.
         assert_eq!(
             apply_server_text(&mut c, GOOD2, ApplyMode::Follow),
             Applied::Updated
         );
-        assert_eq!(c.content, GOOD2);
-        assert!(c.pending.is_none());
+        assert_eq!(c.content(), GOOD2);
+        assert!(c.pending().is_none());
     }
 
     #[test]
@@ -868,7 +836,7 @@ mod tests {
             apply_server_text(&mut c, GOOD, ApplyMode::Follow),
             Applied::Updated
         );
-        assert!(c.pending.is_none());
+        assert!(c.pending().is_none());
     }
 
     #[test]
@@ -879,9 +847,9 @@ mod tests {
             apply_server_text(&mut c, BAD2, ApplyMode::Follow),
             Applied::NoGoodVersion
         );
-        assert_eq!(c.content, BAD2);
-        assert!(!c.err.is_empty());
-        assert!(c.pending.is_none());
+        assert_eq!(c.content(), BAD2);
+        assert!(!c.err().is_empty());
+        assert!(c.pending().is_none());
         assert!(!in_graph(&c));
         assert_eq!(
             apply_server_text(&mut c, BAD2, ApplyMode::Follow),
@@ -892,20 +860,21 @@ mod tests {
             apply_server_text(&mut c, GOOD, ApplyMode::Follow),
             Applied::Updated
         );
-        assert!(c.err.is_empty() && in_graph(&c));
+        assert!(c.err().is_empty() && in_graph(&c));
     }
 
     #[test]
     fn first_follow_of_invalid_server_text_has_no_good_version() {
         // Local content was fine, but it is not a server version: adopting a
         // bad server copy must not keep it as "last good".
-        let mut c = card("1", Some("a.yaml"), FollowState::Off, GOOD);
+        let mut c = parts("1", Some("a.yaml"), FollowState::Off, GOOD);
         c.filename = "renamed.yaml".to_string();
+        let mut c = c.card();
         assert!(needs_discard_confirm(&c, BAD));
         assert_eq!(begin_follow(&mut c, BAD, FollowState::Direct), Applied::NoGoodVersion);
-        assert_eq!(c.follow, FollowState::Direct);
-        assert_eq!(c.filename, "a.yaml");
-        assert_eq!(c.content, BAD);
+        assert_eq!(c.follow(), FollowState::Direct);
+        assert_eq!(c.filename(), "a.yaml");
+        assert_eq!(c.content(), BAD);
         assert!(!in_graph(&c));
         assert!(!blocks_graph(std::slice::from_ref(&c)));
     }
@@ -915,7 +884,7 @@ mod tests {
         let mut c = card("1", Some("a.yaml"), FollowState::Off, GOOD);
         assert!(!needs_discard_confirm(&c, &format!("{}\n\n", GOOD)));
         assert_eq!(begin_follow(&mut c, GOOD, FollowState::Direct), Applied::Unchanged);
-        assert_eq!(c.follow, FollowState::Direct);
+        assert_eq!(c.follow(), FollowState::Direct);
     }
 
     #[test]
@@ -923,7 +892,7 @@ mod tests {
         let mut c = card("1", Some("a.yaml"), FollowState::Off, GOOD);
         assert!(needs_discard_confirm(&c, GOOD2));
         assert_eq!(begin_follow(&mut c, GOOD2, FollowState::Direct), Applied::Updated);
-        assert_eq!(c.content, GOOD2);
+        assert_eq!(c.content(), GOOD2);
     }
 
     #[test]
@@ -931,10 +900,10 @@ mod tests {
         let mut c = card("1", Some("a.yaml"), FollowState::Direct, GOOD);
         apply_server_text(&mut c, BAD, ApplyMode::Follow);
         end_follow(&mut c);
-        assert_eq!(c.follow, FollowState::Off);
-        assert_eq!(c.content, GOOD);
-        assert_eq!(c.server_path.as_deref(), Some("a.yaml"));
-        assert!(c.pending.is_none());
+        assert_eq!(c.follow(), FollowState::Off);
+        assert_eq!(c.content(), GOOD);
+        assert_eq!(c.server_path(), Some("a.yaml"));
+        assert!(c.pending().is_none());
     }
 
     #[test]
@@ -946,7 +915,7 @@ mod tests {
         let local_broken = card("3", None, FollowState::Off, BAD);
         let cards = [followed_broken, fine, local_broken];
         assert!(blocks_graph(&cards));
-        assert_eq!(blocking_cards(&cards), [cards[2].filename.clone()]);
+        assert_eq!(blocking_cards(&cards), [cards[2].filename().to_string()]);
     }
 
     #[test]
@@ -1000,8 +969,8 @@ mod tests {
         let json =
             r#"[{"id":"x","filename":"a.yaml","content":"","sims":["A"],"server_path":"a.yaml"}]"#;
         let cards: Vec<Contract> = serde_json::from_str(json).unwrap();
-        assert_eq!(cards[0].follow, FollowState::Off);
-        assert!(cards[0].pending.is_none());
+        assert_eq!(cards[0].follow(), FollowState::Off);
+        assert!(cards[0].pending().is_none());
     }
 
     fn strs(v: &[&str]) -> Vec<String> {
@@ -1075,19 +1044,19 @@ mod tests {
         let mut c = card("1", Some("d/a.yaml"), FollowState::Off, GOOD);
         assert!(needs_discard_confirm(&c, GOOD2));
         assert_eq!(begin_follow(&mut c, GOOD2, FollowState::ViaDir), Applied::Updated);
-        assert_eq!(c.follow, FollowState::ViaDir);
-        assert_eq!(c.content, GOOD2);
+        assert_eq!(c.follow(), FollowState::ViaDir);
+        assert_eq!(c.content(), GOOD2);
 
         let sims = strs(&["A", "B"]);
         let n = followed_card("n".into(), "d/n.yaml", GOOD, &sims, FollowState::ViaDir);
-        assert_eq!(n.follow, FollowState::ViaDir);
-        assert_eq!(n.filename, "d/n.yaml");
-        assert_eq!(n.server_path.as_deref(), Some("d/n.yaml"));
+        assert_eq!(n.follow(), FollowState::ViaDir);
+        assert_eq!(n.filename(), "d/n.yaml");
+        assert_eq!(n.server_path(), Some("d/n.yaml"));
         assert!(n.is_active_in("A") && n.is_active_in("B"));
-        assert!(n.err.is_empty());
+        assert!(n.err().is_empty());
 
         let bad = followed_card("b".into(), "d/b.yaml", BAD, &sims, FollowState::ViaDir);
-        assert!(!bad.err.is_empty() && !in_graph(&bad));
+        assert!(!bad.err().is_empty() && !in_graph(&bad));
     }
 
     #[test]
@@ -1130,16 +1099,17 @@ mod tests {
         assert!(remove_vanished(&mut cards, "d/a.yaml"));
         assert!(!remove_vanished(&mut cards, "d/b.yaml"));
         assert!(!remove_vanished(&mut cards, "d/c.yaml"));
-        let ids: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
+        let ids: Vec<&str> = cards.iter().map(|c| c.id()).collect();
         assert_eq!(ids, vec!["direct", "off"]);
     }
 
     /// An unfollowed card of this filename that came from `from`.
     fn named(id: &str, filename: &str, from: Option<&str>) -> Contract {
-        Contract {
+        CardParts {
             filename: filename.to_string(),
-            ..card(id, from, FollowState::Off, GOOD)
+            ..parts(id, from, FollowState::Off, GOOD)
         }
+        .card()
     }
 
     #[test]
@@ -1241,18 +1211,18 @@ mod tests {
         let remaining = strs(&["a/b"]);
         assert_eq!(release_uncovered(&mut cards, &remaining), 1);
         prune_exclusions_to_dirs(&mut excl, &remaining);
-        assert_eq!(cards[0].follow, FollowState::Off);
-        assert_eq!(cards[0].content, GOOD);
-        assert_eq!(cards[0].server_path.as_deref(), Some("a/x.yaml"));
-        assert_eq!(cards[1].follow, FollowState::ViaDir);
-        assert_eq!(cards[2].follow, FollowState::Direct);
+        assert_eq!(cards[0].follow(), FollowState::Off);
+        assert_eq!(cards[0].content(), GOOD);
+        assert_eq!(cards[0].server_path(), Some("a/x.yaml"));
+        assert_eq!(cards[1].follow(), FollowState::ViaDir);
+        assert_eq!(cards[2].follow(), FollowState::Direct);
         assert_eq!(excl, strs(&["a/b/e.yaml"]));
 
         // Then `a/b` too.
         assert_eq!(release_uncovered(&mut cards, &[]), 1);
         prune_exclusions_to_dirs(&mut excl, &[]);
         assert!(excl.is_empty());
-        assert_eq!(cards[2].follow, FollowState::Direct);
+        assert_eq!(cards[2].follow(), FollowState::Direct);
     }
 
     #[test]
@@ -1274,7 +1244,7 @@ mod tests {
         add_exclusion(&mut excl, &e);
         end_follow(&mut c);
         assert_eq!(excl, strs(&["d/a.yaml"]));
-        assert_eq!(c.follow, FollowState::Off);
+        assert_eq!(c.follow(), FollowState::Off);
         // Already excluded: nothing more to record.
         assert_eq!(exclusion_on_release(&c, &dirs, &excl), None);
         // An excluded file changing on the server does not bring a card back.

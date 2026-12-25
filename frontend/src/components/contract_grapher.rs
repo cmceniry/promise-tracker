@@ -8,8 +8,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::contract_set::{Contract, ContractSet};
 use crate::follow::{blocks_graph, in_graph};
-use crate::models::Contract;
 use crate::utils::stored::{load, save, HeldLists, StoredList};
 use crate::utils::superagent::{declared_names, instance_names, superagent_from};
 
@@ -49,12 +49,12 @@ fn build_tracker_from_contracts(
 
         // If filtering by simulation, skip contracts not in that simulation
         if let Some(sim) = filter_sims {
-            if !contract.sims.contains(sim) {
+            if !contract.is_active_in(sim) {
                 continue;
             }
         }
 
-        items.extend(contract::read(&contract.content).items);
+        items.extend(contract::read(contract.content()).items);
     }
     tracker.add_items(items);
 
@@ -64,7 +64,7 @@ fn build_tracker_from_contracts(
 /// Main visualization container with tabs for overview and detailed view.
 #[component]
 pub fn ContractGrapher(
-    contracts: ReadSignal<Vec<Contract>>,
+    contracts: ReadSignal<ContractSet>,
     simulations: ReadSignal<Vec<String>>,
     /// False until followed cards have had their first fetch of the session;
     /// the graph waits rather than draw their stored copies and then redraw.
@@ -108,13 +108,15 @@ pub fn ContractGrapher(
         move |(sim, members): (String, Vec<String>)| -> Result<(), String> {
             let current = contracts.get_untracked();
             let sim_items: Vec<Item> = current
+                .cards()
                 .iter()
-                .filter(|c| in_graph(c) && c.sims.contains(&sim))
-                .flat_map(|c| contract::read(&c.content).items)
+                .filter(|c| in_graph(c) && c.is_active_in(&sim))
+                .flat_map(|c| contract::read(c.content()).items)
                 .collect();
             let all_items: Vec<Item> = current
+                .cards()
                 .iter()
-                .flat_map(|c| contract::read(&c.content).items)
+                .flat_map(|c| contract::read(c.content()).items)
                 .collect();
             let (_, content) = superagent_from(
                 &members,
@@ -140,7 +142,7 @@ pub fn ContractGrapher(
     // Debounced effect to rebuild trackers when contracts or simulations change
     let debounce_handle_clone = debounce_handle.clone();
     Effect::new(move |_| {
-        let current_contracts = contracts.get();
+        let current = contracts.get();
         let sims = simulations.get();
         let fold = fold_collectives.get();
         if !ready.get() {
@@ -157,6 +159,7 @@ pub fn ContractGrapher(
         let handle = Timeout::new(50, move || {
             // With no contracts the detailed view has nothing to select. The
             // trackers are still built, empty: a missing one means loading.
+            let current_contracts = current.cards();
             if current_contracts.is_empty() {
                 set_d_component.set("---".to_string());
                 set_d_behavior.set("---".to_string());
@@ -164,18 +167,18 @@ pub fn ContractGrapher(
 
             // Skip if any (unfollowed) contract has an error; a followed card
             // in error is only left out, never holds the graph back
-            if blocks_graph(&current_contracts) {
+            if blocks_graph(current_contracts) {
                 return;
             }
 
             // Build main tracker (no simulation filter)
-            let main = build_tracker_from_contracts(&current_contracts, None, fold);
+            let main = build_tracker_from_contracts(current_contracts, None, fold);
             set_main_tracker.set(Some(main));
 
             // Build per-simulation trackers
             let mut sim_map = HashMap::new();
             for sim in &sims {
-                let tracker = build_tracker_from_contracts(&current_contracts, Some(sim), fold);
+                let tracker = build_tracker_from_contracts(current_contracts, Some(sim), fold);
                 sim_map.insert(sim.clone(), tracker);
             }
             set_sim_trackers.set(sim_map);
@@ -185,7 +188,7 @@ pub fn ContractGrapher(
     });
 
     // Whether a card in error is what the views wait for
-    let blocked = Memo::new(move |_| contracts.with(|c| blocks_graph(c)));
+    let blocked = Memo::new(move |_| contracts.with(|c| blocks_graph(c.cards())));
 
     // Get component names from the main tracker
     let components = move || {

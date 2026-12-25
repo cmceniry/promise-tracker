@@ -72,11 +72,15 @@ This is a base API server capability, not a server mode. There is no flag.
 - Runtime-only (not persisted) status for the card: live / stale / error /
   missing, last update time, flash trigger.
 
+`Contract` now belongs to the set of loaded contracts, and its fields are
+closed: following changes a card through the set (`contract-set.md`, "The
+shape").
+
 Who owns the cards and their names is decided in `contract-set.md` (#58): a
 card answers to a server path by its filename as well as its `server_path`,
 and at most one card answers to any path. Where following asks whether a
 path has a card, to make one or to adopt one, that is the card it finds
-(`contract_set::answers_to`). Which card follows a path is still read from
+(`ContractSet::answers_to`). Which card follows a path is still read from
 its `server_path`.
 
 New localStorage keys:
@@ -156,7 +160,8 @@ nodes placed incrementally; vanished nodes dropped.
   alongside load. File rows also get **Follow**.
 - Following a directory:
   - Creates a `ViaDir` card for every contract under it (recursive), enabled
-    in all simulations, appended to the card list.
+    in all simulations, appended to the card list. What a new card joins is
+    the set's rule (`contract-set.md`, "The other rules").
   - **Adopts** the existing card that answers to a file's path, by its
     filename or its `server_path` (flip to `ViaDir`; both become the path),
     using the differs confirm/cancel per card. A card that answers to two

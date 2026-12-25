@@ -7,8 +7,8 @@
 
 use leptos::prelude::*;
 
+use crate::contract_set::ContractSet;
 use crate::follow::blocking_cards;
-use crate::models::Contract;
 
 /// How many cards to name before counting the rest.
 const SHOWN: usize = 5;
@@ -45,8 +45,8 @@ fn blocked_sentence(cards: &[String]) -> &'static str {
 /// Strip above the views while any card holds back the graph; nothing
 /// otherwise.
 #[component]
-pub fn BlockedStrip(contracts: ReadSignal<Vec<Contract>>) -> impl IntoView {
-    let cards = Memo::new(move |_| contracts.with(|c| blocking_cards(c)));
+pub fn BlockedStrip(contracts: ReadSignal<ContractSet>) -> impl IntoView {
+    let cards = Memo::new(move |_| contracts.with(|c| blocking_cards(c.cards())));
 
     view! {
         <Show when=move || cards.with(|c| !c.is_empty())>

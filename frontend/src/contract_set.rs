@@ -1,17 +1,20 @@
-//! The list of loaded contracts (the cards): every write to it, and its rules.
+//! The loaded contracts (the cards): the list, every write to it, and its
+//! rules.
 //!
-//! Each function here is one operation over the plain list. The signal that
-//! holds the list, storage, dialogs and fetches stay with the callers. Ids and
-//! a source of random numbers are passed in; the name of a new card is picked
-//! here, since only the list knows which are free. Nothing here touches the
-//! browser, so each rule is unit tested on the host with
+//! [`ContractSet`] holds the list privately, and each write is one of its
+//! operations. A card ([`Contract`]) is read through accessors, and its fields
+//! are seen by this module alone. The signal that holds the set
+//! (`cards_signal.rs` writes it), storage, dialogs and fetches stay with the
+//! callers. Ids and a source of random numbers are passed in; the name of a
+//! new card is picked here, since only the set knows which are free. Nothing
+//! here touches the browser, so each rule is unit tested on the host with
 //! `cargo test -p promise_tracker_frontend`.
 //!
 //! The rules (`docs/design/contract-set.md`):
 //!
 //! - an id is used once, and so is a name: a name is taken if it is any
-//!   card's filename or server path ([`answers_to`]), and a card's own names
-//!   are not taken against it;
+//!   card's filename or server path ([`ContractSet::answers_to`]), and a card's
+//!   own names are not taken against it;
 //! - a card's error follows its text;
 //! - a followed card is not edited;
 //! - a new card joins every simulation, or the one the graph names.
@@ -26,14 +29,21 @@ use std::fmt;
 use crate::follow::{
     self, apply_server_text, begin_follow, end_follow, followed_card, Applied, ApplyMode,
 };
-use crate::models::{Contract, FollowState};
+use crate::models::FollowState;
 use crate::utils::superagent::random_name;
-use crate::utils::{validate_contract_content, validate_filename};
+use crate::utils::validate_filename;
+
+mod card;
+
+#[cfg(test)]
+pub(crate) use card::CardParts;
+pub use card::Contract;
+pub(crate) use card::ReadText;
 
 /// How often a random name is tried before one is numbered.
 const RANDOM_TRIES: usize = 100;
 
-/// The heading over what [`load`] changed.
+/// The heading over what [`ContractSet::load`] changed.
 pub const REPAIRED_HEADING: &str =
     "Stored contracts were changed so that each name and id is used once.";
 
@@ -99,19 +109,11 @@ impl fmt::Display for Refused {
 /// The card that answers to a name: the one whose filename or server path it
 /// is. The name is trimmed and compared as written. An empty name is nobody's.
 /// The rules leave at most one such card; in a list that breaks them, a card
-/// of that filename comes before one of that server path.
-pub fn answers_to<'a>(list: &'a [Contract], name: &str) -> Option<&'a Contract> {
+/// of that filename comes before one of that server path. Following's planning
+/// asks it of the list it is given; everything else asks
+/// [`ContractSet::answers_to`].
+pub(crate) fn answers_to<'a>(list: &'a [Contract], name: &str) -> Option<&'a Contract> {
     answers(list.iter(), name)
-}
-
-/// Every name a card answers to: the filenames and the server paths.
-pub fn names(list: &[Contract]) -> HashSet<String> {
-    list.iter()
-        .flat_map(|c| [Some(c.filename.as_str()), c.server_path.as_deref()])
-        .flatten()
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 /// [`answers_to`], among these cards.
@@ -217,26 +219,6 @@ fn joined(joins: Joins) -> HashSet<String> {
     }
 }
 
-/// A card's error, read from its text. Every write of a text that is not
-/// following's goes through here.
-fn error_of(text: &str) -> String {
-    validate_contract_content(text)
-}
-
-/// A card that came from nowhere and follows nothing.
-fn new_card(id: String, filename: String, content: String, joins: Joins) -> Contract {
-    Contract {
-        id,
-        filename,
-        err: error_of(&content),
-        content,
-        sims: joined(joins),
-        server_path: None,
-        follow: FollowState::Off,
-        pending: None,
-    }
-}
-
 fn card_mut<'a>(list: &'a mut [Contract], id: &str) -> Option<&'a mut Contract> {
     list.iter_mut().find(|c| c.id == id)
 }
@@ -264,75 +246,6 @@ fn not_followed(card: &Contract) -> Result<(), Refused> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Asked by a user
-// ---------------------------------------------------------------------------
-
-/// Add a card with no text under a free random name, in every simulation.
-pub fn add_blank(
-    list: &mut Vec<Contract>,
-    id: String,
-    random: &mut impl FnMut() -> f64,
-    sims: &[String],
-) -> Result<(), Refused> {
-    id_free(list, &id)?;
-    let name = free_random_name(list, random);
-    list.push(new_card(id, name, String::new(), Joins::Every(sims)));
-    Ok(())
-}
-
-/// Add an uploaded file, in every simulation.
-pub fn add_upload(
-    list: &mut Vec<Contract>,
-    id: String,
-    name: &str,
-    text: String,
-    sims: &[String],
-) -> Result<(), Refused> {
-    let name = name.trim();
-    name_form(name)?;
-    name_free(list, name, None)?;
-    id_free(list, &id)?;
-    list.push(new_card(id, name.to_string(), text, Joins::Every(sims)));
-    Ok(())
-}
-
-/// Add a card made from the graph under a free random name, in the one
-/// simulation it was made in.
-pub fn add_from_graph(
-    list: &mut Vec<Contract>,
-    id: String,
-    random: &mut impl FnMut() -> f64,
-    text: String,
-    sim: &str,
-) -> Result<(), Refused> {
-    id_free(list, &id)?;
-    let name = free_random_name(list, random);
-    list.push(new_card(id, name, text, Joins::One(sim)));
-    Ok(())
-}
-
-/// Add a card loaded from the server, named for its path, in every
-/// simulation. `follow` is what following says it comes in as. The form of
-/// the name is the server's, and is not asked.
-pub fn add_from_server(
-    list: &mut Vec<Contract>,
-    id: String,
-    path: &str,
-    text: String,
-    sims: &[String],
-    follow: FollowState,
-) -> Result<(), Refused> {
-    let path = path.trim();
-    name_free(list, path, None)?;
-    id_free(list, &id)?;
-    let mut card = new_card(id, path.to_string(), text, Joins::Every(sims));
-    card.server_path = server_path_of(path);
-    card.follow = follow;
-    list.push(card);
-    Ok(())
-}
-
 /// What the edit modal returns to be saved: the card, and the name and text
 /// typed for it.
 pub struct Edit {
@@ -341,164 +254,12 @@ pub struct Edit {
     pub text: String,
 }
 
-/// Save the modal's filename and text. An empty name becomes a free random
-/// one. Gives the name saved under.
-pub fn save_edit(
-    list: &mut [Contract],
-    edit: Edit,
-    random: &mut impl FnMut() -> f64,
-) -> Result<String, Refused> {
-    let Edit { id, name, text } = edit;
-    let at = place_of(list, &id)?;
-    not_followed(&list[at])?;
-    let name = name.trim();
-    let name = if name.is_empty() {
-        free_random_name(list, random)
-    } else {
-        name_form(name)?;
-        name_free(list, name, Some(&id))?;
-        name.to_string()
-    };
-    let card = &mut list[at];
-    card.filename = name.clone();
-    card.err = error_of(&text);
-    card.content = text;
-    Ok(name)
-}
-
-/// After a push, from the card or from the modal: where to, and nothing else.
-/// The filename and the text are whatever the card has by then.
-pub fn record_push(list: &mut [Contract], id: &str, path: &str) -> Result<(), Refused> {
-    let at = place_of(list, id)?;
-    let path = server_path_of(path);
-    // A followed card is where it follows, and nowhere else.
-    if list[at].server_path != path {
-        not_followed(&list[at])?;
-    }
-    if let Some(path) = &path {
-        name_free(list, path, Some(id))?;
-    }
-    list[at].server_path = path;
-    Ok(())
-}
-
-/// Remove a card.
-pub fn delete(list: &mut Vec<Contract>, id: &str) -> Result<(), Refused> {
-    let at = place_of(list, id)?;
-    list.remove(at);
-    Ok(())
-}
-
-/// The card joins or leaves one of the simulations there are.
-pub fn toggle_simulation(
-    list: &mut [Contract],
-    id: &str,
-    sim: &str,
-    sims: &[String],
-) -> Result<(), Refused> {
-    let at = place_of(list, id)?;
-    if !sims.iter().any(|s| s == sim) {
-        return Err(Refused::NoSuchSimulation {
-            sim: sim.to_string(),
-        });
-    }
-    list[at].toggle_sim(sim);
-    Ok(())
-}
-
-/// Take a removed simulation out of every card.
-pub fn drop_simulation(list: &mut [Contract], sim: &str) {
-    for card in list.iter_mut() {
-        card.sims.remove(sim);
-    }
-}
-
-/// Put the cards in the order of `ids`. A card not named goes after those that
-/// are, in the order it had.
-pub fn reorder(list: &mut [Contract], ids: &[String]) {
-    // Only reorder if the order actually changed
-    if !list.iter().map(|c| &c.id).eq(ids.iter()) {
-        list.sort_by_key(|c| ids.iter().position(|id| *id == c.id).unwrap_or(usize::MAX));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Called by following
-// ---------------------------------------------------------------------------
-
-/// Add a card following `path`, holding the server's text, in every
-/// simulation. If a card answers to `path` none is made, which is an ordinary
-/// answer: false. True if it was added. Refuses only an id the list has.
-pub fn add_followed(
-    list: &mut Vec<Contract>,
-    id: String,
-    path: &str,
-    text: &str,
-    sims: &[String],
-    state: FollowState,
-) -> Result<bool, Refused> {
-    if answers_to(list, path).is_some() {
-        return Ok(false);
-    }
-    id_free(list, &id)?;
-    let mut card = followed_card(id, path, text, &[], state);
-    card.sims = joined(Joins::Every(sims));
-    list.push(card);
-    Ok(true)
-}
-
-/// The card starts following `path`, with the server's text in hand: its
-/// filename and server path become `path`. Gives what landing the text did.
-/// None, and nothing done, if no card has the id, if the card follows
-/// already, or if it does not answer to `path`.
-pub fn start_following(
-    list: &mut [Contract],
-    id: &str,
-    path: &str,
-    text: &str,
-    state: FollowState,
-) -> Option<Applied> {
-    let card = card_mut(list, id)?;
-    if card.follow != FollowState::Off || !is_named(card, path) {
-        return None;
-    }
-    card.server_path = Some(path.to_string());
-    Some(begin_follow(card, text, state))
-}
-
-/// The card is an ordinary card again.
-pub fn stop_following(list: &mut [Contract], id: &str) {
-    if let Some(card) = card_mut(list, id) {
-        end_follow(card);
-    }
-}
-
-/// Land a refetched text on the card following `path`. True if it visibly
-/// changed.
-pub fn land_server_text(list: &mut [Contract], path: &str, text: &str) -> bool {
-    list.iter_mut()
-        .find(|c| c.follow != FollowState::Off && c.server_path.as_deref() == Some(path))
-        .is_some_and(|card| apply_server_text(card, text, ApplyMode::Follow).landed())
-}
-
-/// Drop the `ViaDir` card of a path the server no longer has. True if it
-/// went.
-pub fn remove_vanished(list: &mut Vec<Contract>, path: &str) -> bool {
-    follow::remove_vanished(list, path)
-}
-
-/// `ViaDir` cards no followed directory contains become ordinary cards.
-/// Returns how many were released.
-pub fn release_uncovered(list: &mut [Contract], followed_dirs: &[String]) -> usize {
-    follow::release_uncovered(list, followed_dirs)
-}
-
 // ---------------------------------------------------------------------------
 // Loading
 // ---------------------------------------------------------------------------
 
-/// One thing [`load`] changed in a stored list. Its `Display` is the line the
-/// strip shows.
+/// One thing [`ContractSet::load`] changed in a stored list. Its `Display` is
+/// the line the strip shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Repair {
     /// A card whose filename an earlier card answers to has another name. It
@@ -541,89 +302,351 @@ impl fmt::Display for Repair {
     }
 }
 
-/// The stored list as the editor keeps it, and what was changed to get there.
-///
-/// Every card is read again (`recheck_stored`) and its names are trimmed,
-/// which is not reported. Then a list that breaks a rule is put right, in card
-/// order, so that the earlier card keeps what both claim, and no card is
-/// dropped:
-///
-/// - a card whose filename an earlier card answers to is renamed to the first
-///   of `name-2.yaml`, `name-3.yaml` … that no other card of the whole list
-///   answers to, and stops following;
-/// - a server path an earlier card answers to is cleared, and the card stops
-///   following. When that path is the name the card is renamed from, the
-///   rename's line says it all; otherwise each change has its line;
-/// - the later card of one id gets a new one, from `new_id`.
-pub fn load(
-    stored: Vec<Contract>,
-    new_id: &mut impl FnMut() -> String,
-) -> (Vec<Contract>, Vec<Repair>) {
-    let mut list = stored;
-    follow::recheck_stored(&mut list);
-    for card in &mut list {
-        card.filename = card.filename.trim().to_string();
-        card.server_path = card.server_path.as_deref().and_then(server_path_of);
+// ---------------------------------------------------------------------------
+// The set
+// ---------------------------------------------------------------------------
+
+/// The loaded contracts, in card order. The list is private: it is read
+/// through [`cards`](ContractSet::cards), and changed by the operations below
+/// and nothing else.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContractSet {
+    cards: Vec<Contract>,
+}
+
+impl ContractSet {
+    // Loading
+
+    /// The stored list as the editor keeps it, and what was changed to get
+    /// there.
+    ///
+    /// Every card is read again (`recheck_stored`) and its names are trimmed,
+    /// which is not reported. Then a list that breaks a rule is put right, in
+    /// card order, so that the earlier card keeps what both claim, and no card
+    /// is dropped:
+    ///
+    /// - a card whose filename an earlier card answers to is renamed to the
+    ///   first of `name-2.yaml`, `name-3.yaml` … that no other card of the
+    ///   whole list answers to, and stops following;
+    /// - a server path an earlier card answers to is cleared, and the card
+    ///   stops following. When that path is the name the card is renamed from,
+    ///   the rename's line says it all; otherwise each change has its line;
+    /// - the later card of one id gets a new one, from `new_id`.
+    pub fn load(
+        stored: Vec<Contract>,
+        new_id: &mut impl FnMut() -> String,
+    ) -> (ContractSet, Vec<Repair>) {
+        let mut list = stored;
+        follow::recheck_stored(&mut list);
+        for card in &mut list {
+            card.filename = card.filename.trim().to_string();
+            card.server_path = card.server_path.as_deref().and_then(server_path_of);
+        }
+
+        let mut repairs = Vec::new();
+        for at in 0..list.len() {
+            let (earlier, card) = (&list[..at], &list[at]);
+            let name_taken = answers(earlier.iter(), &card.filename).is_some();
+            let path_taken = card
+                .server_path
+                .as_deref()
+                .is_some_and(|path| answers(earlier.iter(), path).is_some());
+            let was_following = card.follow != FollowState::Off;
+
+            let new_name = name_taken.then(|| {
+                let others = list
+                    .iter()
+                    .enumerate()
+                    .filter(move |(i, _)| *i != at)
+                    .map(|(_, c)| c);
+                numbered(&card.filename, |name| answers(others.clone(), name).is_none())
+            });
+            let fresh_id = earlier.iter().any(|c| c.id == card.id).then(|| loop {
+                let id = new_id();
+                if !list.iter().any(|c| c.id == id) {
+                    break id;
+                }
+            });
+
+            let card = &mut list[at];
+            let cleared = if path_taken {
+                card.server_path.take()
+            } else {
+                None
+            };
+            let mut renamed_from = None;
+            if let Some(to) = new_name {
+                let from = std::mem::replace(&mut card.filename, to.clone());
+                renamed_from = Some(from.clone());
+                repairs.push(Repair::Renamed {
+                    from,
+                    to,
+                    was_following,
+                });
+            }
+            if let Some(path) = cleared.filter(|path| renamed_from.as_ref() != Some(path)) {
+                repairs.push(Repair::Unlinked {
+                    name: card.filename.clone(),
+                    path,
+                });
+            }
+            if was_following && (name_taken || path_taken) {
+                end_follow(card);
+            }
+            if let Some(id) = fresh_id {
+                card.id = id;
+                repairs.push(Repair::NewId {
+                    name: card.filename.clone(),
+                });
+            }
+        }
+        (ContractSet { cards: list }, repairs)
     }
 
-    let mut repairs = Vec::new();
-    for at in 0..list.len() {
-        let (earlier, card) = (&list[..at], &list[at]);
-        let name_taken = answers(earlier.iter(), &card.filename).is_some();
-        let path_taken = card
-            .server_path
-            .as_deref()
-            .is_some_and(|path| answers(earlier.iter(), path).is_some());
-        let was_following = card.follow != FollowState::Off;
+    // Reading
 
-        let new_name = name_taken.then(|| {
-            let others = list
-                .iter()
-                .enumerate()
-                .filter(move |(i, _)| *i != at)
-                .map(|(_, c)| c);
-            numbered(&card.filename, |name| answers(others.clone(), name).is_none())
-        });
-        let fresh_id = earlier.iter().any(|c| c.id == card.id).then(|| loop {
-            let id = new_id();
-            if !list.iter().any(|c| c.id == id) {
-                break id;
-            }
-        });
+    /// The cards, in order.
+    pub fn cards(&self) -> &[Contract] {
+        &self.cards
+    }
 
-        let card = &mut list[at];
-        let cleared = if path_taken {
-            card.server_path.take()
+    /// The card that answers to a name: the one whose filename or server path
+    /// it is. The name is trimmed and compared as written.
+    pub fn answers_to(&self, name: &str) -> Option<&Contract> {
+        answers_to(&self.cards, name)
+    }
+
+    /// Every name a card answers to: the filenames and the server paths.
+    pub fn names(&self) -> HashSet<String> {
+        self.cards
+            .iter()
+            .flat_map(|c| [Some(c.filename.as_str()), c.server_path.as_deref()])
+            .flatten()
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    // Asked by a user
+
+    /// Add a card with no text under a free random name, in every simulation.
+    pub fn add_blank(
+        &mut self,
+        id: String,
+        random: &mut impl FnMut() -> f64,
+        sims: &[String],
+    ) -> Result<(), Refused> {
+        id_free(&self.cards, &id)?;
+        let name = free_random_name(&self.cards, random);
+        let sims = joined(Joins::Every(sims));
+        self.cards.push(Contract::with_text(id, name, String::new(), sims));
+        Ok(())
+    }
+
+    /// Add an uploaded file, in every simulation.
+    pub fn add_upload(
+        &mut self,
+        id: String,
+        name: &str,
+        text: String,
+        sims: &[String],
+    ) -> Result<(), Refused> {
+        let name = name.trim();
+        name_form(name)?;
+        name_free(&self.cards, name, None)?;
+        id_free(&self.cards, &id)?;
+        let sims = joined(Joins::Every(sims));
+        self.cards.push(Contract::with_text(id, name.to_string(), text, sims));
+        Ok(())
+    }
+
+    /// Add a card made from the graph under a free random name, in the one
+    /// simulation it was made in.
+    pub fn add_from_graph(
+        &mut self,
+        id: String,
+        random: &mut impl FnMut() -> f64,
+        text: String,
+        sim: &str,
+    ) -> Result<(), Refused> {
+        id_free(&self.cards, &id)?;
+        let name = free_random_name(&self.cards, random);
+        let sims = joined(Joins::One(sim));
+        self.cards.push(Contract::with_text(id, name, text, sims));
+        Ok(())
+    }
+
+    /// Add a card loaded from the server, named for its path, in every
+    /// simulation. `follow` is what following says it comes in as. The form of
+    /// the name is the server's, and is not asked.
+    pub fn add_from_server(
+        &mut self,
+        id: String,
+        path: &str,
+        text: String,
+        sims: &[String],
+        follow: FollowState,
+    ) -> Result<(), Refused> {
+        let path = path.trim();
+        name_free(&self.cards, path, None)?;
+        id_free(&self.cards, &id)?;
+        let mut card = Contract::with_text(id, path.to_string(), text, joined(Joins::Every(sims)));
+        card.server_path = server_path_of(path);
+        card.follow = follow;
+        self.cards.push(card);
+        Ok(())
+    }
+
+    /// Save the modal's filename and text. An empty name becomes a free random
+    /// one. Gives the name saved under.
+    pub fn save_edit(
+        &mut self,
+        edit: Edit,
+        random: &mut impl FnMut() -> f64,
+    ) -> Result<String, Refused> {
+        let Edit { id, name, text } = edit;
+        let at = place_of(&self.cards, &id)?;
+        not_followed(&self.cards[at])?;
+        let name = name.trim();
+        let name = if name.is_empty() {
+            free_random_name(&self.cards, random)
         } else {
-            None
+            name_form(name)?;
+            name_free(&self.cards, name, Some(&id))?;
+            name.to_string()
         };
-        let mut renamed_from = None;
-        if let Some(to) = new_name {
-            let from = std::mem::replace(&mut card.filename, to.clone());
-            renamed_from = Some(from.clone());
-            repairs.push(Repair::Renamed {
-                from,
-                to,
-                was_following,
+        let card = &mut self.cards[at];
+        card.filename = name.clone();
+        card.set_text(text);
+        Ok(name)
+    }
+
+    /// After a push, from the card or from the modal: where to, and nothing
+    /// else. The filename and the text are whatever the card has by then.
+    pub fn record_push(&mut self, id: &str, path: &str) -> Result<(), Refused> {
+        let at = place_of(&self.cards, id)?;
+        let path = server_path_of(path);
+        // A followed card is where it follows, and nowhere else.
+        if self.cards[at].server_path != path {
+            not_followed(&self.cards[at])?;
+        }
+        if let Some(path) = &path {
+            name_free(&self.cards, path, Some(id))?;
+        }
+        self.cards[at].server_path = path;
+        Ok(())
+    }
+
+    /// Remove a card.
+    pub fn delete(&mut self, id: &str) -> Result<(), Refused> {
+        let at = place_of(&self.cards, id)?;
+        self.cards.remove(at);
+        Ok(())
+    }
+
+    /// The card joins or leaves one of the simulations there are.
+    pub fn toggle_simulation(
+        &mut self,
+        id: &str,
+        sim: &str,
+        sims: &[String],
+    ) -> Result<(), Refused> {
+        let at = place_of(&self.cards, id)?;
+        if !sims.iter().any(|s| s == sim) {
+            return Err(Refused::NoSuchSimulation {
+                sim: sim.to_string(),
             });
         }
-        if let Some(path) = cleared.filter(|path| renamed_from.as_ref() != Some(path)) {
-            repairs.push(Repair::Unlinked {
-                name: card.filename.clone(),
-                path,
-            });
+        self.cards[at].toggle_sim(sim);
+        Ok(())
+    }
+
+    /// Take a removed simulation out of every card.
+    pub fn drop_simulation(&mut self, sim: &str) {
+        for card in self.cards.iter_mut() {
+            card.sims.remove(sim);
         }
-        if was_following && (name_taken || path_taken) {
+    }
+
+    /// Put the cards in the order of `ids`. A card not named goes after those
+    /// that are, in the order it had.
+    pub fn reorder(&mut self, ids: &[String]) {
+        // Only reorder if the order actually changed
+        if !self.cards.iter().map(|c| &c.id).eq(ids.iter()) {
+            self.cards.sort_by_key(|c| ids.iter().position(|id| *id == c.id).unwrap_or(usize::MAX));
+        }
+    }
+
+    // Called by following
+
+    /// Add a card following `path`, holding the server's text, in every
+    /// simulation. If a card answers to `path` none is made, which is an
+    /// ordinary answer: false. True if it was added. Refuses only an id the
+    /// list has.
+    pub fn add_followed(
+        &mut self,
+        id: String,
+        path: &str,
+        text: &str,
+        sims: &[String],
+        state: FollowState,
+    ) -> Result<bool, Refused> {
+        if answers_to(&self.cards, path).is_some() {
+            return Ok(false);
+        }
+        id_free(&self.cards, &id)?;
+        let mut card = followed_card(id, path, text, &[], state);
+        card.sims = joined(Joins::Every(sims));
+        self.cards.push(card);
+        Ok(true)
+    }
+
+    /// The card starts following `path`, with the server's text in hand: its
+    /// filename and server path become `path`. Gives what landing the text did.
+    /// None, and nothing done, if no card has the id, if the card follows
+    /// already, or if it does not answer to `path`.
+    pub fn start_following(
+        &mut self,
+        id: &str,
+        path: &str,
+        text: &str,
+        state: FollowState,
+    ) -> Option<Applied> {
+        let card = card_mut(&mut self.cards, id)?;
+        if card.follow != FollowState::Off || !is_named(card, path) {
+            return None;
+        }
+        card.server_path = Some(path.to_string());
+        Some(begin_follow(card, text, state))
+    }
+
+    /// The card is an ordinary card again.
+    pub fn stop_following(&mut self, id: &str) {
+        if let Some(card) = card_mut(&mut self.cards, id) {
             end_follow(card);
         }
-        if let Some(id) = fresh_id {
-            card.id = id;
-            repairs.push(Repair::NewId {
-                name: card.filename.clone(),
-            });
-        }
     }
-    (list, repairs)
+
+    /// Land a refetched text on the card following `path`. True if it visibly
+    /// changed.
+    pub fn land_server_text(&mut self, path: &str, text: &str) -> bool {
+        self.cards
+            .iter_mut()
+            .find(|c| c.follow != FollowState::Off && c.server_path.as_deref() == Some(path))
+            .is_some_and(|card| apply_server_text(card, text, ApplyMode::Follow).landed())
+    }
+
+    /// Drop the `ViaDir` card of a path the server no longer has. True if it
+    /// went.
+    pub fn remove_vanished(&mut self, path: &str) -> bool {
+        follow::remove_vanished(&mut self.cards, path)
+    }
+
+    /// `ViaDir` cards no followed directory contains become ordinary cards.
+    /// Returns how many were released.
+    pub fn release_uncovered(&mut self, followed_dirs: &[String]) -> usize {
+        follow::release_uncovered(&mut self.cards, followed_dirs)
+    }
 }
 
 /// One test for each write, and for each rule where it is applied.
@@ -656,8 +679,11 @@ pub fn load(
 ///   `the_trimmed_name_is_the_name`,
 ///   `the_form_of_a_name_is_asked_of_a_user_and_not_of_the_server`,
 ///   `an_empty_name_is_saved_under_a_free_random_one`.
-/// - **A card's error follows its text.** The tests of an upload, a card from
-///   the server, a card from the graph and a save, above.
+/// - **A card's error follows its text.** For every way a card is made:
+///   `a_card_made_by_each_way_in_has_the_error_of_its_text`. A save and a push
+///   that waited: their tests, above and below. Following's writes:
+///   `a_refetched_text_lands_on_the_card_following_the_path`,
+///   `a_card_starts_following_with_the_servers_text_even_one_that_does_not_read`.
 /// - **A followed card is not edited.**
 ///   `a_save_of_a_followed_card_is_refused`,
 ///   `a_push_from_the_card_of_a_followed_card_is_refused_unless_it_is_to_the_file_it_follows`.
@@ -672,7 +698,7 @@ pub fn load(
 /// - **A refusal is a sentence, and changes nothing.**
 ///   `each_refusal_says_its_sentence`,
 ///   `a_name_that_is_a_filename_and_a_server_path_gets_the_filename_sentence`,
-///   and each test of a refusal compares the list with what it was.
+///   `every_operation_that_is_refused_leaves_the_set_as_it_was`.
 /// - **A write that lands after a wait checks again.** The list changes between
 ///   what the caller saw and the write:
 ///   `an_upload_whose_name_gained_a_card_while_it_was_read_is_refused`,
@@ -706,6 +732,7 @@ pub fn load(
 mod tests {
     use super::*;
     use crate::models::PendingServerCopy;
+    use crate::utils::validate_contract_content;
 
     const GOOD: &str = "kind: Agent\nname: a\n";
     const GOOD2: &str = "kind: Agent\nname: b\n";
@@ -733,6 +760,11 @@ mod tests {
 
     fn local(id: &str, name: &str) -> Contract {
         card(id, name, None, Off)
+    }
+
+    /// A set of these cards as they are, broken rules and all.
+    fn set(cards: Vec<Contract>) -> ContractSet {
+        ContractSet { cards }
     }
 
     fn ids(list: &[Contract]) -> Vec<&str> {
@@ -832,11 +864,11 @@ mod tests {
     #[test]
     fn a_name_is_answered_by_the_card_whose_filename_or_server_path_it_is() {
         // The first came from `a.yaml` and was renamed.
-        let list = vec![
+        let list = set(vec![
             card("1", "b.yaml", Some("a.yaml"), Off),
             local("2", "c.yaml"),
-        ];
-        let who = |name: &str| answers_to(&list, name).map(|c| c.id.as_str());
+        ]);
+        let who = |name: &str| list.answers_to(name).map(|c| c.id.as_str());
         assert_eq!(who("b.yaml"), Some("1"));
         assert_eq!(who("a.yaml"), Some("1"));
         assert_eq!(who("c.yaml"), Some("2"));
@@ -845,7 +877,7 @@ mod tests {
         assert_eq!(who("C.yaml"), None);
         assert_eq!(who("c"), None);
         assert_eq!(
-            names(&list),
+            list.names(),
             ["a.yaml", "b.yaml", "c.yaml"].map(String::from).into()
         );
     }
@@ -853,36 +885,37 @@ mod tests {
     #[test]
     fn an_empty_name_takes_nothing_and_is_never_taken() {
         let list = vec![local("1", ""), local("2", "")];
-        assert!(answers_to(&list, "").is_none());
-        assert!(answers_to(&list, "  ").is_none());
-        assert!(names(&list).is_empty());
+        let nameless = set(list.clone());
+        assert!(nameless.answers_to("").is_none());
+        assert!(nameless.answers_to("  ").is_none());
+        assert!(nameless.names().is_empty());
         // Two cards with no name break no rule.
-        let (loaded, repairs) = load(list.clone(), &mut counting());
-        assert_eq!(loaded, list);
+        let (loaded, repairs) = ContractSet::load(list.clone(), &mut counting());
+        assert_eq!(loaded.cards, list);
         assert_eq!(repairs, []);
     }
 
     #[test]
     fn the_trimmed_name_is_the_name() {
         let sims = strs(&["A"]);
-        let mut list = vec![local("1", "a.yaml"), local("2", "b.yaml")];
+        let mut list = set(vec![local("1", "a.yaml"), local("2", "b.yaml")]);
         // It is what is compared,
         assert_eq!(
-            save_edit(&mut list, edit("2", "  a.yaml ", GOOD), &mut unasked()),
+            list.save_edit(edit("2", "  a.yaml ", GOOD), &mut unasked()),
             Err(filename_taken("a.yaml"))
         );
-        assert_eq!(answers_to(&list, " b.yaml\n").map(|c| c.id.as_str()), Some("2"));
+        assert_eq!(list.answers_to(" b.yaml\n").map(|c| c.id.as_str()), Some("2"));
         // and what is stored.
         assert_eq!(
-            save_edit(&mut list, edit("2", "  c.yaml ", GOOD), &mut unasked()),
+            list.save_edit(edit("2", "  c.yaml ", GOOD), &mut unasked()),
             Ok("c.yaml".to_string())
         );
-        assert_eq!(add_upload(&mut list, "3".into(), " d.yaml ", GOOD.into(), &sims), Ok(()));
-        let from_server = add_from_server(&mut list, "4".into(), " e/f.yaml ", GOOD.into(), &sims, Off);
+        assert_eq!(list.add_upload("3".into(), " d.yaml ", GOOD.into(), &sims), Ok(()));
+        let from_server = list.add_from_server("4".into(), " e/f.yaml ", GOOD.into(), &sims, Off);
         assert_eq!(from_server, Ok(()));
-        assert_eq!(record_push(&mut list, "3", " d.yaml "), Ok(()));
+        assert_eq!(list.record_push("3", " d.yaml "), Ok(()));
         assert_eq!(
-            list,
+            list.cards,
             [
                 local("1", "a.yaml"),
                 local("2", "c.yaml"),
@@ -898,47 +931,47 @@ mod tests {
         let name = "Controller-Manager.yml";
         let form = Refused::NameForm(validate_filename(name).expect("the name rule refuses it"));
 
-        let mut list = vec![local("1", "a.yaml")];
+        let mut list = set(vec![local("1", "a.yaml")]);
         let before = list.clone();
         assert_eq!(
-            add_upload(&mut list, "2".into(), name, GOOD.into(), &sims),
+            list.add_upload("2".into(), name, GOOD.into(), &sims),
             Err(form.clone())
         );
         assert_eq!(
-            save_edit(&mut list, edit("1", name, GOOD2), &mut unasked()),
+            list.save_edit(edit("1", name, GOOD2), &mut unasked()),
             Err(form.clone())
         );
         assert_eq!(list, before);
 
         // A name from the server is the server's.
-        assert_eq!(add_from_server(&mut list, "3".into(), name, GOOD.into(), &sims, Off), Ok(()));
-        assert_eq!(add_followed(&mut list, "4".into(), "d/Other.yml", GOOD, &sims, Direct), Ok(true));
-        assert_eq!(filenames(&list), ["a.yaml", name, "d/Other.yml"]);
+        assert_eq!(list.add_from_server("3".into(), name, GOOD.into(), &sims, Off), Ok(()));
+        assert_eq!(list.add_followed("4".into(), "d/Other.yml", GOOD, &sims, Direct), Ok(true));
+        assert_eq!(filenames(&list.cards), ["a.yaml", name, "d/Other.yml"]);
         // Such a card is not saved under that name: the gap #76 closes.
-        assert_eq!(save_edit(&mut list, edit("3", name, GOOD2), &mut unasked()), Err(form));
+        assert_eq!(list.save_edit(edit("3", name, GOOD2), &mut unasked()), Err(form));
     }
 
     #[test]
     fn a_cards_own_names_are_not_taken_against_it() {
         // It came from `a.yaml` and was renamed `b.yaml`.
-        let mut list = vec![
+        let mut list = set(vec![
             card("1", "b.yaml", Some("a.yaml"), Off),
             local("2", "c.yaml"),
-        ];
+        ]);
         // Saved under the name it has,
         assert_eq!(
-            save_edit(&mut list, edit("1", "b.yaml", GOOD2), &mut unasked()),
+            list.save_edit(edit("1", "b.yaml", GOOD2), &mut unasked()),
             Ok("b.yaml".to_string())
         );
         // and renamed back.
         assert_eq!(
-            save_edit(&mut list, edit("1", "a.yaml", GOOD2), &mut unasked()),
+            list.save_edit(edit("1", "a.yaml", GOOD2), &mut unasked()),
             Ok("a.yaml".to_string())
         );
         // A push to the path it has.
-        assert_eq!(record_push(&mut list, "1", "a.yaml"), Ok(()));
+        assert_eq!(list.record_push("1", "a.yaml"), Ok(()));
         assert_eq!(
-            list[0],
+            list.cards[0],
             Contract {
                 content: GOOD2.to_string(),
                 ..card("1", "a.yaml", Some("a.yaml"), Off)
@@ -946,7 +979,7 @@ mod tests {
         );
         // They are taken against any other card.
         assert_eq!(
-            save_edit(&mut list, edit("2", "a.yaml", GOOD), &mut unasked()),
+            list.save_edit(edit("2", "a.yaml", GOOD), &mut unasked()),
             Err(filename_taken("a.yaml"))
         );
     }
@@ -954,21 +987,21 @@ mod tests {
     #[test]
     fn an_empty_name_is_saved_under_a_free_random_one() {
         // `bbbbbbbb.yaml` is where the third card came from.
-        let mut list = vec![
+        let mut list = set(vec![
             local("1", ""),
             local("2", "aaaaaaaa.yaml"),
             card("3", "x.yaml", Some("bbbbbbbb.yaml"), Off),
-        ];
+        ]);
         // The first two names the source gives are taken.
         let mut random = spelling(&["aaaaaaaa", "bbbbbbbb", "cccccccc"]);
-        let saved = save_edit(&mut list, edit("1", "   ", GOOD2), &mut random);
+        let saved = list.save_edit(edit("1", "   ", GOOD2), &mut random);
         assert_eq!(saved, Ok("cccccccc.yaml".to_string()));
         let saved = saved.unwrap();
         // No other card answers to it, and the card is now called it.
-        assert!(answers_to(&list[1..], &saved).is_none());
-        assert_eq!(list[0].filename, saved);
+        assert!(answers_to(&list.cards[1..], &saved).is_none());
+        assert_eq!(list.cards[0].filename, saved);
         assert_eq!(
-            list,
+            list.cards,
             [
                 Contract {
                     content: GOOD2.to_string(),
@@ -984,24 +1017,24 @@ mod tests {
     fn when_no_random_name_is_free_the_last_one_tried_is_numbered() {
         let sims = strs(&["A"]);
         // `aaaaaaaa-2.yaml` is where the second card came from.
-        let mut list = vec![
+        let mut list = set(vec![
             local("1", "aaaaaaaa.yaml"),
             card("2", "x.yaml", Some("aaaaaaaa-2.yaml"), Off),
-        ];
+        ]);
         // A source that gives one name for ever.
         let mut asked = 0;
         let mut random = || {
             asked += 1;
             0.0
         };
-        assert_eq!(add_blank(&mut list, "3".into(), &mut random, &sims), Ok(()));
+        assert_eq!(list.add_blank("3".into(), &mut random, &sims), Ok(()));
         assert_eq!(asked, RANDOM_TRIES * 8);
-        assert_eq!(add_from_graph(&mut list, "4".into(), &mut || 0.0, GOOD.into(), "A"), Ok(()));
+        assert_eq!(list.add_from_graph("4".into(), &mut || 0.0, GOOD.into(), "A"), Ok(()));
         assert_eq!(
-            filenames(&list),
+            filenames(&list.cards),
             ["aaaaaaaa.yaml", "x.yaml", "aaaaaaaa-3.yaml", "aaaaaaaa-4.yaml"]
         );
-        assert_each_name_once(&list);
+        assert_each_name_once(&list.cards);
     }
 
     // The table
@@ -1026,7 +1059,7 @@ mod tests {
     }
 
     /// The list after an operation, and the refusal if there was one.
-    type Row = fn(Vec<Contract>) -> (Vec<Contract>, Option<Refused>);
+    type Row = fn(ContractSet) -> (ContractSet, Option<Refused>);
 
     #[test]
     fn every_operation_that_sets_a_filename_asks_who_answers_to_it() {
@@ -1041,7 +1074,7 @@ mod tests {
             (
                 "add_blank",
                 |mut list| {
-                    let result = add_blank(&mut list, "3".into(), &mut random(), &sims());
+                    let result = list.add_blank("3".into(), &mut random(), &sims());
                     (list, result.err())
                 },
                 Does::TakesAnotherName("cccccccc.yaml"),
@@ -1050,7 +1083,7 @@ mod tests {
                 "add_from_graph",
                 |mut list| {
                     let result =
-                        add_from_graph(&mut list, "3".into(), &mut random(), GOOD.into(), "A");
+                        list.add_from_graph("3".into(), &mut random(), GOOD.into(), "A");
                     (list, result.err())
                 },
                 Does::TakesAnotherName("cccccccc.yaml"),
@@ -1058,7 +1091,7 @@ mod tests {
             (
                 "add_upload",
                 |mut list| {
-                    let result = add_upload(&mut list, "3".into(), NAME, GOOD.into(), &sims());
+                    let result = list.add_upload("3".into(), NAME, GOOD.into(), &sims());
                     (list, result.err())
                 },
                 Does::Refuses,
@@ -1067,7 +1100,7 @@ mod tests {
                 "add_from_server",
                 |mut list| {
                     let result =
-                        add_from_server(&mut list, "3".into(), NAME, GOOD.into(), &sims(), Off);
+                        list.add_from_server("3".into(), NAME, GOOD.into(), &sims(), Off);
                     (list, result.err())
                 },
                 Does::Refuses,
@@ -1075,7 +1108,7 @@ mod tests {
             (
                 "save_edit",
                 |mut list| {
-                    let result = save_edit(&mut list, edit("2", NAME, GOOD2), &mut unasked());
+                    let result = list.save_edit(edit("2", NAME, GOOD2), &mut unasked());
                     (list, result.err())
                 },
                 Does::Refuses,
@@ -1083,7 +1116,7 @@ mod tests {
             (
                 "add_followed",
                 |mut list| {
-                    let result = add_followed(&mut list, "3".into(), NAME, GOOD2, &sims(), ViaDir);
+                    let result = list.add_followed("3".into(), NAME, GOOD2, &sims(), ViaDir);
                     assert_ne!(result, Ok(true));
                     (list, result.err())
                 },
@@ -1092,7 +1125,7 @@ mod tests {
             (
                 "start_following, for the card that answers to the name",
                 |mut list| {
-                    let applied = start_following(&mut list, "1", NAME, GOOD, Direct);
+                    let applied = list.start_following("1", NAME, GOOD, Direct);
                     assert_eq!(applied, Some(Applied::Unchanged));
                     (list, None)
                 },
@@ -1101,7 +1134,7 @@ mod tests {
             (
                 "start_following, for another card",
                 |mut list| {
-                    assert_eq!(start_following(&mut list, "2", NAME, GOOD2, Direct), None);
+                    assert_eq!(list.start_following("2", NAME, GOOD2, Direct), None);
                     (list, None)
                 },
                 Does::Nothing,
@@ -1110,8 +1143,8 @@ mod tests {
                 "load",
                 |mut list| {
                     // A third stored card, of the name.
-                    list.push(local("3", NAME));
-                    let (list, repairs) = load(list, &mut counting());
+                    list.cards.push(local("3", NAME));
+                    let (list, repairs) = ContractSet::load(list.cards, &mut counting());
                     assert_eq!(repairs.len(), 1, "{repairs:?}");
                     (list, None)
                 },
@@ -1126,9 +1159,9 @@ mod tests {
             server_path_taken(NAME, "a.yaml"),
         );
         for (first, refusal) in [has_it, came_from_it] {
-            let before = vec![first, local("2", "z.yaml")];
+            let before = set(vec![first, local("2", "z.yaml")]);
             for (operation, row, does) in &rows {
-                let told = format!("{operation}, where the first card is {:?}", before[0]);
+                let told = format!("{operation}, where the first card is {:?}", before.cards[0]);
                 let (after, refused) = row(before.clone());
                 match does {
                     Does::Refuses => {
@@ -1137,8 +1170,8 @@ mod tests {
                     }
                     Does::TakesAnotherName(name) => {
                         assert_eq!(refused, None, "{told}");
-                        assert_eq!(after[..2], before[..], "{told}");
-                        assert_eq!(filenames(&after[2..]), [*name], "{told}");
+                        assert_eq!(after.cards[..2], before.cards[..], "{told}");
+                        assert_eq!(filenames(&after.cards[2..]), [*name], "{told}");
                     }
                     Does::Nothing => {
                         assert_eq!(refused, None, "{told}");
@@ -1147,10 +1180,53 @@ mod tests {
                     Does::ThatCardFollows => {
                         assert_eq!(refused, None, "{told}");
                         let follows = card("1", NAME, Some(NAME), Direct);
-                        assert_eq!(after, [follows, before[1].clone()], "{told}");
+                        assert_eq!(after.cards, [follows, before.cards[1].clone()], "{told}");
                     }
                 }
-                assert_each_name_once(&after);
+                assert_each_name_once(&after.cards);
+            }
+        }
+    }
+
+    // The error
+
+    #[test]
+    fn a_card_made_by_each_way_in_has_the_error_of_its_text() {
+        let sims = strs(&["A"]);
+        for text in [GOOD, BAD] {
+            // Stored with an error that is not that of its text.
+            let stored = CardParts {
+                id: "1".to_string(),
+                filename: "a.yaml".to_string(),
+                content: text.to_string(),
+                err: "an old error".to_string(),
+                ..CardParts::default()
+            };
+            // Stored with none, whether or not it reads.
+            let unread = CardParts {
+                id: "2".to_string(),
+                filename: "b.yaml".to_string(),
+                content: text.to_string(),
+                ..CardParts::default()
+            };
+            let (mut list, _) =
+                ContractSet::load(vec![stored.card(), unread.card()], &mut counting());
+
+            let random = &mut spelling(&["aaaaaaaa", "bbbbbbbb"]);
+            assert_eq!(list.add_blank("3".into(), random, &sims), Ok(()));
+            assert_eq!(list.add_from_graph("4".into(), random, text.into(), "A"), Ok(()));
+            assert_eq!(list.add_upload("5".into(), "c.yaml", text.into(), &sims), Ok(()));
+            let from_server = list.add_from_server("6".into(), "d.yaml", text.into(), &sims, Off);
+            assert_eq!(from_server, Ok(()));
+            assert_eq!(list.add_followed("7".into(), "e.yaml", text, &sims, Direct), Ok(true));
+
+            assert_eq!(ids(list.cards()), ["1", "2", "3", "4", "5", "6", "7"]);
+            for c in list.cards() {
+                // All but the blank card have the text.
+                let shown = if c.id() == "3" { "" } else { text };
+                assert_eq!(c.content(), shown);
+                assert_eq!(c.err(), validate_contract_content(shown), "{c:#?}");
+                assert_eq!(c.err().is_empty(), shown != BAD, "{c:#?}");
             }
         }
     }
@@ -1197,50 +1273,190 @@ mod tests {
     fn a_name_that_is_a_filename_and_a_server_path_gets_the_filename_sentence() {
         let sims = strs(&["A"]);
         // One card's filename and server path.
-        let mut list = vec![card("1", "b.yaml", Some("b.yaml"), Off)];
+        let mut list = set(vec![card("1", "b.yaml", Some("b.yaml"), Off)]);
         assert_eq!(
-            add_upload(&mut list, "2".into(), "b.yaml", GOOD.into(), &sims),
+            list.add_upload("2".into(), "b.yaml", GOOD.into(), &sims),
             Err(filename_taken("b.yaml"))
         );
         // And in a list that breaks the rule: one card's server path, another's
         // filename.
-        let mut list = vec![
+        let mut list = set(vec![
             card("1", "a.yaml", Some("b.yaml"), Off),
             local("2", "b.yaml"),
-        ];
+        ]);
         assert_eq!(
-            add_upload(&mut list, "3".into(), "b.yaml", GOOD.into(), &sims),
+            list.add_upload("3".into(), "b.yaml", GOOD.into(), &sims),
             Err(filename_taken("b.yaml"))
         );
     }
 
     #[test]
+    fn every_operation_that_is_refused_leaves_the_set_as_it_was() {
+        fn sims() -> Vec<String> {
+            vec!["A".to_string()]
+        }
+        fn random() -> impl FnMut() -> f64 {
+            spelling(&["cccccccc"])
+        }
+        /// What an operation was refused with, if it was.
+        type Asked = fn(&mut ContractSet) -> Option<Refused>;
+        let id_taken = Refused::IdTaken {
+            id: "1".to_string(),
+        };
+        let sentence = validate_filename("B.yaml").expect("the name rule refuses it");
+        let form = Refused::NameForm(sentence);
+        let no_such = Refused::NoSuchSimulation {
+            sim: "F".to_string(),
+        };
+        let came_from = server_path_taken("d.yaml", "c.yaml");
+        let rows: Vec<(&str, Asked, Refused)> = vec![
+            (
+                "add_blank, its id",
+                |c| c.add_blank("1".into(), &mut random(), &sims()).err(),
+                id_taken.clone(),
+            ),
+            (
+                "add_upload, its id",
+                |c| c.add_upload("1".into(), "e.yaml", GOOD2.into(), &sims()).err(),
+                id_taken.clone(),
+            ),
+            (
+                "add_upload, the name's form",
+                |c| c.add_upload("9".into(), "B.yaml", GOOD2.into(), &sims()).err(),
+                form.clone(),
+            ),
+            (
+                "add_upload, a filename",
+                |c| c.add_upload("9".into(), "a.yaml", GOOD2.into(), &sims()).err(),
+                filename_taken("a.yaml"),
+            ),
+            (
+                "add_upload, a server path",
+                |c| c.add_upload("9".into(), "d.yaml", GOOD2.into(), &sims()).err(),
+                came_from.clone(),
+            ),
+            (
+                "add_from_graph, its id",
+                |c| c.add_from_graph("1".into(), &mut random(), GOOD2.into(), "A").err(),
+                id_taken.clone(),
+            ),
+            (
+                "add_from_server, its id",
+                |c| c.add_from_server("1".into(), "e.yaml", GOOD2.into(), &sims(), Off).err(),
+                id_taken.clone(),
+            ),
+            (
+                "add_from_server, a filename",
+                |c| c.add_from_server("9".into(), "a.yaml", GOOD2.into(), &sims(), Off).err(),
+                filename_taken("a.yaml"),
+            ),
+            (
+                "add_from_server, a server path",
+                |c| c.add_from_server("9".into(), "d.yaml", GOOD2.into(), &sims(), Off).err(),
+                came_from.clone(),
+            ),
+            (
+                "save_edit, no such card",
+                |c| c.save_edit(edit("9", "e.yaml", GOOD2), &mut unasked()).err(),
+                Refused::Gone,
+            ),
+            (
+                "save_edit, a followed card",
+                |c| c.save_edit(edit("2", "e.yaml", GOOD2), &mut unasked()).err(),
+                followed("b.yaml"),
+            ),
+            (
+                "save_edit, the name's form",
+                |c| c.save_edit(edit("1", "B.yaml", GOOD2), &mut unasked()).err(),
+                form,
+            ),
+            (
+                "save_edit, a filename",
+                |c| c.save_edit(edit("1", "b.yaml", GOOD2), &mut unasked()).err(),
+                filename_taken("b.yaml"),
+            ),
+            (
+                "save_edit, a server path",
+                |c| c.save_edit(edit("1", "d.yaml", GOOD2), &mut unasked()).err(),
+                came_from.clone(),
+            ),
+            (
+                "record_push, no such card",
+                |c| c.record_push("9", "e.yaml").err(),
+                Refused::Gone,
+            ),
+            (
+                "record_push, a followed card",
+                |c| c.record_push("2", "e.yaml").err(),
+                followed("b.yaml"),
+            ),
+            (
+                "record_push, a filename",
+                |c| c.record_push("1", "b.yaml").err(),
+                filename_taken("b.yaml"),
+            ),
+            (
+                "record_push, a server path",
+                |c| c.record_push("1", "d.yaml").err(),
+                came_from,
+            ),
+            ("delete, no such card", |c| c.delete("9").err(), Refused::Gone),
+            (
+                "toggle_simulation, no such card",
+                |c| c.toggle_simulation("9", "A", &sims()).err(),
+                Refused::Gone,
+            ),
+            (
+                "toggle_simulation, no such simulation",
+                |c| c.toggle_simulation("1", "F", &sims()).err(),
+                no_such,
+            ),
+            (
+                "add_followed, its id",
+                |c| c.add_followed("1".into(), "e.yaml", GOOD2, &sims(), Direct).err(),
+                id_taken,
+            ),
+        ];
+
+        let before = set(vec![
+            local("1", "a.yaml"),
+            card("2", "b.yaml", Some("b.yaml"), Direct),
+            card("3", "c.yaml", Some("d.yaml"), Off),
+        ]);
+        for (told, asked, refusal) in rows {
+            let mut after = before.clone();
+            assert_eq!(asked(&mut after), Some(refusal), "{told}");
+            assert_eq!(after, before, "{told}");
+        }
+    }
+
+    #[test]
     fn an_id_the_list_has_is_refused_by_every_add() {
         let sims = strs(&["A"]);
-        let mut list = vec![local("1", "a.yaml")];
+        let mut list = set(vec![local("1", "a.yaml")]);
         let before = list.clone();
         let refused = Refused::IdTaken {
             id: "1".to_string(),
         };
         let id = || "1".to_string();
         assert_eq!(
-            add_blank(&mut list, id(), &mut spelling(&["cccccccc"]), &sims),
+            list.add_blank(id(), &mut spelling(&["cccccccc"]), &sims),
             Err(refused.clone())
         );
         assert_eq!(
-            add_upload(&mut list, id(), "b.yaml", GOOD.into(), &sims),
+            list.add_upload(id(), "b.yaml", GOOD.into(), &sims),
             Err(refused.clone())
         );
         assert_eq!(
-            add_from_graph(&mut list, id(), &mut spelling(&["cccccccc"]), GOOD.into(), "A"),
+            list.add_from_graph(id(), &mut spelling(&["cccccccc"]), GOOD.into(), "A"),
             Err(refused.clone())
         );
         assert_eq!(
-            add_from_server(&mut list, id(), "b.yaml", GOOD.into(), &sims, Off),
+            list.add_from_server(id(), "b.yaml", GOOD.into(), &sims, Off),
             Err(refused.clone())
         );
         assert_eq!(
-            add_followed(&mut list, id(), "b.yaml", GOOD, &sims, Direct),
+            list.add_followed(id(), "b.yaml", GOOD, &sims, Direct),
             Err(refused)
         );
         assert_eq!(list, before);
@@ -1254,23 +1470,23 @@ mod tests {
         both.sims.insert("B".to_string());
         let mut only = local("2", "b.yaml");
         only.sims = ["B".to_string()].into();
-        let mut list = vec![both, only, local("3", "c.yaml")];
-        drop_simulation(&mut list, "B");
-        assert_eq!(list[0].sims, ["A".to_string()].into());
+        let mut list = set(vec![both, only, local("3", "c.yaml")]);
+        list.drop_simulation("B");
+        assert_eq!(list.cards[0].sims, ["A".to_string()].into());
         // A card may be left in none.
-        assert!(list[1].sims.is_empty());
-        assert_eq!(list[2], local("3", "c.yaml"));
+        assert!(list.cards[1].sims.is_empty());
+        assert_eq!(list.cards[2], local("3", "c.yaml"));
     }
 
     #[test]
     fn a_card_from_the_graph_joins_one_simulation_under_a_free_name_and_its_error_is_read() {
-        let mut list = vec![local("1", "aaaaaaaa.yaml")];
+        let mut list = set(vec![local("1", "aaaaaaaa.yaml")]);
         // The first name the source gives is taken.
         let mut random = spelling(&["aaaaaaaa", "cccccccc"]);
-        assert_eq!(add_from_graph(&mut list, "2".into(), &mut random, BAD.into(), "B"), Ok(()));
-        assert_eq!(list[0], local("1", "aaaaaaaa.yaml"));
+        assert_eq!(list.add_from_graph("2".into(), &mut random, BAD.into(), "B"), Ok(()));
+        assert_eq!(list.cards[0], local("1", "aaaaaaaa.yaml"));
         assert_eq!(
-            list[1..],
+            list.cards[1..],
             [Contract {
                 content: BAD.to_string(),
                 // The text does not read, and the card says so.
@@ -1279,44 +1495,44 @@ mod tests {
                 ..local("2", "cccccccc.yaml")
             }]
         );
-        assert!(!list[1].err.is_empty());
+        assert!(!list.cards[1].err.is_empty());
     }
 
     // contract_carder.rs
 
     #[test]
     fn the_drag_order_puts_a_card_it_does_not_name_last() {
-        let mut list = vec![
+        let mut list = set(vec![
             local("1", "a.yaml"),
             local("2", "b.yaml"),
             local("3", "c.yaml"),
             local("4", "d.yaml"),
-        ];
+        ]);
         // An id no card has is passed by.
-        reorder(&mut list, &strs(&["4", "gone", "2"]));
+        list.reorder(&strs(&["4", "gone", "2"]));
         // Those not named keep the order they had.
-        assert_eq!(ids(&list), ["4", "2", "1", "3"]);
-        assert_eq!(filenames(&list), ["d.yaml", "b.yaml", "a.yaml", "c.yaml"]);
+        assert_eq!(ids(&list.cards), ["4", "2", "1", "3"]);
+        assert_eq!(filenames(&list.cards), ["d.yaml", "b.yaml", "a.yaml", "c.yaml"]);
     }
 
     #[test]
     fn an_order_the_cards_are_in_already_changes_nothing() {
-        let mut list = vec![local("2", "b.yaml"), local("1", "a.yaml")];
+        let mut list = set(vec![local("2", "b.yaml"), local("1", "a.yaml")]);
         let before = list.clone();
-        reorder(&mut list, &strs(&["2", "1"]));
+        list.reorder(&strs(&["2", "1"]));
         assert_eq!(list, before);
     }
 
     #[test]
     fn a_blank_card_goes_last_in_every_simulation_under_a_free_name() {
-        let mut list = vec![local("1", "aaaaaaaa.yaml")];
+        let mut list = set(vec![local("1", "aaaaaaaa.yaml")]);
         // The first name the source gives is taken.
         let mut random = spelling(&["aaaaaaaa", "cccccccc"]);
-        assert_eq!(add_blank(&mut list, "2".into(), &mut random, &strs(&["A", "B"])), Ok(()));
-        assert_eq!(list[0], local("1", "aaaaaaaa.yaml"));
+        assert_eq!(list.add_blank("2".into(), &mut random, &strs(&["A", "B"])), Ok(()));
+        assert_eq!(list.cards[0], local("1", "aaaaaaaa.yaml"));
         // No text is no error.
         assert_eq!(
-            list[1..],
+            list.cards[1..],
             [Contract {
                 content: String::new(),
                 sims: ["A".to_string(), "B".to_string()].into(),
@@ -1328,26 +1544,26 @@ mod tests {
     #[test]
     fn an_upload_reads_its_error_and_a_taken_name_is_refused() {
         let sims = strs(&["A", "B"]);
-        let mut list = vec![
+        let mut list = set(vec![
             local("1", "a.yaml"),
             card("2", "c.yaml", Some("d.yaml"), Off),
-        ];
+        ]);
         let before = list.clone();
         assert_eq!(
-            add_upload(&mut list, "3".into(), "a.yaml", GOOD.into(), &sims),
+            list.add_upload("3".into(), "a.yaml", GOOD.into(), &sims),
             Err(filename_taken("a.yaml"))
         );
         assert_eq!(
-            add_upload(&mut list, "3".into(), "d.yaml", GOOD.into(), &sims),
+            list.add_upload("3".into(), "d.yaml", GOOD.into(), &sims),
             Err(server_path_taken("d.yaml", "c.yaml"))
         );
         assert_eq!(list, before);
 
-        assert_eq!(add_upload(&mut list, "3".into(), "b.yaml", BAD.into(), &sims), Ok(()));
-        assert_eq!(add_upload(&mut list, "4".into(), "e.yaml", GOOD.into(), &sims), Ok(()));
-        assert_eq!(list[..2], before[..]);
+        assert_eq!(list.add_upload("3".into(), "b.yaml", BAD.into(), &sims), Ok(()));
+        assert_eq!(list.add_upload("4".into(), "e.yaml", GOOD.into(), &sims), Ok(()));
+        assert_eq!(list.cards[..2], before.cards[..]);
         assert_eq!(
-            list[2..],
+            list.cards[2..],
             [
                 Contract {
                     content: BAD.to_string(),
@@ -1361,19 +1577,19 @@ mod tests {
                 },
             ]
         );
-        assert!(!list[2].err.is_empty());
+        assert!(!list.cards[2].err.is_empty());
     }
 
     #[test]
     fn a_card_from_the_server_reads_its_error_and_a_taken_path_is_refused() {
         let sims = strs(&["A", "B"]);
-        let mut list = vec![
+        let mut list = set(vec![
             card("1", "d/a.yaml", Some("d/a.yaml"), Off),
             local("2", "d/b.yaml"),
             card("3", "renamed.yaml", Some("d/c.yaml"), Off),
-        ];
+        ]);
         let before = list.clone();
-        let mut add = |path: &str| add_from_server(&mut list, "4".into(), path, GOOD.into(), &sims, Off);
+        let mut add = |path: &str| list.add_from_server("4".into(), path, GOOD.into(), &sims, Off);
         // A second card of one server file,
         assert_eq!(add("d/a.yaml"), Err(filename_taken("d/a.yaml")));
         // the file a local card is named for,
@@ -1382,11 +1598,11 @@ mod tests {
         assert_eq!(add("d/c.yaml"), Err(server_path_taken("d/c.yaml", "renamed.yaml")));
         assert_eq!(list, before);
 
-        assert_eq!(add_from_server(&mut list, "4".into(), "d/e.yaml", GOOD.into(), &sims, Off), Ok(()));
-        assert_eq!(add_from_server(&mut list, "5".into(), "d/f.yaml", BAD.into(), &sims, ViaDir), Ok(()));
-        assert_eq!(list[..3], before[..]);
+        assert_eq!(list.add_from_server("4".into(), "d/e.yaml", GOOD.into(), &sims, Off), Ok(()));
+        assert_eq!(list.add_from_server("5".into(), "d/f.yaml", BAD.into(), &sims, ViaDir), Ok(()));
+        assert_eq!(list.cards[..3], before.cards[..]);
         assert_eq!(
-            list[3..],
+            list.cards[3..],
             [
                 Contract {
                     sims: sims.iter().cloned().collect(),
@@ -1400,92 +1616,92 @@ mod tests {
                 },
             ]
         );
-        assert!(!list[4].err.is_empty());
+        assert!(!list.cards[4].err.is_empty());
     }
 
     #[test]
     fn deleting_removes_only_that_card_and_one_that_is_gone_is_refused() {
-        let mut list = vec![
+        let mut list = set(vec![
             local("1", "a.yaml"),
             // Following does not keep a card.
             card("2", "b.yaml", Some("b.yaml"), Direct),
             local("3", "c.yaml"),
-        ];
-        assert_eq!(delete(&mut list, "2"), Ok(()));
-        assert_eq!(ids(&list), ["1", "3"]);
-        assert_eq!(delete(&mut list, "2"), Err(Refused::Gone));
-        assert_eq!(ids(&list), ["1", "3"]);
+        ]);
+        assert_eq!(list.delete("2"), Ok(()));
+        assert_eq!(ids(&list.cards), ["1", "3"]);
+        assert_eq!(list.delete("2"), Err(Refused::Gone));
+        assert_eq!(ids(&list.cards), ["1", "3"]);
     }
 
     #[test]
     fn toggling_joins_or_leaves_a_simulation_and_one_there_is_not_is_refused() {
         let sims = strs(&["A", "B"]);
-        let mut list = vec![local("1", "a.yaml"), local("2", "b.yaml")];
-        assert_eq!(toggle_simulation(&mut list, "1", "A", &sims), Ok(()));
-        assert!(list[0].sims.is_empty());
-        assert_eq!(toggle_simulation(&mut list, "1", "B", &sims), Ok(()));
-        assert_eq!(list[0].sims, ["B".to_string()].into());
-        assert_eq!(list[1], local("2", "b.yaml"));
+        let mut list = set(vec![local("1", "a.yaml"), local("2", "b.yaml")]);
+        assert_eq!(list.toggle_simulation("1", "A", &sims), Ok(()));
+        assert!(list.cards[0].sims.is_empty());
+        assert_eq!(list.toggle_simulation("1", "B", &sims), Ok(()));
+        assert_eq!(list.cards[0].sims, ["B".to_string()].into());
+        assert_eq!(list.cards[1], local("2", "b.yaml"));
 
         let before = list.clone();
         let no_such = Refused::NoSuchSimulation {
             sim: "F".to_string(),
         };
-        assert_eq!(toggle_simulation(&mut list, "1", "F", &sims), Err(no_such));
-        assert_eq!(toggle_simulation(&mut list, "gone", "A", &sims), Err(Refused::Gone));
+        assert_eq!(list.toggle_simulation("1", "F", &sims), Err(no_such));
+        assert_eq!(list.toggle_simulation("gone", "A", &sims), Err(Refused::Gone));
         assert_eq!(list, before);
     }
 
     #[test]
     fn a_save_reads_the_error_and_a_name_another_card_answers_to_is_refused() {
-        let mut list = vec![
+        let mut list = set(vec![
             local("1", "a.yaml"),
             card("2", "b.yaml", Some("b.yaml"), Off),
             card("3", "c.yaml", Some("d.yaml"), Off),
-        ];
+        ]);
         let before = list.clone();
-        let mut save = |id: &str, name: &str| save_edit(&mut list, edit(id, name, BAD), &mut unasked());
+        let mut save = |id: &str, name: &str| list.save_edit(edit(id, name, BAD), &mut unasked());
         assert_eq!(save("2", "a.yaml"), Err(filename_taken("a.yaml")));
         assert_eq!(save("2", "d.yaml"), Err(server_path_taken("d.yaml", "c.yaml")));
         assert_eq!(save("gone", "e.yaml"), Err(Refused::Gone));
         assert_eq!(list, before);
 
         assert_eq!(
-            save_edit(&mut list, edit("2", "e.yaml", BAD), &mut unasked()),
+            list.save_edit(edit("2", "e.yaml", BAD), &mut unasked()),
             Ok("e.yaml".to_string())
         );
         // Where the card came from stays.
         assert_eq!(
-            list[1],
+            list.cards[1],
             Contract {
                 content: BAD.to_string(),
                 err: validate_contract_content(BAD),
                 ..card("2", "e.yaml", Some("b.yaml"), Off)
             }
         );
-        assert!(!list[1].err.is_empty());
+        assert!(!list.cards[1].err.is_empty());
 
         assert_eq!(
-            save_edit(&mut list, edit("2", "e.yaml", GOOD2), &mut unasked()),
+            list.save_edit(edit("2", "e.yaml", GOOD2), &mut unasked()),
             Ok("e.yaml".to_string())
         );
-        assert_eq!(list[1].content, GOOD2);
-        assert_eq!(list[1].err, "");
-        assert_eq!((&list[0], &list[2]), (&before[0], &before[2]));
+        assert_eq!(list.cards[1].content, GOOD2);
+        assert_eq!(list.cards[1].err, "");
+        assert_eq!((&list.cards[0], &list.cards[2]), (&before.cards[0], &before.cards[2]));
     }
 
     #[test]
     fn a_save_of_a_followed_card_is_refused() {
         for follow in [Direct, ViaDir] {
-            let mut list = vec![card("1", "a.yaml", Some("a.yaml"), follow)];
+            let mut list = set(vec![card("1", "a.yaml", Some("a.yaml"), follow)]);
             let before = list.clone();
             // Under another name, and under the name and with the text it has.
             assert_eq!(
-                save_edit(&mut list, edit("1", "b.yaml", GOOD2), &mut unasked()),
+                list.save_edit(edit("1", "b.yaml", GOOD2), &mut unasked()),
                 Err(followed("a.yaml"))
             );
             assert_eq!(
-                save_edit(&mut list, edit("1", "a.yaml", GOOD), &mut unasked()),
+                list.save_edit(edit("1", "a.yaml", GOOD), &mut unasked()),
                 Err(followed("a.yaml"))
             );
             assert_eq!(list, before);
@@ -1494,26 +1710,26 @@ mod tests {
 
     #[test]
     fn a_push_from_the_card_sets_only_the_server_path_and_a_taken_one_is_refused() {
-        let mut list = vec![
+        let mut list = set(vec![
             card("1", "a.yaml", Some("a.yaml"), Off),
             local("2", "b.yaml"),
             card("3", "c.yaml", Some("d.yaml"), Off),
-        ];
+        ]);
         let before = list.clone();
-        assert_eq!(record_push(&mut list, "2", "a.yaml"), Err(filename_taken("a.yaml")));
+        assert_eq!(list.record_push("2", "a.yaml"), Err(filename_taken("a.yaml")));
         assert_eq!(
-            record_push(&mut list, "2", "d.yaml"),
+            list.record_push("2", "d.yaml"),
             Err(server_path_taken("d.yaml", "c.yaml"))
         );
-        assert_eq!(record_push(&mut list, "gone", "e.yaml"), Err(Refused::Gone));
+        assert_eq!(list.record_push("gone", "e.yaml"), Err(Refused::Gone));
         assert_eq!(list, before);
 
         // To its own name, as a card that came from nowhere is pushed.
-        assert_eq!(record_push(&mut list, "2", "b.yaml"), Ok(()));
+        assert_eq!(list.record_push("2", "b.yaml"), Ok(()));
         // To where it came from, as a renamed card is.
-        assert_eq!(record_push(&mut list, "3", "d.yaml"), Ok(()));
+        assert_eq!(list.record_push("3", "d.yaml"), Ok(()));
         assert_eq!(
-            list,
+            list.cards,
             [
                 card("1", "a.yaml", Some("a.yaml"), Off),
                 card("2", "b.yaml", Some("b.yaml"), Off),
@@ -1524,10 +1740,10 @@ mod tests {
 
     #[test]
     fn a_push_from_the_card_of_a_followed_card_is_refused_unless_it_is_to_the_file_it_follows() {
-        let mut list = vec![card("1", "a.yaml", Some("a.yaml"), Direct)];
+        let mut list = set(vec![card("1", "a.yaml", Some("a.yaml"), Direct)]);
         let before = list.clone();
-        assert_eq!(record_push(&mut list, "1", "b.yaml"), Err(followed("a.yaml")));
-        assert_eq!(record_push(&mut list, "1", "a.yaml"), Ok(()));
+        assert_eq!(list.record_push("1", "b.yaml"), Err(followed("a.yaml")));
+        assert_eq!(list.record_push("1", "a.yaml"), Ok(()));
         assert_eq!(list, before);
     }
 
@@ -1536,17 +1752,17 @@ mod tests {
     #[test]
     fn an_upload_whose_name_gained_a_card_while_it_was_read_is_refused() {
         // When the file is picked no card has its name.
-        let picked = vec![local("1", "a.yaml")];
-        assert!(answers_to(&picked, "b.yaml").is_none());
+        let picked = set(vec![local("1", "a.yaml")]);
+        assert!(picked.answers_to("b.yaml").is_none());
 
         // While it is read, following makes a card of that name,
         let mut made = picked.clone();
         let sims = strs(&["A"]);
-        assert_eq!(add_followed(&mut made, "2".into(), "b.yaml", GOOD, &sims, ViaDir), Ok(true));
+        assert_eq!(made.add_followed("2".into(), "b.yaml", GOOD, &sims, ViaDir), Ok(true));
         // or a save gives a card that name.
         let mut renamed = picked;
         assert_eq!(
-            save_edit(&mut renamed, edit("1", "b.yaml", GOOD), &mut unasked()),
+            renamed.save_edit(edit("1", "b.yaml", GOOD), &mut unasked()),
             Ok("b.yaml".to_string())
         );
 
@@ -1555,17 +1771,17 @@ mod tests {
             // There is one more simulation by the time the file has been read.
             let sims = strs(&["A", "B"]);
             assert_eq!(
-                add_upload(&mut list, "3".into(), "b.yaml", GOOD2.into(), &sims),
+                list.add_upload("3".into(), "b.yaml", GOOD2.into(), &sims),
                 Err(filename_taken("b.yaml"))
             );
             // The card that is there stays, and is the only one of the name.
             assert_eq!(list, before);
-            assert_eq!(filenames(&list).iter().filter(|name| **name == "b.yaml").count(), 1);
+            assert_eq!(filenames(&list.cards).iter().filter(|name| **name == "b.yaml").count(), 1);
 
             // One whose name is still free joins the simulations of the write.
-            assert_eq!(add_upload(&mut list, "3".into(), "c.yaml", GOOD2.into(), &sims), Ok(()));
-            assert_eq!(list.last().unwrap().sims, ["A".to_string(), "B".to_string()].into());
-            assert_the_rules_hold(&list);
+            assert_eq!(list.add_upload("3".into(), "c.yaml", GOOD2.into(), &sims), Ok(()));
+            assert_eq!(list.cards.last().unwrap().sims, ["A".to_string(), "B".to_string()].into());
+            assert_the_rules_hold(&list.cards);
         }
     }
 
@@ -1573,31 +1789,31 @@ mod tests {
     fn a_card_from_the_server_whose_path_gained_a_card_while_it_was_fetched_is_refused() {
         let sims = strs(&["A"]);
         // When the fetch starts no card answers to the path.
-        let asked = vec![local("1", "a.yaml")];
-        assert!(!names(&asked).contains("d/b.yaml"));
+        let asked = set(vec![local("1", "a.yaml")]);
+        assert!(!asked.names().contains("d/b.yaml"));
 
         // A followed directory makes the file's card first.
         let mut list = asked.clone();
-        assert_eq!(add_followed(&mut list, "2".into(), "d/b.yaml", GOOD, &sims, ViaDir), Ok(true));
+        assert_eq!(list.add_followed("2".into(), "d/b.yaml", GOOD, &sims, ViaDir), Ok(true));
         assert_eq!(
-            add_from_server(&mut list, "3".into(), "d/b.yaml", GOOD2.into(), &sims, ViaDir),
+            list.add_from_server("3".into(), "d/b.yaml", GOOD2.into(), &sims, ViaDir),
             Err(filename_taken("d/b.yaml"))
         );
         // There is one card of the file: the followed one, with its text.
         let followed_one = card("2", "d/b.yaml", Some("d/b.yaml"), ViaDir);
-        assert_eq!(list, [local("1", "a.yaml"), followed_one]);
-        assert_the_rules_hold(&list);
+        assert_eq!(list.cards, [local("1", "a.yaml"), followed_one]);
+        assert_the_rules_hold(&list.cards);
 
         // The load lands first, and following makes none.
         let mut list = asked;
         assert_eq!(
-            add_from_server(&mut list, "3".into(), "d/b.yaml", GOOD.into(), &sims, ViaDir),
+            list.add_from_server("3".into(), "d/b.yaml", GOOD.into(), &sims, ViaDir),
             Ok(())
         );
-        assert_eq!(add_followed(&mut list, "2".into(), "d/b.yaml", GOOD2, &sims, ViaDir), Ok(false));
+        assert_eq!(list.add_followed("2".into(), "d/b.yaml", GOOD2, &sims, ViaDir), Ok(false));
         let loaded_one = card("3", "d/b.yaml", Some("d/b.yaml"), ViaDir);
-        assert_eq!(list, [local("1", "a.yaml"), loaded_one]);
-        assert_the_rules_hold(&list);
+        assert_eq!(list.cards, [local("1", "a.yaml"), loaded_one]);
+        assert_the_rules_hold(&list.cards);
     }
 
     #[test]
@@ -1605,68 +1821,68 @@ mod tests {
         let sims = strs(&["A"]);
 
         // The card is deleted while the push waits.
-        let mut list = vec![local("1", "b.yaml"), local("2", "z.yaml")];
-        assert_eq!(delete(&mut list, "1"), Ok(()));
-        assert_eq!(record_push(&mut list, "1", "b.yaml"), Err(Refused::Gone));
-        assert_eq!(list, [local("2", "z.yaml")]);
-        assert_the_rules_hold(&list);
+        let mut list = set(vec![local("1", "b.yaml"), local("2", "z.yaml")]);
+        assert_eq!(list.delete("1"), Ok(()));
+        assert_eq!(list.record_push("1", "b.yaml"), Err(Refused::Gone));
+        assert_eq!(list.cards, [local("2", "z.yaml")]);
+        assert_the_rules_hold(&list.cards);
 
         // It is pushed to where it came from, and starts following the file it
         // is named for.
-        let mut list = vec![card("1", "b.yaml", Some("a.yaml"), Off)];
-        assert!(start_following(&mut list, "1", "b.yaml", GOOD, Direct).is_some());
-        assert_eq!(record_push(&mut list, "1", "a.yaml"), Err(followed("b.yaml")));
-        assert_eq!(list, [card("1", "b.yaml", Some("b.yaml"), Direct)]);
-        assert_the_rules_hold(&list);
+        let mut list = set(vec![card("1", "b.yaml", Some("a.yaml"), Off)]);
+        assert!(list.start_following("1", "b.yaml", GOOD, Direct).is_some());
+        assert_eq!(list.record_push("1", "a.yaml"), Err(followed("b.yaml")));
+        assert_eq!(list.cards, [card("1", "b.yaml", Some("b.yaml"), Direct)]);
+        assert_the_rules_hold(&list.cards);
 
         // It is renamed, and another card takes the name it was pushed under.
-        let mut list = vec![local("1", "b.yaml")];
+        let mut list = set(vec![local("1", "b.yaml")]);
         assert_eq!(
-            save_edit(&mut list, edit("1", "c.yaml", GOOD), &mut unasked()),
+            list.save_edit(edit("1", "c.yaml", GOOD), &mut unasked()),
             Ok("c.yaml".to_string())
         );
-        assert_eq!(add_upload(&mut list, "2".into(), "b.yaml", GOOD.into(), &sims), Ok(()));
-        assert_eq!(record_push(&mut list, "1", "b.yaml"), Err(filename_taken("b.yaml")));
-        assert_eq!(list, [local("1", "c.yaml"), local("2", "b.yaml")]);
-        assert_the_rules_hold(&list);
+        assert_eq!(list.add_upload("2".into(), "b.yaml", GOOD.into(), &sims), Ok(()));
+        assert_eq!(list.record_push("1", "b.yaml"), Err(filename_taken("b.yaml")));
+        assert_eq!(list.cards, [local("1", "c.yaml"), local("2", "b.yaml")]);
+        assert_the_rules_hold(&list.cards);
 
         // A first push under a followed directory: the server's event for the
         // file makes no second card, before the push is written or after.
         for event_first in [true, false] {
-            let mut list = vec![local("1", "d/a.yaml")];
-            let event = |list: &mut Vec<Contract>| {
-                add_followed(list, "2".into(), "d/a.yaml", GOOD, &sims, ViaDir)
+            let mut list = set(vec![local("1", "d/a.yaml")]);
+            let event = |list: &mut ContractSet| {
+                list.add_followed("2".into(), "d/a.yaml", GOOD, &sims, ViaDir)
             };
             if event_first {
                 assert_eq!(event(&mut list), Ok(false));
             }
-            assert_eq!(record_push(&mut list, "1", "d/a.yaml"), Ok(()));
+            assert_eq!(list.record_push("1", "d/a.yaml"), Ok(()));
             if !event_first {
                 assert_eq!(event(&mut list), Ok(false));
             }
-            assert_eq!(list, [card("1", "d/a.yaml", Some("d/a.yaml"), Off)]);
-            assert_the_rules_hold(&list);
+            assert_eq!(list.cards, [card("1", "d/a.yaml", Some("d/a.yaml"), Off)]);
+            assert_the_rules_hold(&list.cards);
         }
     }
 
     #[test]
     fn a_push_from_the_modal_keeps_what_was_saved_while_it_waited() {
-        let mut list = vec![card("1", "a.yaml", Some("a.yaml"), Off), local("2", "z.yaml")];
+        let mut list = set(vec![card("1", "a.yaml", Some("a.yaml"), Off), local("2", "z.yaml")]);
         // The modal saves, and pushes to the name the save gave back.
-        let pushed_to = save_edit(&mut list, edit("1", "b.yaml", GOOD2), &mut unasked()).unwrap();
+        let pushed_to = list.save_edit(edit("1", "b.yaml", GOOD2), &mut unasked()).unwrap();
         assert_eq!(pushed_to, "b.yaml");
         // While the push waits the card is saved again, under a newer name and
         // with a text that does not read.
         assert_eq!(
-            save_edit(&mut list, edit("1", "c.yaml", BAD), &mut unasked()),
+            list.save_edit(edit("1", "c.yaml", BAD), &mut unasked()),
             Ok("c.yaml".to_string())
         );
-        assert_eq!(list[0].server_path.as_deref(), Some("a.yaml"));
+        assert_eq!(list.cards[0].server_path.as_deref(), Some("a.yaml"));
 
-        assert_eq!(record_push(&mut list, "1", &pushed_to), Ok(()));
+        assert_eq!(list.record_push("1", &pushed_to), Ok(()));
         // The server path is where the push went. The rest is the newer save's.
         assert_eq!(
-            list,
+            list.cards,
             [
                 Contract {
                     content: BAD.to_string(),
@@ -1676,82 +1892,82 @@ mod tests {
                 local("2", "z.yaml"),
             ]
         );
-        assert!(!list[0].err.is_empty());
-        assert_the_rules_hold(&list);
+        assert!(!list.cards[0].err.is_empty());
+        assert_the_rules_hold(&list.cards);
     }
 
     // follow_sync.rs
 
     #[test]
     fn at_start_a_card_no_followed_directory_covers_is_released() {
-        let mut list = vec![
+        let mut list = set(vec![
             card("1", "d/a.yaml", Some("d/a.yaml"), ViaDir),
             card("2", "e/b.yaml", Some("e/b.yaml"), ViaDir),
             card("3", "c.yaml", Some("c.yaml"), Direct),
-        ];
+        ]);
         // As stored: `d` is followed, `e` is not.
-        assert_eq!(release_uncovered(&mut list, &strs(&["d"])), 1);
+        assert_eq!(list.release_uncovered(&strs(&["d"])), 1);
         assert_eq!(
-            list,
+            list.cards,
             [
                 card("1", "d/a.yaml", Some("d/a.yaml"), ViaDir),
                 card("2", "e/b.yaml", Some("e/b.yaml"), Off),
                 card("3", "c.yaml", Some("c.yaml"), Direct),
             ]
         );
-        assert_eq!(release_uncovered(&mut list, &strs(&["d"])), 0);
+        assert_eq!(list.release_uncovered(&strs(&["d"])), 0);
     }
 
     #[test]
     fn a_refetched_text_lands_on_the_card_following_the_path() {
-        let mut list = vec![
+        let mut list = set(vec![
             card("1", "a.yaml", Some("a.yaml"), Direct),
             card("2", "d/b.yaml", Some("d/b.yaml"), ViaDir),
             card("3", "c.yaml", Some("c.yaml"), Off),
-        ];
-        assert!(land_server_text(&mut list, "a.yaml", GOOD2));
-        assert!(land_server_text(&mut list, "d/b.yaml", GOOD2));
+        ]);
+        assert!(list.land_server_text("a.yaml", GOOD2));
+        assert!(list.land_server_text("d/b.yaml", GOOD2));
         // A card that came from the path and does not follow it keeps its text.
-        assert!(!land_server_text(&mut list, "c.yaml", GOOD2));
-        let texts: Vec<&str> = list.iter().map(|c| c.content.as_str()).collect();
+        assert!(!list.land_server_text("c.yaml", GOOD2));
+        let texts: Vec<&str> = list.cards.iter().map(|c| c.content.as_str()).collect();
         assert_eq!(texts, [GOOD2, GOOD2, GOOD]);
         // The same text again changes no card.
-        assert!(!land_server_text(&mut list, "a.yaml", GOOD2));
+        assert!(!list.land_server_text("a.yaml", GOOD2));
 
         // One that does not read is kept beside the last good text.
-        assert!(land_server_text(&mut list, "a.yaml", BAD));
-        assert_eq!((list[0].content.as_str(), list[0].err.as_str()), (GOOD2, ""));
-        assert_eq!(list[0].pending.as_ref().unwrap().text, BAD);
-        assert!(list[1].pending.is_none() && list[2].pending.is_none());
+        assert!(list.land_server_text("a.yaml", BAD));
+        assert_eq!((list.cards[0].content.as_str(), list.cards[0].err.as_str()), (GOOD2, ""));
+        assert_eq!(list.cards[0].pending.as_ref().unwrap().text, BAD);
+        assert!(list.cards[1].pending.is_none() && list.cards[2].pending.is_none());
     }
 
     #[test]
     fn a_file_gone_from_the_server_takes_only_its_directorys_card() {
-        let mut list = vec![
+        let mut list = set(vec![
             card("1", "d/a.yaml", Some("d/a.yaml"), ViaDir),
             card("2", "d/b.yaml", Some("d/b.yaml"), Direct),
             card("3", "d/c.yaml", Some("d/c.yaml"), Off),
             card("4", "d/e.yaml", Some("d/e.yaml"), ViaDir),
-        ];
-        assert!(remove_vanished(&mut list, "d/a.yaml"));
+        ]);
+        assert!(list.remove_vanished("d/a.yaml"));
         // A card that follows the file itself, or does not follow, stays.
-        assert!(!remove_vanished(&mut list, "d/b.yaml"));
-        assert!(!remove_vanished(&mut list, "d/c.yaml"));
-        assert_eq!(ids(&list), ["2", "3", "4"]);
-        assert!(!remove_vanished(&mut list, "d/a.yaml"));
+        assert!(!list.remove_vanished("d/b.yaml"));
+        assert!(!list.remove_vanished("d/c.yaml"));
+        assert_eq!(ids(&list.cards), ["2", "3", "4"]);
+        assert!(!list.remove_vanished("d/a.yaml"));
     }
 
     #[test]
     fn a_new_file_under_a_followed_directory_gets_a_card_unless_one_answers_to_its_path() {
         let sims = strs(&["A", "B"]);
         // The first card has the name of a new file, and came from nowhere.
-        let mut list = vec![
+        let mut list = set(vec![
             local("1", "d/a.yaml"),
             card("2", "renamed.yaml", Some("d/b.yaml"), Off),
-        ];
+        ]);
         let before = list.clone();
         let mut add = |id: &str, path: &str, text: &str| {
-            add_followed(&mut list, id.into(), path, text, &sims, ViaDir)
+            list.add_followed(id.into(), path, text, &sims, ViaDir)
         };
         // A card that has the file's name is the file's card,
         assert_eq!(add("3", "d/a.yaml", GOOD2), Ok(false));
@@ -1761,9 +1977,9 @@ mod tests {
         assert_eq!(add("5", "d/c.yaml", BAD), Ok(true));
         assert_eq!(add("6", "d/c.yaml", GOOD), Ok(false));
 
-        assert_eq!(list[..2], before[..]);
+        assert_eq!(list.cards[..2], before.cards[..]);
         assert_eq!(
-            list[2..],
+            list.cards[2..],
             [Contract {
                 content: BAD.to_string(),
                 err: validate_contract_content(BAD),
@@ -1771,34 +1987,34 @@ mod tests {
                 ..card("5", "d/c.yaml", Some("d/c.yaml"), ViaDir)
             }]
         );
-        assert!(!list[2].err.is_empty());
+        assert!(!list.cards[2].err.is_empty());
     }
 
     #[test]
     fn stopping_keeps_the_text_and_the_server_path() {
-        let mut list = vec![
+        let mut list = set(vec![
             card("1", "a.yaml", Some("a.yaml"), Direct),
             card("2", "b.yaml", Some("b.yaml"), Direct),
-        ];
-        land_server_text(&mut list, "a.yaml", BAD);
-        assert!(list[0].pending.is_some());
-        stop_following(&mut list, "1");
+        ]);
+        list.land_server_text("a.yaml", BAD);
+        assert!(list.cards[0].pending.is_some());
+        list.stop_following("1");
         // The server copy that did not read goes.
         let stopped = [
             card("1", "a.yaml", Some("a.yaml"), Off),
             card("2", "b.yaml", Some("b.yaml"), Direct),
         ];
-        assert_eq!(list, stopped);
-        stop_following(&mut list, "gone");
-        assert_eq!(list, stopped);
+        assert_eq!(list.cards, stopped);
+        list.stop_following("gone");
+        assert_eq!(list.cards, stopped);
     }
 
     #[test]
     fn following_a_file_with_no_card_adds_one_unless_one_answers_to_its_path() {
         let sims = strs(&["A", "B"]);
-        let mut list = vec![local("1", "a.yaml")];
+        let mut list = set(vec![local("1", "a.yaml")]);
         let mut add = |id: &str, path: &str, state: FollowState| {
-            add_followed(&mut list, id.into(), path, GOOD, &sims, state)
+            list.add_followed(id.into(), path, GOOD, &sims, state)
         };
         // Outside every followed directory, and inside one.
         assert_eq!(add("2", "b.yaml", Direct), Ok(true));
@@ -1808,7 +2024,7 @@ mod tests {
         assert_eq!(add("5", "a.yaml", Direct), Ok(false));
 
         assert_eq!(
-            list,
+            list.cards,
             [
                 local("1", "a.yaml"),
                 Contract {
@@ -1825,16 +2041,16 @@ mod tests {
 
     #[test]
     fn a_directory_adopts_a_card_under_the_servers_name_and_text() {
-        let mut list = vec![
+        let mut list = set(vec![
             // It came from the file, and was renamed.
             card("1", "renamed.yaml", Some("d/a.yaml"), Off),
             // It has the file's name, and came from nowhere.
             local("2", "d/b.yaml"),
             // It has the file's name, and came from another file.
             card("3", "d/c.yaml", Some("other/c.yaml"), Off),
-        ];
+        ]);
         let mut adopt = |id: &str, path: &str, text: &str| {
-            start_following(&mut list, id, path, text, ViaDir)
+            list.start_following(id, path, text, ViaDir)
         };
         assert_eq!(adopt("1", "d/a.yaml", GOOD2), Some(Applied::Updated));
         assert_eq!(adopt("2", "d/b.yaml", GOOD), Some(Applied::Unchanged));
@@ -1843,7 +2059,7 @@ mod tests {
         assert_eq!(adopt("gone", "d/a.yaml", GOOD), None);
         // Each has the server's name and came from it; its simulations stay.
         assert_eq!(
-            list,
+            list.cards,
             [
                 Contract {
                     content: GOOD2.to_string(),
@@ -1857,51 +2073,51 @@ mod tests {
 
     #[test]
     fn after_a_directory_is_unfollowed_its_cards_are_released() {
-        let mut list = vec![
+        let mut list = set(vec![
             card("1", "d/a.yaml", Some("d/a.yaml"), ViaDir),
             card("2", "d/e/b.yaml", Some("d/e/b.yaml"), ViaDir),
             card("3", "d/c.yaml", Some("d/c.yaml"), Direct),
-        ];
+        ]);
         // `d` goes; `d/e` is still followed, and covers its own.
-        assert_eq!(release_uncovered(&mut list, &strs(&["d/e"])), 1);
-        let follows: Vec<FollowState> = list.iter().map(|c| c.follow).collect();
+        assert_eq!(list.release_uncovered(&strs(&["d/e"])), 1);
+        let follows: Vec<FollowState> = list.cards.iter().map(|c| c.follow).collect();
         assert_eq!(follows, [Off, ViaDir, Direct]);
         // The text and the server path stay, for editing.
-        assert_eq!(list[0], card("1", "d/a.yaml", Some("d/a.yaml"), Off));
+        assert_eq!(list.cards[0], card("1", "d/a.yaml", Some("d/a.yaml"), Off));
     }
 
     #[test]
     fn a_card_starts_following_with_the_servers_text_even_one_that_does_not_read() {
-        let mut list = vec![card("1", "a.yaml", Some("a.yaml"), Off)];
+        let mut list = set(vec![card("1", "a.yaml", Some("a.yaml"), Off)]);
         // The same text: nothing to show for it, and the card follows.
-        let applied = start_following(&mut list, "1", "a.yaml", GOOD, Direct);
+        let applied = list.start_following("1", "a.yaml", GOOD, Direct);
         assert_eq!(applied, Some(Applied::Unchanged));
-        assert_eq!(list, [card("1", "a.yaml", Some("a.yaml"), Direct)]);
+        assert_eq!(list.cards, [card("1", "a.yaml", Some("a.yaml"), Direct)]);
 
         // A local text is no last good server copy, so it is not kept.
-        stop_following(&mut list, "1");
-        let applied = start_following(&mut list, "1", "a.yaml", BAD, Direct);
+        list.stop_following("1");
+        let applied = list.start_following("1", "a.yaml", BAD, Direct);
         assert_eq!(applied, Some(Applied::NoGoodVersion));
-        assert_eq!(list[0].content, BAD);
-        assert!(!list[0].err.is_empty() && list[0].pending.is_none());
-        assert_eq!(list[0].follow, Direct);
+        assert_eq!(list.cards[0].content, BAD);
+        assert!(!list.cards[0].err.is_empty() && list.cards[0].pending.is_none());
+        assert_eq!(list.cards[0].follow, Direct);
     }
 
     #[test]
     fn a_card_that_follows_already_or_does_not_answer_to_the_path_is_left_alone() {
-        let mut list = vec![
+        let mut list = set(vec![
             card("1", "a.yaml", Some("a.yaml"), Direct),
             local("2", "b.yaml"),
             local("3", ""),
-        ];
+        ]);
         let before = list.clone();
         // It follows already.
-        assert_eq!(start_following(&mut list, "1", "a.yaml", GOOD2, ViaDir), None);
+        assert_eq!(list.start_following("1", "a.yaml", GOOD2, ViaDir), None);
         // The path is another card's, or nobody's.
-        assert_eq!(start_following(&mut list, "2", "a.yaml", GOOD2, Direct), None);
-        assert_eq!(start_following(&mut list, "2", "c.yaml", GOOD2, Direct), None);
+        assert_eq!(list.start_following("2", "a.yaml", GOOD2, Direct), None);
+        assert_eq!(list.start_following("2", "c.yaml", GOOD2, Direct), None);
         // No name answers to no path.
-        assert_eq!(start_following(&mut list, "3", "", GOOD2, Direct), None);
+        assert_eq!(list.start_following("3", "", GOOD2, Direct), None);
         assert_eq!(list, before);
     }
 
@@ -1915,11 +2131,11 @@ mod tests {
             card("3", "d/e.yaml", Some("d/e.yaml"), ViaDir),
             card("4", "f.yaml", Some("f.yaml"), Direct),
         ];
-        let (loaded, repairs) = load(list.clone(), &mut counting());
-        assert_eq!(loaded, list);
+        let (loaded, repairs) = ContractSet::load(list.clone(), &mut counting());
+        assert_eq!(loaded.cards, list);
         assert_eq!(repairs, []);
-        let (loaded, repairs) = load(vec![], &mut counting());
-        assert!(loaded.is_empty() && repairs.is_empty());
+        let (loaded, repairs) = ContractSet::load(vec![], &mut counting());
+        assert!(loaded.cards.is_empty() && repairs.is_empty());
     }
 
     #[test]
@@ -1937,12 +2153,12 @@ mod tests {
             text: GOOD2.to_string(),
             err: "an old error".to_string(),
         });
-        let (loaded, repairs) = load(vec![stale, unread, parked], &mut counting());
-        assert_eq!(loaded[0], local("1", "a.yaml"));
-        assert_eq!(loaded[1].err, validate_contract_content(BAD));
-        assert!(!loaded[1].err.is_empty());
+        let (loaded, repairs) = ContractSet::load(vec![stale, unread, parked], &mut counting());
+        assert_eq!(loaded.cards[0], local("1", "a.yaml"));
+        assert_eq!(loaded.cards[1].err, validate_contract_content(BAD));
+        assert!(!loaded.cards[1].err.is_empty());
         assert_eq!(
-            loaded[2],
+            loaded.cards[2],
             Contract {
                 content: GOOD2.to_string(),
                 ..card("3", "c.yaml", Some("c.yaml"), Direct)
@@ -1959,9 +2175,9 @@ mod tests {
             // A server path of spaces is none.
             card("3", "c.yaml", Some("   "), Off),
         ];
-        let (loaded, repairs) = load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting());
         assert_eq!(
-            loaded,
+            loaded.cards,
             [
                 local("1", "a.yaml"),
                 card("2", "b.yaml", Some("b.yaml"), Direct),
@@ -1972,8 +2188,8 @@ mod tests {
 
         // A name is compared once it is trimmed.
         let list = vec![local("1", "a.yaml"), local("2", " a.yaml")];
-        let (loaded, repairs) = load(list, &mut counting());
-        assert_eq!(filenames(&loaded), ["a.yaml", "a-2.yaml"]);
+        let (loaded, repairs) = ContractSet::load(list, &mut counting());
+        assert_eq!(filenames(&loaded.cards), ["a.yaml", "a-2.yaml"]);
         assert_eq!(repairs.len(), 1);
     }
 
@@ -1990,10 +2206,10 @@ mod tests {
             card("4", "d.yaml", Some("e.yaml"), Off),
             local("5", "e.yaml"),
         ];
-        let (loaded, repairs) = load(list.clone(), &mut counting());
+        let (loaded, repairs) = ContractSet::load(list.clone(), &mut counting());
         // No card is dropped, and the earlier card keeps what both claim.
         assert_eq!(
-            loaded,
+            loaded.cards,
             [
                 list[0].clone(),
                 list[1].clone(),
@@ -2014,10 +2230,10 @@ mod tests {
             repairs,
             [renamed("b.yaml", "b-2.yaml"), renamed("e.yaml", "e-2.yaml")]
         );
-        assert_each_name_once(&loaded);
+        assert_each_name_once(&loaded.cards);
 
         // Once: the list as put right has nothing to change.
-        let (again, repairs) = load(loaded.clone(), &mut counting());
+        let (again, repairs) = ContractSet::load(loaded.cards.clone(), &mut counting());
         assert_eq!(again, loaded);
         assert_eq!(repairs, []);
     }
@@ -2031,14 +2247,14 @@ mod tests {
             local("x", "d.yaml"),
         ];
         // The first id the source gives is a later card's, and is passed by.
-        let (loaded, repairs) = load(list, &mut counting());
-        assert_eq!(ids(&loaded), ["x", "n2", "n1", "n3"]);
-        assert_eq!(filenames(&loaded), ["a.yaml", "b.yaml", "c.yaml", "d.yaml"]);
+        let (loaded, repairs) = ContractSet::load(list, &mut counting());
+        assert_eq!(ids(&loaded.cards), ["x", "n2", "n1", "n3"]);
+        assert_eq!(filenames(&loaded.cards), ["a.yaml", "b.yaml", "c.yaml", "d.yaml"]);
         let new_id = |name: &str| Repair::NewId {
             name: name.to_string(),
         };
         assert_eq!(repairs, [new_id("b.yaml"), new_id("d.yaml")]);
-        assert_each_name_once(&loaded);
+        assert_each_name_once(&loaded.cards);
     }
 
     #[test]
@@ -2051,10 +2267,10 @@ mod tests {
             // It follows a file that an earlier card is named for.
             card("4", "e.yaml", Some("d.yaml"), Direct),
         ];
-        let (loaded, repairs) = load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting());
         // The name and the text stay; the card stops following.
         assert_eq!(
-            loaded,
+            loaded.cards,
             [
                 card("1", "b.yaml", Some("b.yaml"), Off),
                 local("2", "c.yaml"),
@@ -2070,7 +2286,7 @@ mod tests {
             repairs,
             [unlinked("c.yaml", "b.yaml"), unlinked("e.yaml", "d.yaml")]
         );
-        assert_each_name_once(&loaded);
+        assert_each_name_once(&loaded.cards);
     }
 
     #[test]
@@ -2080,10 +2296,10 @@ mod tests {
             card("1", "d/b.yaml", Some("d/b.yaml"), Off),
             card("2", "d/b.yaml", Some("d/b.yaml"), Off),
         ];
-        let (loaded, repairs) = load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting());
         // Renamed, and no longer linked: the rename is what is said.
         assert_eq!(
-            loaded,
+            loaded.cards,
             [
                 card("1", "d/b.yaml", Some("d/b.yaml"), Off),
                 local("2", "d/b-2.yaml"),
@@ -2107,9 +2323,9 @@ mod tests {
             // Its name is the first card's, and it came from where the second did.
             card("3", "b.yaml", Some("c.yaml"), Off),
         ];
-        let (loaded, repairs) = load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting());
         assert_eq!(
-            loaded,
+            loaded.cards,
             [
                 local("1", "b.yaml"),
                 card("2", "d.yaml", Some("c.yaml"), Off),
@@ -2133,10 +2349,10 @@ mod tests {
             text: BAD.to_string(),
             err: validate_contract_content(BAD),
         });
-        let (loaded, repairs) = load(vec![local("1", "b.yaml"), following], &mut counting());
+        let (loaded, repairs) = ContractSet::load(vec![local("1", "b.yaml"), following], &mut counting());
         // It keeps its last text; its name is no longer the server's, so its
         // server path and the server copy that did not read go.
-        assert_eq!(loaded, [local("1", "b.yaml"), local("2", "b-2.yaml")]);
+        assert_eq!(loaded.cards, [local("1", "b.yaml"), local("2", "b-2.yaml")]);
         assert_eq!(
             repairs,
             [Repair::Renamed {
@@ -2151,8 +2367,8 @@ mod tests {
             local("1", "b.yaml"),
             card("2", "b.yaml", Some("c.yaml"), ViaDir),
         ];
-        let (loaded, repairs) = load(list, &mut counting());
-        assert_eq!(loaded[1], card("2", "b-2.yaml", Some("c.yaml"), Off));
+        let (loaded, repairs) = ContractSet::load(list, &mut counting());
+        assert_eq!(loaded.cards[1], card("2", "b-2.yaml", Some("c.yaml"), Off));
         assert!(matches!(repairs[..], [Repair::Renamed { was_following: true, .. }]));
     }
 
@@ -2160,8 +2376,8 @@ mod tests {
     fn a_number_another_card_answers_to_is_passed_by() {
         // Three cards of one name.
         let three = vec![local("1", "b.yaml"), local("2", "b.yaml"), local("3", "b.yaml")];
-        let (loaded, _) = load(three, &mut counting());
-        assert_eq!(filenames(&loaded), ["b.yaml", "b-2.yaml", "b-3.yaml"]);
+        let (loaded, _) = ContractSet::load(three, &mut counting());
+        assert_eq!(filenames(&loaded.cards), ["b.yaml", "b-2.yaml", "b-3.yaml"]);
 
         // `b-2.yaml` is a later card's name, and `b-3.yaml` is where a later
         // card came from: free means no card of the whole list answers.
@@ -2172,22 +2388,22 @@ mod tests {
             card("4", "x.yaml", Some("b-3.yaml"), Off),
             local("5", "b.yaml"),
         ];
-        let (loaded, repairs) = load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting());
         assert_eq!(
-            filenames(&loaded),
+            filenames(&loaded.cards),
             ["b.yaml", "b-4.yaml", "b-2.yaml", "x.yaml", "b-5.yaml"]
         );
-        assert_eq!(loaded[3].server_path.as_deref(), Some("b-3.yaml"));
+        assert_eq!(loaded.cards[3].server_path.as_deref(), Some("b-3.yaml"));
         assert_eq!(repairs.len(), 2);
-        assert_each_name_once(&loaded);
+        assert_each_name_once(&loaded.cards);
 
         // The card's own server path is not taken against it.
         let list = vec![
             local("1", "b.yaml"),
             card("2", "b.yaml", Some("b-2.yaml"), Off),
         ];
-        let (loaded, _) = load(list, &mut counting());
-        assert_eq!(loaded[1], card("2", "b-2.yaml", Some("b-2.yaml"), Off));
+        let (loaded, _) = ContractSet::load(list, &mut counting());
+        assert_eq!(loaded.cards[1], card("2", "b-2.yaml", Some("b-2.yaml"), Off));
     }
 
     #[test]
@@ -2199,8 +2415,8 @@ mod tests {
             ("notes", "notes-2"),
             ("b.yaml.txt", "b.yaml.txt-2"),
         ] {
-            let (loaded, repairs) = load(vec![local("1", name), local("2", name)], &mut counting());
-            assert_eq!(filenames(&loaded), [name, renamed]);
+            let (loaded, repairs) = ContractSet::load(vec![local("1", name), local("2", name)], &mut counting());
+            assert_eq!(filenames(&loaded.cards), [name, renamed]);
             assert_eq!(
                 repairs,
                 [Repair::Renamed {
@@ -2216,8 +2432,8 @@ mod tests {
     fn a_card_renamed_and_given_a_new_id_has_both_lines() {
         // The same card stored twice.
         let list = vec![local("x", "b.yaml"), local("x", "b.yaml")];
-        let (loaded, repairs) = load(list, &mut counting());
-        assert_eq!(loaded, [local("x", "b.yaml"), local("n1", "b-2.yaml")]);
+        let (loaded, repairs) = ContractSet::load(list, &mut counting());
+        assert_eq!(loaded.cards, [local("x", "b.yaml"), local("n1", "b-2.yaml")]);
         // The second names the card as the page now shows it.
         assert_eq!(
             repairs,
