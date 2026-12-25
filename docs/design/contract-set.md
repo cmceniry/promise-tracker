@@ -1,6 +1,6 @@
 # The loaded contract set
 
-**Status**: Decided (#58). #59 and #61 are in; #62 to #64 build the rest
+**Status**: Decided (#58). #59, #61 and #62 are in; #63 and #64 build the rest
 **Date**: 2026-12-25
 
 ## Goal
@@ -206,7 +206,7 @@ nothing to do is an ordinary answer there, not a refusal.
 | `add_upload(id, name, text, sims)` | a card of that name and text, in every simulation | the name's form; the name is taken; the id is taken |
 | `add_from_graph(id, random, text, sim)` | a card under a free random name, in that one simulation | the id is taken |
 | `add_from_server(id, path, text, sims, follow)` | a card named `path` that came from `path`, in every simulation. `follow` is what following says it comes in as: `ViaDir` when a followed directory contains the path, else `Off` | the name is taken; the id is taken |
-| `save_edit(id, name, text, random)` | the card's filename and text. An empty name becomes a free random one. Gives back the name saved under | the card is gone; it is followed; the name's form; the name is taken by another card |
+| `save_edit(edit, random)` | `edit` is the id, the name and the text the modal returns. Sets the card's filename and text. An empty name becomes a free random one. Gives back the name saved under | the card is gone; it is followed; the name's form; the name is taken by another card |
 | `record_push(id, path)` | the card's server path, and nothing else | the card is gone; it is followed and `path` is not what it follows; another card answers to `path` |
 | `delete(id)` | removes the card | the card is gone |
 | `toggle_simulation(id, sim, sims)` | the card joins or leaves `sim` | the card is gone; `sim` is not in `sims` |

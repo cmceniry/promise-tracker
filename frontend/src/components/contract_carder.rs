@@ -8,7 +8,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{Event, FileReader, HtmlElement, HtmlInputElement, KeyboardEvent};
 
 use crate::components::{ContractBrowser, ContractCard, ContractEditModal, DiffStatus, FollowView};
-use crate::contract_set::{self, Refused};
+use crate::contract_set::{self, Edit, Refused};
 use crate::follow::{card_state, card_tooltip, controlling_dir, dir_label, exclusions_under};
 use crate::follow_sync::FollowSync;
 use crate::models::{generate_id, Contract, FollowState};
@@ -291,31 +291,19 @@ pub fn ContractCarder(
 
     // Save edited contract: gives the modal the name it was saved under, or
     // why it was not saved
-    let save_contract = Callback::new(move |edited: Contract| -> Result<String, Refused> {
+    let save_contract = Callback::new(move |edit: Edit| -> Result<String, Refused> {
         let mut saved = Err(Refused::Gone);
         set_contracts.update(|c| {
-            saved = contract_set::save_edit(
-                c,
-                &edited.id,
-                &edited.filename,
-                edited.content,
-                &mut js_sys::Math::random,
-            );
+            saved = contract_set::save_edit(c, edit, &mut js_sys::Math::random);
         });
         saved
     });
 
     // Push contract to server (callback from edit modal)
-    let push_contract = Callback::new(move |pushed: Contract| -> Result<(), String> {
+    let push_contract = Callback::new(move |(edit, path): (Edit, String)| -> Result<(), String> {
         let mut recorded = Ok(());
         set_contracts.update(|c| {
-            recorded = contract_set::record_modal_push(
-                c,
-                &pushed.id,
-                &pushed.filename,
-                pushed.content,
-                pushed.server_path.as_deref(),
-            );
+            recorded = contract_set::record_modal_push(c, edit, Some(&path));
         });
         recorded.map_err(|refused| refused.to_string())
     });

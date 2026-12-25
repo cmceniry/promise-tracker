@@ -333,23 +333,30 @@ pub fn add_from_server(
     Ok(())
 }
 
+/// What the edit modal returns: the card, and the name and text for it. The
+/// name is as typed for a save, and as saved for a push.
+pub struct Edit {
+    pub id: String,
+    pub name: String,
+    pub text: String,
+}
+
 /// Save the modal's filename and text. An empty name becomes a free random
 /// one. Gives the name saved under.
 pub fn save_edit(
     list: &mut [Contract],
-    id: &str,
-    name: &str,
-    text: String,
+    edit: Edit,
     random: &mut impl FnMut() -> f64,
 ) -> Result<String, Refused> {
-    let at = place_of(list, id)?;
+    let Edit { id, name, text } = edit;
+    let at = place_of(list, &id)?;
     not_followed(&list[at])?;
     let name = name.trim();
     let name = if name.is_empty() {
         free_random_name(list, random)
     } else {
         name_form(name)?;
-        name_free(list, name, Some(id))?;
+        name_free(list, name, Some(&id))?;
         name.to_string()
     };
     let card = &mut list[at];
@@ -363,18 +370,17 @@ pub fn save_edit(
 /// the modal calls `save_edit` and `record_push` instead (#63).
 pub fn record_modal_push(
     list: &mut [Contract],
-    id: &str,
-    name: &str,
-    text: String,
+    edit: Edit,
     path: Option<&str>,
 ) -> Result<(), Refused> {
-    let at = place_of(list, id)?;
+    let Edit { id, name, text } = edit;
+    let at = place_of(list, &id)?;
     not_followed(&list[at])?;
     let name = name.trim();
     let path = path.and_then(server_path_of);
-    name_free(list, name, Some(id))?;
+    name_free(list, name, Some(&id))?;
     if let Some(path) = &path {
-        name_free(list, path, Some(id))?;
+        name_free(list, path, Some(&id))?;
     }
     let card = &mut list[at];
     card.filename = name.to_string();
@@ -663,7 +669,8 @@ pub fn load(
 ///   `following_a_file_with_no_card_adds_one_unless_one_answers_to_its_path`,
 ///   `a_directory_adopts_a_card_under_the_servers_name_and_text`,
 ///   `a_card_that_follows_already_or_does_not_answer_to_the_path_is_left_alone`.
-///   A blank card and one from the graph pick a free name:
+///   A blank card, one from the graph and a save with no name pick a free
+///   name: `an_empty_name_is_saved_under_a_free_random_one`,
 ///   `a_blank_card_goes_last_in_every_simulation_under_a_free_name`,
 ///   `a_card_from_the_graph_joins_one_simulation_under_a_free_name_and_its_error_is_read`,
 ///   `when_no_random_name_is_free_the_last_one_tried_is_numbered`. A card's
@@ -797,6 +804,15 @@ mod tests {
         || -> f64 { panic!("no random name is needed here") }
     }
 
+    /// What the edit modal returns.
+    fn edit(id: &str, name: &str, text: &str) -> Edit {
+        Edit {
+            id: id.to_string(),
+            name: name.to_string(),
+            text: text.to_string(),
+        }
+    }
+
     /// New ids: `n1`, `n2` and so on.
     fn counting() -> impl FnMut() -> String {
         let mut n = 0;
@@ -863,13 +879,13 @@ mod tests {
         let mut list = vec![local("1", "a.yaml"), local("2", "b.yaml")];
         // It is what is compared,
         assert_eq!(
-            save_edit(&mut list, "2", "  a.yaml ", GOOD.into(), &mut unasked()),
+            save_edit(&mut list, edit("2", "  a.yaml ", GOOD), &mut unasked()),
             Err(filename_taken("a.yaml"))
         );
         assert_eq!(answers_to(&list, " b.yaml\n").map(|c| c.id.as_str()), Some("2"));
         // and what is stored.
         assert_eq!(
-            save_edit(&mut list, "2", "  c.yaml ", GOOD.into(), &mut unasked()),
+            save_edit(&mut list, edit("2", "  c.yaml ", GOOD), &mut unasked()),
             Ok("c.yaml".to_string())
         );
         assert_eq!(add_upload(&mut list, "3".into(), " d.yaml ", GOOD.into(), &sims), Ok(()));
@@ -900,7 +916,7 @@ mod tests {
             Err(form.clone())
         );
         assert_eq!(
-            save_edit(&mut list, "1", name, GOOD2.into(), &mut unasked()),
+            save_edit(&mut list, edit("1", name, GOOD2), &mut unasked()),
             Err(form.clone())
         );
         assert_eq!(list, before);
@@ -910,7 +926,7 @@ mod tests {
         assert_eq!(add_followed(&mut list, "4".into(), "d/Other.yml", GOOD, &sims, Direct), Ok(true));
         assert_eq!(filenames(&list), ["a.yaml", name, "d/Other.yml"]);
         // Such a card is not saved under that name: the gap #76 closes.
-        assert_eq!(save_edit(&mut list, "3", name, GOOD2.into(), &mut unasked()), Err(form));
+        assert_eq!(save_edit(&mut list, edit("3", name, GOOD2), &mut unasked()), Err(form));
     }
 
     #[test]
@@ -922,12 +938,12 @@ mod tests {
         ];
         // Saved under the name it has,
         assert_eq!(
-            save_edit(&mut list, "1", "b.yaml", GOOD2.into(), &mut unasked()),
+            save_edit(&mut list, edit("1", "b.yaml", GOOD2), &mut unasked()),
             Ok("b.yaml".to_string())
         );
         // and renamed back.
         assert_eq!(
-            save_edit(&mut list, "1", "a.yaml", GOOD2.into(), &mut unasked()),
+            save_edit(&mut list, edit("1", "a.yaml", GOOD2), &mut unasked()),
             Ok("a.yaml".to_string())
         );
         assert_eq!(
@@ -939,27 +955,34 @@ mod tests {
         );
         // The modal's push, under the name and to the path it has.
         assert_eq!(
-            record_modal_push(&mut list, "1", "a.yaml", GOOD.into(), Some("a.yaml")),
+            record_modal_push(&mut list, edit("1", "a.yaml", GOOD), Some("a.yaml")),
             Ok(())
         );
         assert_eq!(record_push(&mut list, "1", "a.yaml"), Ok(()));
         assert_eq!(list[0], card("1", "a.yaml", Some("a.yaml"), Off));
         // They are taken against any other card.
         assert_eq!(
-            save_edit(&mut list, "2", "a.yaml", GOOD.into(), &mut unasked()),
+            save_edit(&mut list, edit("2", "a.yaml", GOOD), &mut unasked()),
             Err(filename_taken("a.yaml"))
         );
     }
 
     #[test]
     fn an_empty_name_is_saved_under_a_free_random_one() {
-        let mut list = vec![local("1", ""), local("2", "aaaaaaaa.yaml")];
-        // The first name the source gives is taken.
-        let mut random = spelling(&["aaaaaaaa", "cccccccc"]);
-        assert_eq!(
-            save_edit(&mut list, "1", "   ", GOOD2.into(), &mut random),
-            Ok("cccccccc.yaml".to_string())
-        );
+        // `bbbbbbbb.yaml` is where the third card came from.
+        let mut list = vec![
+            local("1", ""),
+            local("2", "aaaaaaaa.yaml"),
+            card("3", "x.yaml", Some("bbbbbbbb.yaml"), Off),
+        ];
+        // The first two names the source gives are taken.
+        let mut random = spelling(&["aaaaaaaa", "bbbbbbbb", "cccccccc"]);
+        let saved = save_edit(&mut list, edit("1", "   ", GOOD2), &mut random);
+        assert_eq!(saved, Ok("cccccccc.yaml".to_string()));
+        let saved = saved.unwrap();
+        // No other card answers to it, and the card is now called it.
+        assert!(answers_to(&list[1..], &saved).is_none());
+        assert_eq!(list[0].filename, saved);
         assert_eq!(
             list,
             [
@@ -968,6 +991,7 @@ mod tests {
                     ..local("1", "cccccccc.yaml")
                 },
                 local("2", "aaaaaaaa.yaml"),
+                card("3", "x.yaml", Some("bbbbbbbb.yaml"), Off),
             ]
         );
     }
@@ -1067,7 +1091,7 @@ mod tests {
             (
                 "save_edit",
                 |mut list| {
-                    let result = save_edit(&mut list, "2", NAME, GOOD2.into(), &mut unasked());
+                    let result = save_edit(&mut list, edit("2", NAME, GOOD2), &mut unasked());
                     (list, result.err())
                 },
                 Does::Refuses,
@@ -1075,7 +1099,7 @@ mod tests {
             (
                 "record_modal_push",
                 |mut list| {
-                    let result = record_modal_push(&mut list, "2", NAME, GOOD2.into(), Some(NAME));
+                    let result = record_modal_push(&mut list, edit("2", NAME, GOOD2), Some(NAME));
                     (list, result.err())
                 },
                 Does::Refuses,
@@ -1444,14 +1468,14 @@ mod tests {
             card("3", "c.yaml", Some("d.yaml"), Off),
         ];
         let before = list.clone();
-        let mut save = |id: &str, name: &str| save_edit(&mut list, id, name, BAD.into(), &mut unasked());
+        let mut save = |id: &str, name: &str| save_edit(&mut list, edit(id, name, BAD), &mut unasked());
         assert_eq!(save("2", "a.yaml"), Err(filename_taken("a.yaml")));
         assert_eq!(save("2", "d.yaml"), Err(server_path_taken("d.yaml", "c.yaml")));
         assert_eq!(save("gone", "e.yaml"), Err(Refused::Gone));
         assert_eq!(list, before);
 
         assert_eq!(
-            save_edit(&mut list, "2", "e.yaml", BAD.into(), &mut unasked()),
+            save_edit(&mut list, edit("2", "e.yaml", BAD), &mut unasked()),
             Ok("e.yaml".to_string())
         );
         // Where the card came from stays.
@@ -1466,7 +1490,7 @@ mod tests {
         assert!(!list[1].err.is_empty());
 
         assert_eq!(
-            save_edit(&mut list, "2", "e.yaml", GOOD2.into(), &mut unasked()),
+            save_edit(&mut list, edit("2", "e.yaml", GOOD2), &mut unasked()),
             Ok("e.yaml".to_string())
         );
         assert_eq!(list[1].content, GOOD2);
@@ -1481,11 +1505,11 @@ mod tests {
             let before = list.clone();
             // Under another name, and under the name and with the text it has.
             assert_eq!(
-                save_edit(&mut list, "1", "b.yaml", GOOD2.into(), &mut unasked()),
+                save_edit(&mut list, edit("1", "b.yaml", GOOD2), &mut unasked()),
                 Err(followed("a.yaml"))
             );
             assert_eq!(
-                save_edit(&mut list, "1", "a.yaml", GOOD.into(), &mut unasked()),
+                save_edit(&mut list, edit("1", "a.yaml", GOOD), &mut unasked()),
                 Err(followed("a.yaml"))
             );
             assert_eq!(list, before);
@@ -1501,7 +1525,7 @@ mod tests {
         ];
         let before = list.clone();
         let mut push = |id: &str, name: &str, path: &str| {
-            record_modal_push(&mut list, id, name, BAD.into(), Some(path))
+            record_modal_push(&mut list, edit(id, name, BAD), Some(path))
         };
         // The name is another card's,
         assert_eq!(push("2", "a.yaml", "b.yaml"), Err(filename_taken("a.yaml")));
@@ -1514,7 +1538,7 @@ mod tests {
 
         // The text does not read, and the card says so.
         assert_eq!(
-            record_modal_push(&mut list, "2", "e.yaml", BAD.into(), Some("e.yaml")),
+            record_modal_push(&mut list, edit("2", "e.yaml", BAD), Some("e.yaml")),
             Ok(())
         );
         assert_eq!(
@@ -1528,7 +1552,7 @@ mod tests {
         assert!(!list[1].err.is_empty());
         // And an error does not outlive the text it was about.
         assert_eq!(
-            record_modal_push(&mut list, "2", "e.yaml", GOOD.into(), Some("e.yaml")),
+            record_modal_push(&mut list, edit("2", "e.yaml", GOOD), Some("e.yaml")),
             Ok(())
         );
         assert_eq!(list[1], card("2", "e.yaml", Some("e.yaml"), Off));
@@ -1540,11 +1564,11 @@ mod tests {
         let mut list = vec![card("1", "a.yaml", Some("a.yaml"), Direct)];
         let before = list.clone();
         assert_eq!(
-            record_modal_push(&mut list, "1", "b.yaml", GOOD2.into(), Some("b.yaml")),
+            record_modal_push(&mut list, edit("1", "b.yaml", GOOD2), Some("b.yaml")),
             Err(followed("a.yaml"))
         );
         assert_eq!(
-            record_modal_push(&mut list, "1", "a.yaml", GOOD.into(), Some("a.yaml")),
+            record_modal_push(&mut list, edit("1", "a.yaml", GOOD), Some("a.yaml")),
             Err(followed("a.yaml"))
         );
         assert_eq!(list, before);

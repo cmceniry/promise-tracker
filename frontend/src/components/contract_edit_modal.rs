@@ -2,7 +2,6 @@ use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use web_sys::{
@@ -10,7 +9,7 @@ use web_sys::{
 };
 
 use super::contract_card::DiffStatus;
-use crate::contract_set::Refused;
+use crate::contract_set::{Edit, Refused};
 use crate::models::{Contract, FollowState};
 use crate::utils::{
     check_filename_diff, compare_contracts, compute_side_by_side_diff, contract_error_detail,
@@ -32,16 +31,17 @@ fn summary_line(error: &str) -> String {
 
 /// Modal for editing contracts with diff view and push capability.
 ///
-/// `on_save` gives back the name the card was saved under, which the set
-/// picks when none was typed, or why it was not saved. `on_push` records a
-/// push that worked, and gives back why it could not.
+/// `on_save` takes the edit and gives back the name the card was saved under,
+/// which the set picks when none was typed, or why it was not saved. `on_push`
+/// records a push that worked, from the edit and the server path it went to,
+/// and gives back why it could not.
 #[component]
 pub fn ContractEditModal(
     show: ReadSignal<bool>,
     contract: ReadSignal<Option<Contract>>,
     #[prop(into)] on_hide: Callback<()>,
-    #[prop(into)] on_save: Callback<Contract, Result<String, Refused>>,
-    #[prop(into)] on_push: Callback<Contract, Result<(), String>>,
+    #[prop(into)] on_save: Callback<Edit, Result<String, Refused>>,
+    #[prop(into)] on_push: Callback<(Edit, String), Result<(), String>>,
     diff_status: DiffStatus,
 ) -> impl IntoView {
     let _ = diff_status; // Initial diff status passed from parent (we compute our own)
@@ -302,17 +302,12 @@ pub fn ContractEditModal(
     // shown, one about the name under the filename field and any other in
     // the modal's error line, and gives nothing.
     let save_typed = move |filename: String, content: String| -> Option<String> {
-        let edited = Contract {
+        let edit = Edit {
             id: contract_id.get_untracked(),
-            filename: filename.clone(),
-            content,
-            err: String::new(),
-            sims: HashSet::new(),
-            server_path: original_server_path.get_untracked(),
-            follow: FollowState::Off,
-            pending: None,
+            name: filename.clone(),
+            text: content,
         };
-        match on_save.run(edited) {
+        match on_save.run(edit) {
             Ok(saved_as) => {
                 if saved_as != filename {
                     set_edited_filename.set(saved_as.clone());
@@ -378,18 +373,13 @@ pub fn ContractEditModal(
                         server_path.unwrap_or_else(|| filename.clone())
                     };
 
-                    // Call onPush callback with updated contract data
-                    let pushed = Contract {
+                    // Call onPush callback with what was pushed, and where to
+                    let pushed = Edit {
                         id,
-                        filename,
-                        content,
-                        err: String::new(),
-                        sims: HashSet::new(), // Will be updated by parent
-                        server_path: Some(new_server_path),
-                        follow: FollowState::Off,
-                        pending: None,
+                        name: filename,
+                        text: content,
                     };
-                    match on_push.run(pushed) {
+                    match on_push.run((pushed, new_server_path)) {
                         Ok(()) => {
                             // Update local state to reflect sync
                             set_local_diff_status.set(DiffStatus {
