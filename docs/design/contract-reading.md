@@ -275,7 +275,7 @@ of `reported()`; `line` and `column` are null where there is no place, and
 plain text, even when JSON is asked for.
 
 The path is looked at after the text (#72; the rule is in
-`follow-server-files.md`). The sentence for a refused path is
+`contract-store.md`). The sentence for a refused path is
 `Cannot save contract: REASON`, and nothing is made or written. For a disk
 failure it is `Failed to save contract: DETAIL`.
 

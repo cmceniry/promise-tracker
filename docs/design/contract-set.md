@@ -95,9 +95,9 @@ Both hold everywhere.
   stored. (The modal checked the trimmed name and stored the untrimmed one.)
 - **Names are compared as written.** Case is the name mode's business
   (below), not this rule's.
-- **The form of a filename is the name rule's** (#71, done for the editor in
-  #76). The set asks it and does not own it. Until #76 the rule is
-  `validate_filename`.
+- **The form of a filename is the name rule's** (`contract-store.md`, done
+  for the editor in #76). The set asks it and does not own it. Until #76 the
+  rule is `validate_filename`.
 - **An empty filename takes nothing and is never taken.** A save with an
   empty name gets a random one (`save_edit`), so a stored card that has none
   gets a name the next time it is saved.
@@ -155,17 +155,17 @@ check saves a fetch; nothing rests on it (#63).
 
 ## The name mode
 
-Decided with the store (#71), and built by #80 for the server and #76 for
-the editor. Until they land the set has no mode. Whichever of #61 and #76
-lands second adds what follows.
+Decided with the store (#71, `contract-store.md`), and built by #80 for the
+server and #76 for the editor. Until they land the set has no mode.
+Whichever of #61 and #76 lands second adds what follows.
 
 - The server is in one of two name modes, lowercase or as written, and says
   which. The editor keeps the last mode it heard in the browser's storage,
   and is in lowercase mode until it has heard one. The set is told the mode;
   it does not ask for it.
 - In lowercase mode a new name, or a rename, with a capital is refused, in
-  the words the server uses (#71's document has the sentence). The mode is
-  shown where a name is typed.
+  the words the server uses (`contract-store.md`, "Which reason, and its
+  sentence"). The mode is shown where a name is typed.
 - A card that already has a capital in its filename or server path, with the
   mode lowercase, is kept and marked. It is never renamed for this, and
   never dropped.

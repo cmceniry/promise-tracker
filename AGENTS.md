@@ -194,6 +194,10 @@ just test-page        # Test what the page draws, in headless Chrome
     refcounted across clients).
 - Use following via http://localhost:8080 with `just run-dev`; the API serves
   `/events` itself (Trunk's :3000 proxy for it is best-effort only).
+- The contract store (#70) is decided in `docs/design/contract-store.md`
+  and built in parts (#73 to #77, #80): one name rule, one walk, no link
+  followed, no path map. Read it before changing `storage.rs`, `watch.rs`
+  or the CLI's walk; the endpoints above are as the code is now.
 - Static file serving for frontend
 - Dev mode proxies to Trunk server (port 3000)
 

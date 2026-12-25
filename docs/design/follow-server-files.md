@@ -19,7 +19,10 @@ This is a base API server capability, not a server mode. There is no flag.
 
 - Query params name the follow set: `?file=<path>&file=<path>&dir=<path>`.
   Paths are relative to `--base-dir`, `/`-separated, with no empty
-  segment, `..`, `.` or dot-name. `PUT` asks more of a name (below).
+  segment, `..`, `.` or dot-name. `PUT` asks more of a name (below). It is
+  decided that the query asks the store's one name rule, of a `file` as a
+  contract path and of a `dir` as a directory path, and is refused when a
+  link is in the way (`contract-store.md`, "Refusals"); #73 builds it.
 - The browser opens one shared stream and **reconnects whenever its follow
   set changes**. On every connect/reconnect the browser refetches everything
   it follows (via the existing `GET /contracts/*path`), so the stream never
@@ -39,26 +42,42 @@ This is a base API server capability, not a server mode. There is no flag.
   - Followed **file** → watch its **parent directory non-recursively**, filter
     events to the followed files (a watch on the file itself is lost on
     atomic-rename saves).
-  - Followed **directory** → recursive watch, using the same filters as the
-    startup scan: `.yaml`/`.yml`, skip hidden entries, symlinks only if they
-    resolve inside the base dir.
+  - Followed **directory** → recursive watch. What is a contract under it is
+    what the store's walk finds (`contract-store.md`): `.yaml`/`.yml` files
+    whose names the name rule accepts, with hidden entries and every link
+    passed by. A watch is taken on a real directory only.
+    - *Until #73 and #74 land*, the filters are the startup scan's as it is
+      now: `.yaml`/`.yml`, skip hidden entries, and a symlink is followed if
+      it resolves inside the base dir.
 - Watches are **shared and reference-counted** across connected clients and
   dropped when the last subscriber disconnects.
-- The storage path map is updated for anything the watcher observes
-  (adds/removes), so newly created files in followed dirs don't 404.
-  - Files created while nothing watched them are still served: `GET` adopts
-    any path the startup scan would have accepted, and each new subscription
-    reconciles its followed files and directories with the disk.
+- The store keeps no path map, and every read looks at the disk
+  (`contract-store.md`, "Who remembers what was there"). So a file created
+  while nothing watched it is served, with nothing adopted and nothing
+  reconciled when a client subscribes. The watcher remembers the contract
+  paths under each directory it watches, for as long as it watches.
   - Removing a watched directory itself (often a single event for the whole
-    tree) reports `removed` for every known contract under it, so a
-    followed directory or a followed file's parent going away is not silent.
-- Following does not change `PUT /contracts/*path`. It refuses (#72) a name
-  that is not a contract path: segments separated by `/`, each of `a-z`,
-  `A-Z`, `0-9`, `-`, `_` and `.`, none empty or starting with `.`, the last
-  ending in `.yaml` or `.yml`. It also refuses to write over a link, or under
-  a link or a file. What reads the disk asks less: a `.yaml` or `.yml` file
-  that is refused only for a character, a space say, or that is reached
-  through a link inside the base dir, is still listed, served and followed.
+    tree) reports `removed` for every contract the watcher remembers under
+    it, so a followed directory or a followed file's parent going away is
+    not silent.
+  - A new file saved with `PUT` under a followed directory is `added`.
+  - *Until #75 lands*, the server keeps a path map instead: it is updated
+    for anything the watcher observes, `GET` adopts any path the startup
+    scan would have accepted, each new subscription reconciles its followed
+    files and directories with the disk, a removed directory reports the
+    contracts the map knew under it, and a file saved with `PUT` is
+    `changed`.
+- `PUT /contracts/*path`, `GET` and the follow query ask one name rule, and
+  none goes over or through a link: the rule, the two name modes and what
+  each refusal answers are in `contract-store.md`. `PUT` already does
+  (#72): it refuses a name that is not a contract path (segments separated
+  by `/`, each of `a-z`, `A-Z`, `0-9`, `-`, `_` and `.`, none empty or
+  starting with `.`, the last ending in `.yaml` or `.yml`), and it refuses
+  to write over a link, or under a link or a file.
+  - *Until #73 and #74 land*, what reads the disk asks less: a `.yaml` or
+    `.yml` file that is refused only for a character, a space say, or that
+    is reached through a link inside the base dir, is still listed, served
+    and followed.
 
 ## Frontend
 
