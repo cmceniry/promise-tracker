@@ -171,13 +171,14 @@ pub fn ContractCarder(
                 // Read file contents
                 let reader = FileReader::new().unwrap();
                 let reader_clone = reader.clone();
-                let sims = simulations.get_untracked();
 
                 // The set says at the write whether the name can be had, and
-                // the dialog stays open on a file that was not added.
+                // the dialog stays open on a file that was not added. The
+                // simulations are those there are at the write too.
                 let onload = Closure::wrap(Box::new(move |_: Event| {
                     if let Ok(result) = reader_clone.result() {
                         if let Some(text) = result.as_string() {
+                            let sims = simulations.get_untracked();
                             let mut added = Ok(());
                             set_contracts.update(|c| {
                                 added =
@@ -299,16 +300,8 @@ pub fn ContractCarder(
         saved
     });
 
-    // Push contract to server (callback from edit modal)
-    let push_contract = Callback::new(move |(edit, path): (Edit, String)| -> Result<(), String> {
-        let mut recorded = Ok(());
-        set_contracts.update(|c| {
-            recorded = contract_set::record_modal_push(c, edit, Some(&path));
-        });
-        recorded.map_err(|refused| refused.to_string())
-    });
-
-    // Update server_path after a successful push from the card
+    // Update server_path after a successful push, from the card or from the
+    // edit modal
     let update_server_path = Callback::new(
         move |(contract_id, new_server_path): (String, String)| -> Result<(), String> {
             let mut recorded = Ok(());
@@ -612,7 +605,7 @@ pub fn ContractCarder(
                 contract=editing_contract
                 on_hide=close_edit_modal
                 on_save=save_contract
-                on_push=push_contract
+                on_push=update_server_path
                 diff_status=DiffStatus::default()
             />
         </div>

@@ -333,8 +333,8 @@ pub fn add_from_server(
     Ok(())
 }
 
-/// What the edit modal returns: the card, and the name and text for it. The
-/// name is as typed for a save, and as saved for a push.
+/// What the edit modal returns to be saved: the card, and the name and text
+/// typed for it.
 pub struct Edit {
     pub id: String,
     pub name: String,
@@ -366,31 +366,8 @@ pub fn save_edit(
     Ok(name)
 }
 
-/// After a push from the modal: what was pushed, and where to. It goes when
-/// the modal calls `save_edit` and `record_push` instead (#63).
-pub fn record_modal_push(
-    list: &mut [Contract],
-    edit: Edit,
-    path: Option<&str>,
-) -> Result<(), Refused> {
-    let Edit { id, name, text } = edit;
-    let at = place_of(list, &id)?;
-    not_followed(&list[at])?;
-    let name = name.trim();
-    let path = path.and_then(server_path_of);
-    name_free(list, name, Some(&id))?;
-    if let Some(path) = &path {
-        name_free(list, path, Some(&id))?;
-    }
-    let card = &mut list[at];
-    card.filename = name.to_string();
-    card.err = error_of(&text);
-    card.content = text;
-    card.server_path = path;
-    Ok(())
-}
-
-/// After a push from the card: where to, and nothing else.
+/// After a push, from the card or from the modal: where to, and nothing else.
+/// The filename and the text are whatever the card has by then.
 pub fn record_push(list: &mut [Contract], id: &str, path: &str) -> Result<(), Refused> {
     let at = place_of(list, id)?;
     let path = server_path_of(path);
@@ -663,7 +640,6 @@ pub fn load(
 ///   apart: `an_upload_reads_its_error_and_a_taken_name_is_refused`,
 ///   `a_card_from_the_server_reads_its_error_and_a_taken_path_is_refused`,
 ///   `a_save_reads_the_error_and_a_name_another_card_answers_to_is_refused`,
-///   `a_push_from_the_modal_reads_the_error_and_asks_who_has_the_name_and_the_path`,
 ///   `a_push_from_the_card_sets_only_the_server_path_and_a_taken_one_is_refused`,
 ///   `a_new_file_under_a_followed_directory_gets_a_card_unless_one_answers_to_its_path`,
 ///   `following_a_file_with_no_card_adds_one_unless_one_answers_to_its_path`,
@@ -681,11 +657,9 @@ pub fn load(
 ///   `the_form_of_a_name_is_asked_of_a_user_and_not_of_the_server`,
 ///   `an_empty_name_is_saved_under_a_free_random_one`.
 /// - **A card's error follows its text.** The tests of an upload, a card from
-///   the server, a card from the graph, a save and a push from the modal,
-///   above.
+///   the server, a card from the graph and a save, above.
 /// - **A followed card is not edited.**
 ///   `a_save_of_a_followed_card_is_refused`,
-///   `a_push_from_the_modal_of_a_followed_card_is_refused`,
 ///   `a_push_from_the_card_of_a_followed_card_is_refused_unless_it_is_to_the_file_it_follows`.
 ///   Deleting it stays open:
 ///   `deleting_removes_only_that_card_and_one_that_is_gone_is_refused`.
@@ -699,6 +673,12 @@ pub fn load(
 ///   `each_refusal_says_its_sentence`,
 ///   `a_name_that_is_a_filename_and_a_server_path_gets_the_filename_sentence`,
 ///   and each test of a refusal compares the list with what it was.
+/// - **A write that lands after a wait checks again.** The list changes between
+///   what the caller saw and the write:
+///   `an_upload_whose_name_gained_a_card_while_it_was_read_is_refused`,
+///   `a_card_from_the_server_whose_path_gained_a_card_while_it_was_fetched_is_refused`,
+///   `a_push_from_the_card_asks_again_what_the_card_is_when_it_lands`,
+///   `a_push_from_the_modal_keeps_what_was_saved_while_it_waited`.
 /// - **Following's own rules are called, as they were.**
 ///   `at_start_a_card_no_followed_directory_covers_is_released`,
 ///   `after_a_directory_is_unfollowed_its_cards_are_released`,
@@ -838,6 +818,15 @@ mod tests {
         }
     }
 
+    /// The rules over the whole list: each id and name once, and each card's
+    /// error that of the text it shows.
+    fn assert_the_rules_hold(list: &[Contract]) {
+        assert_each_name_once(list);
+        for c in list {
+            assert_eq!(c.err, validate_contract_content(&c.content), "{c:#?}");
+        }
+    }
+
     // The names
 
     #[test]
@@ -946,6 +935,8 @@ mod tests {
             save_edit(&mut list, edit("1", "a.yaml", GOOD2), &mut unasked()),
             Ok("a.yaml".to_string())
         );
+        // A push to the path it has.
+        assert_eq!(record_push(&mut list, "1", "a.yaml"), Ok(()));
         assert_eq!(
             list[0],
             Contract {
@@ -953,13 +944,6 @@ mod tests {
                 ..card("1", "a.yaml", Some("a.yaml"), Off)
             }
         );
-        // The modal's push, under the name and to the path it has.
-        assert_eq!(
-            record_modal_push(&mut list, edit("1", "a.yaml", GOOD), Some("a.yaml")),
-            Ok(())
-        );
-        assert_eq!(record_push(&mut list, "1", "a.yaml"), Ok(()));
-        assert_eq!(list[0], card("1", "a.yaml", Some("a.yaml"), Off));
         // They are taken against any other card.
         assert_eq!(
             save_edit(&mut list, edit("2", "a.yaml", GOOD), &mut unasked()),
@@ -1092,14 +1076,6 @@ mod tests {
                 "save_edit",
                 |mut list| {
                     let result = save_edit(&mut list, edit("2", NAME, GOOD2), &mut unasked());
-                    (list, result.err())
-                },
-                Does::Refuses,
-            ),
-            (
-                "record_modal_push",
-                |mut list| {
-                    let result = record_modal_push(&mut list, edit("2", NAME, GOOD2), Some(NAME));
                     (list, result.err())
                 },
                 Does::Refuses,
@@ -1517,64 +1493,6 @@ mod tests {
     }
 
     #[test]
-    fn a_push_from_the_modal_reads_the_error_and_asks_who_has_the_name_and_the_path() {
-        let mut list = vec![
-            card("1", "a.yaml", Some("a.yaml"), Off),
-            local("2", "b.yaml"),
-            card("3", "c.yaml", Some("d.yaml"), Off),
-        ];
-        let before = list.clone();
-        let mut push = |id: &str, name: &str, path: &str| {
-            record_modal_push(&mut list, edit(id, name, BAD), Some(path))
-        };
-        // The name is another card's,
-        assert_eq!(push("2", "a.yaml", "b.yaml"), Err(filename_taken("a.yaml")));
-        assert_eq!(push("2", "d.yaml", "b.yaml"), Err(server_path_taken("d.yaml", "c.yaml")));
-        // or the path is.
-        assert_eq!(push("2", "b.yaml", "a.yaml"), Err(filename_taken("a.yaml")));
-        assert_eq!(push("2", "b.yaml", "d.yaml"), Err(server_path_taken("d.yaml", "c.yaml")));
-        assert_eq!(push("gone", "e.yaml", "e.yaml"), Err(Refused::Gone));
-        assert_eq!(list, before);
-
-        // The text does not read, and the card says so.
-        assert_eq!(
-            record_modal_push(&mut list, edit("2", "e.yaml", BAD), Some("e.yaml")),
-            Ok(())
-        );
-        assert_eq!(
-            list[1],
-            Contract {
-                content: BAD.to_string(),
-                err: validate_contract_content(BAD),
-                ..card("2", "e.yaml", Some("e.yaml"), Off)
-            }
-        );
-        assert!(!list[1].err.is_empty());
-        // And an error does not outlive the text it was about.
-        assert_eq!(
-            record_modal_push(&mut list, edit("2", "e.yaml", GOOD), Some("e.yaml")),
-            Ok(())
-        );
-        assert_eq!(list[1], card("2", "e.yaml", Some("e.yaml"), Off));
-        assert_eq!((&list[0], &list[2]), (&before[0], &before[2]));
-    }
-
-    #[test]
-    fn a_push_from_the_modal_of_a_followed_card_is_refused() {
-        let mut list = vec![card("1", "a.yaml", Some("a.yaml"), Direct)];
-        let before = list.clone();
-        assert_eq!(
-            record_modal_push(&mut list, edit("1", "b.yaml", GOOD2), Some("b.yaml")),
-            Err(followed("a.yaml"))
-        );
-        assert_eq!(
-            record_modal_push(&mut list, edit("1", "a.yaml", GOOD), Some("a.yaml")),
-            Err(followed("a.yaml"))
-        );
-        assert_eq!(list, before);
-    }
-
-    #[test]
     fn a_push_from_the_card_sets_only_the_server_path_and_a_taken_one_is_refused() {
         let mut list = vec![
             card("1", "a.yaml", Some("a.yaml"), Off),
@@ -1611,6 +1529,155 @@ mod tests {
         assert_eq!(record_push(&mut list, "1", "b.yaml"), Err(followed("a.yaml")));
         assert_eq!(record_push(&mut list, "1", "a.yaml"), Ok(()));
         assert_eq!(list, before);
+    }
+
+    // A write that lands after a wait
+
+    #[test]
+    fn an_upload_whose_name_gained_a_card_while_it_was_read_is_refused() {
+        // When the file is picked no card has its name.
+        let picked = vec![local("1", "a.yaml")];
+        assert!(answers_to(&picked, "b.yaml").is_none());
+
+        // While it is read, following makes a card of that name,
+        let mut made = picked.clone();
+        let sims = strs(&["A"]);
+        assert_eq!(add_followed(&mut made, "2".into(), "b.yaml", GOOD, &sims, ViaDir), Ok(true));
+        // or a save gives a card that name.
+        let mut renamed = picked;
+        assert_eq!(
+            save_edit(&mut renamed, edit("1", "b.yaml", GOOD), &mut unasked()),
+            Ok("b.yaml".to_string())
+        );
+
+        for mut list in [made, renamed] {
+            let before = list.clone();
+            // There is one more simulation by the time the file has been read.
+            let sims = strs(&["A", "B"]);
+            assert_eq!(
+                add_upload(&mut list, "3".into(), "b.yaml", GOOD2.into(), &sims),
+                Err(filename_taken("b.yaml"))
+            );
+            // The card that is there stays, and is the only one of the name.
+            assert_eq!(list, before);
+            assert_eq!(filenames(&list).iter().filter(|name| **name == "b.yaml").count(), 1);
+
+            // One whose name is still free joins the simulations of the write.
+            assert_eq!(add_upload(&mut list, "3".into(), "c.yaml", GOOD2.into(), &sims), Ok(()));
+            assert_eq!(list.last().unwrap().sims, ["A".to_string(), "B".to_string()].into());
+            assert_the_rules_hold(&list);
+        }
+    }
+
+    #[test]
+    fn a_card_from_the_server_whose_path_gained_a_card_while_it_was_fetched_is_refused() {
+        let sims = strs(&["A"]);
+        // When the fetch starts no card answers to the path.
+        let asked = vec![local("1", "a.yaml")];
+        assert!(!names(&asked).contains("d/b.yaml"));
+
+        // A followed directory makes the file's card first.
+        let mut list = asked.clone();
+        assert_eq!(add_followed(&mut list, "2".into(), "d/b.yaml", GOOD, &sims, ViaDir), Ok(true));
+        assert_eq!(
+            add_from_server(&mut list, "3".into(), "d/b.yaml", GOOD2.into(), &sims, ViaDir),
+            Err(filename_taken("d/b.yaml"))
+        );
+        // There is one card of the file: the followed one, with its text.
+        let followed_one = card("2", "d/b.yaml", Some("d/b.yaml"), ViaDir);
+        assert_eq!(list, [local("1", "a.yaml"), followed_one]);
+        assert_the_rules_hold(&list);
+
+        // The load lands first, and following makes none.
+        let mut list = asked;
+        assert_eq!(
+            add_from_server(&mut list, "3".into(), "d/b.yaml", GOOD.into(), &sims, ViaDir),
+            Ok(())
+        );
+        assert_eq!(add_followed(&mut list, "2".into(), "d/b.yaml", GOOD2, &sims, ViaDir), Ok(false));
+        let loaded_one = card("3", "d/b.yaml", Some("d/b.yaml"), ViaDir);
+        assert_eq!(list, [local("1", "a.yaml"), loaded_one]);
+        assert_the_rules_hold(&list);
+    }
+
+    #[test]
+    fn a_push_from_the_card_asks_again_what_the_card_is_when_it_lands() {
+        let sims = strs(&["A"]);
+
+        // The card is deleted while the push waits.
+        let mut list = vec![local("1", "b.yaml"), local("2", "z.yaml")];
+        assert_eq!(delete(&mut list, "1"), Ok(()));
+        assert_eq!(record_push(&mut list, "1", "b.yaml"), Err(Refused::Gone));
+        assert_eq!(list, [local("2", "z.yaml")]);
+        assert_the_rules_hold(&list);
+
+        // It is pushed to where it came from, and starts following the file it
+        // is named for.
+        let mut list = vec![card("1", "b.yaml", Some("a.yaml"), Off)];
+        assert!(start_following(&mut list, "1", "b.yaml", GOOD, Direct).is_some());
+        assert_eq!(record_push(&mut list, "1", "a.yaml"), Err(followed("b.yaml")));
+        assert_eq!(list, [card("1", "b.yaml", Some("b.yaml"), Direct)]);
+        assert_the_rules_hold(&list);
+
+        // It is renamed, and another card takes the name it was pushed under.
+        let mut list = vec![local("1", "b.yaml")];
+        assert_eq!(
+            save_edit(&mut list, edit("1", "c.yaml", GOOD), &mut unasked()),
+            Ok("c.yaml".to_string())
+        );
+        assert_eq!(add_upload(&mut list, "2".into(), "b.yaml", GOOD.into(), &sims), Ok(()));
+        assert_eq!(record_push(&mut list, "1", "b.yaml"), Err(filename_taken("b.yaml")));
+        assert_eq!(list, [local("1", "c.yaml"), local("2", "b.yaml")]);
+        assert_the_rules_hold(&list);
+
+        // A first push under a followed directory: the server's event for the
+        // file makes no second card, before the push is written or after.
+        for event_first in [true, false] {
+            let mut list = vec![local("1", "d/a.yaml")];
+            let event = |list: &mut Vec<Contract>| {
+                add_followed(list, "2".into(), "d/a.yaml", GOOD, &sims, ViaDir)
+            };
+            if event_first {
+                assert_eq!(event(&mut list), Ok(false));
+            }
+            assert_eq!(record_push(&mut list, "1", "d/a.yaml"), Ok(()));
+            if !event_first {
+                assert_eq!(event(&mut list), Ok(false));
+            }
+            assert_eq!(list, [card("1", "d/a.yaml", Some("d/a.yaml"), Off)]);
+            assert_the_rules_hold(&list);
+        }
+    }
+
+    #[test]
+    fn a_push_from_the_modal_keeps_what_was_saved_while_it_waited() {
+        let mut list = vec![card("1", "a.yaml", Some("a.yaml"), Off), local("2", "z.yaml")];
+        // The modal saves, and pushes to the name the save gave back.
+        let pushed_to = save_edit(&mut list, edit("1", "b.yaml", GOOD2), &mut unasked()).unwrap();
+        assert_eq!(pushed_to, "b.yaml");
+        // While the push waits the card is saved again, under a newer name and
+        // with a text that does not read.
+        assert_eq!(
+            save_edit(&mut list, edit("1", "c.yaml", BAD), &mut unasked()),
+            Ok("c.yaml".to_string())
+        );
+        assert_eq!(list[0].server_path.as_deref(), Some("a.yaml"));
+
+        assert_eq!(record_push(&mut list, "1", &pushed_to), Ok(()));
+        // The server path is where the push went. The rest is the newer save's.
+        assert_eq!(
+            list,
+            [
+                Contract {
+                    content: BAD.to_string(),
+                    err: validate_contract_content(BAD),
+                    ..card("1", "c.yaml", Some("b.yaml"), Off)
+                },
+                local("2", "z.yaml"),
+            ]
+        );
+        assert!(!list[0].err.is_empty());
+        assert_the_rules_hold(&list);
     }
 
     // follow_sync.rs

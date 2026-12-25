@@ -1,6 +1,6 @@
 # The loaded contract set
 
-**Status**: Decided (#58). #59, #61 and #62 are in; #63 and #64 build the rest
+**Status**: Decided (#58). #59 and #61 to #63 are in; #64 builds the rest
 **Date**: 2026-12-25
 
 ## Goal
@@ -250,7 +250,7 @@ card. Nobody asked, so following writes that refusal to the console.
 | delete a card | `delete` |
 | toggle one simulation on a card | `toggle_simulation` |
 | save the modal's filename and text | `save_edit` |
-| after a push from the modal: filename, text, server path | `record_modal_push`, until #63 |
+| after a push from the modal: filename, text, server path (since #63 the server path only) | `record_push` |
 | after a push from the card: server path | `record_push` |
 | `follow_sync.rs`: at start, release cards no followed directory covers | `release_uncovered` |
 | land a refetched text on the cards following the path | `land_server_text` |
@@ -262,9 +262,8 @@ card. Nobody asked, so following writes that refusal to the console.
 | after a directory is unfollowed: release its cards | `release_uncovered` |
 | start following a card | `start_following` |
 
-Sixteen operations, and `record_modal_push` until #63, for twenty writes:
-where two writes do the same thing to the list, they share one. Each write
-still has its own test (#59).
+Sixteen operations for twenty writes: where two writes do the same thing to
+the list, they share one. Each write still has its own test (#59).
 
 ## Refusals
 
@@ -342,8 +341,8 @@ the caller does not repeat it (#63).
 - A card whose name gained a card during the wait is not added. The card
   that is there stays.
 - After a push only the server path is written. The filename and the text
-  are whatever the card has then, so `record_modal_push` goes and the modal
-  calls `save_edit`, then `record_push`.
+  are whatever the card has then: the modal calls `save_edit`, pushes, then
+  calls `record_push`, as a push from the card does.
 - The simulations a new card joins are those there are at the write.
 
 ## The parts

@@ -33,15 +33,16 @@ fn summary_line(error: &str) -> String {
 ///
 /// `on_save` takes the edit and gives back the name the card was saved under,
 /// which the set picks when none was typed, or why it was not saved. `on_push`
-/// records a push that worked, from the edit and the server path it went to,
-/// and gives back why it could not.
+/// records a push that worked, from the card's id and the server path it went
+/// to, and gives back why it could not. It is given no name or text: the card
+/// may have been saved again while the push waited.
 #[component]
 pub fn ContractEditModal(
     show: ReadSignal<bool>,
     contract: ReadSignal<Option<Contract>>,
     #[prop(into)] on_hide: Callback<()>,
     #[prop(into)] on_save: Callback<Edit, Result<String, Refused>>,
-    #[prop(into)] on_push: Callback<(Edit, String), Result<(), String>>,
+    #[prop(into)] on_push: Callback<(String, String), Result<(), String>>,
     diff_status: DiffStatus,
 ) -> impl IntoView {
     let _ = diff_status; // Initial diff status passed from parent (we compute our own)
@@ -373,13 +374,8 @@ pub fn ContractEditModal(
                         server_path.unwrap_or_else(|| filename.clone())
                     };
 
-                    // Call onPush callback with what was pushed, and where to
-                    let pushed = Edit {
-                        id,
-                        name: filename,
-                        text: content,
-                    };
-                    match on_push.run((pushed, new_server_path)) {
+                    // Call onPush callback with the card, and where to
+                    match on_push.run((id, new_server_path)) {
                         Ok(()) => {
                             // Update local state to reflect sync
                             set_local_diff_status.set(DiffStatus {
