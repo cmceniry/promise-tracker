@@ -72,6 +72,12 @@ This is a base API server capability, not a server mode. There is no flag.
 - Runtime-only (not persisted) status for the card: live / stale / error /
   missing, last update time, flash trigger.
 
+Who owns the cards and their names is decided in `contract-set.md` (#58): a
+card answers to a server path by its filename as well as its `server_path`,
+and at most one card answers to any path. Where this document says a card
+has "the same `server_path`", or that cards dedupe by it, read it that way
+once #61 is in.
+
 New localStorage keys:
 
 - `followed_dirs: Vec<String>`
