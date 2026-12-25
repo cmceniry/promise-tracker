@@ -140,7 +140,11 @@ just test-page        # Test what the page draws, in headless Chrome
   `trace.rs` `Trail`) are `ChainView`s, taken through `walked`, `folded` and
   `labelled` (`shown` in one call); a view memoizes each stage on `for_walk`,
   `for_fold` and `for_labels`. Names stay plain, with their spans beside them,
-  until the labels are written (see `docs/design/display.md`)
+  until the labels are written. The Overview, which draws every want and the
+  reader's groups, has the same stages as `graph_walked`, `graph_folded` and
+  `graph_labelled`; `marks_for` gives the `Marks` it and the Inventory's rows
+  are labelled from, None while marking is off. The Inventory's lists keep
+  their own order, in `query.rs` (see `docs/design/display.md`)
 - `contract.rs` - The one reader of contract text: `contract::read(text)`
   gives a `Reading` of the items that read and located `Problem`s (document,
   line, column, snippet; `Syntax`, `NotAnItem`, `Semantic`). Empty documents

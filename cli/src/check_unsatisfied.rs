@@ -1,5 +1,5 @@
 use clap::Parser;
-use promise_tracker::display::{folded, walked, ViewOptions};
+use promise_tracker::display::{folded, marks_for, walked, ViewOptions};
 use promise_tracker::marks::Marks;
 use promise_tracker::query::{self, Cause, CauseKind, UnsatisfiedRow};
 use promise_tracker::resolve::Resolution;
@@ -49,7 +49,7 @@ fn loaded_lines(parameters: &Parameters) -> Vec<String> {
 fn lines(tracker: &Tracker, parameters: &Parameters) -> Vec<String> {
     let options = parameters.display.options();
     // Display only: the rows keep the plain names.
-    let marks = options.mark_bound.then(|| Marks::new(tracker));
+    let marks = marks_for(tracker, options);
     if parameters.summary || options.bundle {
         return query::unsatisfied(tracker, options)
             .iter()

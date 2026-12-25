@@ -1,4 +1,5 @@
 use clap::Parser;
+use promise_tracker::display::marks_for;
 use promise_tracker::marks::Marks;
 use promise_tracker::query::{self, UnusedBehavior};
 
@@ -20,7 +21,7 @@ pub fn command(parameters: &Parameters) {
     let tracker = cli::load_tracker(&parameters.files, parameters.display.unfold);
     let options = parameters.display.options();
     // Display only: the rows keep the plain names.
-    let marks = options.mark_bound.then(|| Marks::new(&tracker));
+    let marks = marks_for(&tracker, options);
     for line in lines(&query::unused(&tracker, options), marks.as_ref()) {
         println!("{}", line);
     }

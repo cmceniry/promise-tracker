@@ -1,14 +1,48 @@
 //! The display options, and the order they apply in: how a simulation is
 //! shown, never what it is.
 //!
-//! One type, [`ViewOptions`], is what the core's entry points take. A view
-//! that draws a resolution is a [`ChainView`]: it gives the steps, and the
-//! functions here take them in order. [`shown`] does it in one call;
-//! [`walked`], [`folded`] and [`labelled`] are the same three stages one by
-//! one, for a view that memoizes each. `docs/design/display.md` has what each
-//! switch means and why the order is as it is.
+//! One type, [`ViewOptions`], is what the core's entry points take.
+//! `docs/design/display.md` has what each switch means and why the order is
+//! as it is.
+//!
+//! # A view of one resolution
+//!
+//! It is a [`ChainView`]: it gives the steps, and the functions here take
+//! them in order. [`shown`] does it in one call; [`walked`], [`folded`] and
+//! [`labelled`] are the same three stages one by one, for a view that
+//! memoizes each.
+//!
+//! # The Overview
+//!
+//! It draws every want of a tracker at once, and folds in the reader's own
+//! groups, so it is not a [`ChainView`]. It has the same three stages:
+//! [`graph_walked`], [`graph_folded`] and [`graph_labelled`]. The last takes
+//! the marks from [`marks_for`], since a line of the graph stands for many
+//! places in many resolutions and carries no spans of its own.
+//!
+//! # The Inventory's lists
+//!
+//! The Inventory, and the CLI commands that print what it lists, ask
+//! [`crate::query`]. A list of promises is not a resolution tree, so the
+//! queries keep their own order and their own reading of the alternatives
+//! rule:
+//!
+//! | | A resolution, and the Overview | The Inventory's lists |
+//! |---|---|---|
+//! | order | alternatives, self promises, bundle, marks | self promises, alternatives, bundle, marks |
+//! | an unneeded alternative | an offer that is not kept, for a behavior that is, at every depth ([`Resolution::without_unneeded_alternatives`]) | a promise that is not held, for a behavior something else keeps |
+//!
+//! A row has no chain under it, so the list's rule asks only whether the row
+//! is held and whether something else keeps the behavior. The order of its
+//! first two steps does not show: among a behavior's providers the self fold
+//! takes every row or none, and in what an agent provides each row is judged
+//! by itself. A row's marks are looked up when it is written, in what
+//! [`marks_for`] gives.
 
 use crate::components::{mark_spans, merge_spans};
+use crate::fold::{fold, mark, FoldedGraph, GroupSpec};
+use crate::marks::Marks;
+use crate::promise_graph::{promise_graph_with, PromiseGraphData};
 use crate::resolve::{Resolution, Spans};
 use crate::Tracker;
 use serde::{Deserialize, Serialize};
@@ -57,9 +91,9 @@ impl ViewOptions {
         mark_bound: false,
     };
 
-    /// These options with every switch the walk of a resolution does not
-    /// read set as in [`ViewOptions::PLAIN`]. A view memoizes this, so that
-    /// the other switches never repeat the walk.
+    /// These options with every switch a view's walk does not read set as in
+    /// [`ViewOptions::PLAIN`]. A view memoizes this, so that the other
+    /// switches never repeat the walk.
     pub fn for_walk(self) -> ViewOptions {
         ViewOptions {
             fold_alternatives: self.fold_alternatives,
@@ -164,8 +198,12 @@ pub trait ChainView: Sized {
     fn shown(&self, marking: bool) -> Self::Shown;
 }
 
-// The order the options apply in is these functions, and is stated nowhere
-// else in the code: alternatives, the walk, self promises, bundle, marks.
+// The order the options apply in is these functions: alternatives, the walk,
+// self promises, bundle, marks. A view of one resolution and the Overview
+// both go through them, and each stage takes what the one before it gives.
+// Two parts are applied elsewhere: `fold` does all of the Overview's second
+// stage, the reader's groups, then self promises, then bundle; and `query`
+// has the order of the Inventory's lists, which the module's docs give.
 
 /// `resolution` as the options have it before anything is laid out: without
 /// its unneeded alternatives, when those are folded.
@@ -240,6 +278,43 @@ pub fn shown_want<V: ChainView>(
     options: ViewOptions,
 ) -> V::Shown {
     shown::<V>(Some(agent), &tracker.resolved().want(agent, want), options)
+}
+
+/// The Overview's first stage: every want of `tracker`, as a graph with a line
+/// for each promise. Reads what [`ViewOptions::for_walk`] keeps.
+pub fn graph_walked(tracker: &Tracker, options: ViewOptions) -> PromiseGraphData {
+    promise_graph_with(tracker, options)
+}
+
+/// The Overview's second stage: what was walked, folded. The reader's
+/// `groups` are folded first, so a promise between two members of a folded
+/// one is a self promise. Reads what [`ViewOptions::for_fold`] keeps;
+/// `collectives` only labels what the tracker has already folded.
+pub fn graph_folded(
+    walked: &PromiseGraphData,
+    tracker: &Tracker,
+    options: ViewOptions,
+    groups: &[GroupSpec],
+) -> FoldedGraph {
+    fold(walked, tracker, options, groups)
+}
+
+/// The Overview's last stage: the graph as it is drawn, with what `marks`
+/// says was substituted marked, or as it was folded when there are none.
+/// Only labels change.
+pub fn graph_labelled(folded: FoldedGraph, marks: Option<&Marks>) -> FoldedGraph {
+    match marks {
+        Some(marks) => mark(folded, marks),
+        None => folded,
+    }
+}
+
+/// Where values were substituted in all of `tracker`, while they are to be
+/// marked; None while they are not, and nothing is read then. For the
+/// Overview and the lists of [`crate::query`]. Reads what
+/// [`ViewOptions::for_labels`] keeps.
+pub fn marks_for(tracker: &Tracker, options: ViewOptions) -> Option<Marks> {
+    options.mark_bound.then(|| Marks::new(tracker))
 }
 
 /// Whether an offer is a self promise in a view of one chain: it comes from
@@ -563,5 +638,163 @@ mod tests {
         assert!(shown::<Sequence>(None, &x, options).contains("anyone ->> a: x"));
         assert_eq!(shown::<Trail>(Some("a"), &x, options).len(), 1);
         assert_eq!(shown::<Trail>(None, &x, options).len(), 2);
+    }
+
+    /// The trackers the Overview is tried on, folded as `options` says.
+    fn drawn_trackers(options: ViewOptions) -> Vec<Tracker> {
+        use crate::test_contracts::{load, DISPLAY_OPTIONS, REACHED_TWICE};
+        let mut trackers = vec![
+            load(DISPLAY_OPTIONS),
+            load(REACHED_TWICE),
+            crate::marks::tracker(crate::marks::IAM),
+            wanted_and_needed(),
+        ];
+        for t in trackers.iter_mut() {
+            t.set_fold_collectives(options.collectives);
+        }
+        trackers
+    }
+
+    /// `a` wants `a is up`, which it writes out, and its page needs the same
+    /// text by way of `{{!self}}`. `b` wants `b is up` by way of `{{!self}}`.
+    /// Nobody keeps either.
+    fn wanted_and_needed() -> Tracker {
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("a")
+                .with_wants(vec![Behavior::build("a is up")])
+                .with_provides(vec![
+                    Behavior::build("page").with_conditions(vec!["{{!self}} is up".into()])
+                ]),
+        );
+        t.add_agent(Agent::build("b").with_wants(vec![Behavior::build("{{!self}} is up")]));
+        t
+    }
+
+    /// No scratch group, an open one, and a folded one, around agents of the
+    /// contracts above.
+    fn scratch_groups() -> Vec<Vec<GroupSpec>> {
+        let around = |folded: bool| GroupSpec {
+            name: "mine".to_string(),
+            members: ["web", "mirror", "z", "appname", "a"]
+                .map(String::from)
+                .to_vec(),
+            folded,
+        };
+        vec![vec![], vec![around(false)], vec![around(true)]]
+    }
+
+    #[test]
+    fn the_overviews_stages_give_what_their_parts_give() {
+        for options in every_option() {
+            for (i, tracker) in drawn_trackers(options).iter().enumerate() {
+                for groups in scratch_groups() {
+                    let at = format!("{} {:?} {:?}", i, options, groups);
+                    let raw = promise_graph_with(tracker, options);
+                    let folds = fold(&raw, tracker, options, &groups);
+                    let shown = if options.mark_bound {
+                        mark(folds.clone(), &Marks::new(tracker))
+                    } else {
+                        folds.clone()
+                    };
+
+                    // Each stage with only the switches it reads.
+                    let walked = graph_walked(tracker, options.for_walk());
+                    assert_eq!(walked, raw, "{}", at);
+                    let folded = graph_folded(&walked, tracker, options.for_fold(), &groups);
+                    assert_eq!(folded, folds, "{}", at);
+                    let marks = marks_for(tracker, options.for_labels());
+                    assert_eq!(graph_labelled(folded, marks.as_ref()), shown, "{}", at);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn labelling_the_overview_changes_labels_and_nothing_else() {
+        let bare = |label: &str| label.replace(['<', '>'], "");
+        for options in every_option().into_iter().filter(|o| o.mark_bound) {
+            for (i, tracker) in drawn_trackers(options).iter().enumerate() {
+                for groups in scratch_groups() {
+                    let at = format!("{} {:?} {:?}", i, options, groups);
+                    let raw = promise_graph_with(tracker, options);
+                    let plain = fold(&raw, tracker, options, &groups);
+                    let marks = Marks::new(tracker);
+                    let mut shown = graph_labelled(plain.clone(), Some(&marks));
+                    // A folded group can hold every line there is to mark.
+                    if groups.is_empty() {
+                        assert_ne!(shown, plain, "{}", at);
+                    }
+
+                    // With its labels as they were it is the same graph, and
+                    // a label that changed only gained its marks.
+                    for (node, was) in shown.nodes.iter_mut().zip(&plain.nodes) {
+                        assert_eq!(bare(&node.label), was.label, "{}", at);
+                        node.label = was.label.clone();
+                    }
+                    for (edge, was) in shown.edges.iter_mut().zip(&plain.edges) {
+                        assert_eq!(bare(&edge.label), was.label, "{}", at);
+                        edge.label = was.label.clone();
+                        for promise in edge.promises.iter_mut() {
+                            if let Some(label) = promise.label.take() {
+                                assert_ne!(label, promise.behavior, "{}", at);
+                                assert_eq!(bare(&label), promise.behavior, "{}", at);
+                            }
+                        }
+                    }
+                    for want in shown.unsatisfied.iter_mut() {
+                        if let Some(label) = want.label.take() {
+                            assert_ne!(label, want.behavior, "{}", at);
+                            assert_eq!(bare(&label), want.behavior, "{}", at);
+                        }
+                    }
+                    assert_eq!(shown, plain, "{}", at);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unsatisfied_want_is_marked_as_its_agent_wrote_it() {
+        let t = wanted_and_needed();
+        let shown = |options: ViewOptions| {
+            let folded = graph_folded(&graph_walked(&t, options), &t, options, &[]);
+            graph_labelled(folded, marks_for(&t, options).as_ref())
+        };
+        let marked = shown(flipped(&["mark_bound"]));
+        // The line stands for everything `a` needs by that name.
+        let line = marked.edges.iter().find(|e| e.source == "a").unwrap();
+        assert_eq!(line.label, "<a> is up");
+        // The want is one that `a` wrote out. The page's status strip and its
+        // export read this, and a want with no mark has no `label` in it.
+        assert_eq!(
+            serde_json::to_value(&marked.unsatisfied).unwrap(),
+            serde_json::json!([
+                {"agent": "a", "behavior": "a is up"},
+                {"agent": "b", "behavior": "b is up", "label": "<b> is up"},
+            ])
+        );
+        assert_eq!(
+            serde_json::to_value(&shown(ViewOptions::PLAIN).unsatisfied).unwrap(),
+            serde_json::json!([
+                {"agent": "a", "behavior": "a is up"},
+                {"agent": "b", "behavior": "b is up"},
+            ])
+        );
+    }
+
+    #[test]
+    fn there_are_marks_only_while_marking_is_on() {
+        for options in every_option() {
+            for tracker in drawn_trackers(options) {
+                match marks_for(&tracker, options) {
+                    Some(marks) => {
+                        assert!(options.mark_bound, "{:?}", options);
+                        assert_eq!(marks, Marks::new(&tracker), "{:?}", options);
+                    }
+                    None => assert!(!options.mark_bound, "{:?}", options),
+                }
+            }
+        }
     }
 }

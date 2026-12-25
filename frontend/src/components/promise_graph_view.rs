@@ -4,17 +4,19 @@
 //! behavior. Unresolvable behaviors appear as dashed "missing" ghost nodes.
 //! The folding rules in `promise_tracker::fold` run between the walk and the
 //! canvas: collectives and scratch groups are marked, parallel promises become
-//! one line, and self promises stay inside their node.
+//! one line, and self promises stay inside their node. `promise_tracker::display`
+//! has the stages in their order; [`graph_stages`] memoizes them.
 
 use leptos::prelude::*;
-use promise_tracker::fold::{fold, mark, GroupSpec};
-use promise_tracker::marks::Marks;
-use promise_tracker::promise_graph::promise_graph_with;
+use promise_tracker::display::{graph_folded, graph_labelled, graph_walked, marks_for};
+use promise_tracker::fold::{FoldedEdge, FoldedGraph, FoldedNode, FoldedWant, GroupSpec};
 use promise_tracker::Tracker;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use web_sys::CustomEvent;
 
+#[cfg(test)]
+use super::display_options::shared_tests::ran;
 use super::display_options::ViewOptions;
 use super::view_frame::ViewFrame;
 use crate::utils::{generated_at, slugify};
@@ -47,7 +49,6 @@ extern "C" {
     fn js_unselect_promise_graph_nodes(container_id: &str);
 }
 
-/// Legend for the promise graph
 /// What the exported page shows above the graph. The unsatisfied list is
 /// passed rather than re-derived in JS: it comes from `resolution.is_satisfied()`
 /// per want, which is not the same as filtering edges by `satisfied`.
@@ -55,30 +56,90 @@ extern "C" {
 struct GraphExportMeta {
     title: String,
     subtitle: String,
-    unsatisfied: Vec<UnsatisfiedChip>,
+    unsatisfied: Vec<FoldedWant>,
 }
 
-/// One unsatisfied want on the status strip. `behavior` is what a click
-/// looks for on the canvas; `label` is what the chip says in its place when
-/// substituted values are marked.
-#[derive(Clone, Serialize)]
-struct UnsatisfiedChip {
-    agent: String,
-    behavior: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    label: Option<String>,
+/// What an unsatisfied want's chip says on the status strip. A click looks
+/// for the plain behavior on the canvas, whatever the chip says.
+fn chip_text(want: &FoldedWant) -> String {
+    format!(
+        "{} ✗ {}",
+        want.agent,
+        want.label.as_deref().unwrap_or(&want.behavior)
+    )
 }
 
-impl UnsatisfiedChip {
-    fn text(&self) -> String {
-        format!(
-            "{} ✗ {}",
-            self.agent,
-            self.label.as_deref().unwrap_or(&self.behavior)
-        )
-    }
+/// What the view reads of [`graph_stages`].
+#[derive(Clone, Copy)]
+struct GraphStages {
+    /// The graph after the last stage. The status strip reads it.
+    labelled: Memo<FoldedGraph>,
+    /// The nodes and lines of `labelled`: all that the canvas is given.
+    drawn: Memo<(Vec<FoldedNode>, Vec<FoldedEdge>)>,
 }
 
+/// One simulation's Overview, with a memo for each stage. Each reads the
+/// switches it needs and no other, so that one that is flipped repeats nothing
+/// before it; and a stage that comes out the same as it was repeats nothing
+/// after it.
+fn graph_stages(
+    tracker: Signal<Option<Tracker>>,
+    options: Signal<ViewOptions>,
+    groups: Signal<Vec<GroupSpec>>,
+) -> GraphStages {
+    let walk_options = Memo::new(move |_| options.get().for_walk());
+    let fold_options = Memo::new(move |_| options.get().for_fold());
+    let label_options = Memo::new(move |_| options.get().for_labels());
+
+    // The walk is the expensive half. Of the display options only "Unneeded
+    // alternatives" reaches into it, since that one folds the resolution
+    // before it is drawn.
+    let walked = Memo::new(move |_| {
+        #[cfg(test)]
+        ran("walk");
+        let options = walk_options.get();
+        tracker
+            .get()
+            .map(|t| graph_walked(&t, options))
+            .unwrap_or_default()
+    });
+    let folded = Memo::new(move |_| {
+        #[cfg(test)]
+        ran("fold");
+        tracker
+            .get()
+            .map(|t| walked.with(|g| graph_folded(g, &t, fold_options.get(), &groups.get())))
+            .unwrap_or_default()
+    });
+
+    // The marks are read from the whole tracker and not from the graph, so
+    // they have a memo of their own: folding another way does not read them
+    // again.
+    let marks = Memo::new(move |_| {
+        #[cfg(test)]
+        ran("marks");
+        let options = label_options.get();
+        tracker.with(|t| t.as_ref().and_then(|t| marks_for(t, options)))
+    });
+    let labelled = Memo::new(move |_| {
+        #[cfg(test)]
+        ran("label");
+        marks.with(|marks| graph_labelled(folded.get(), marks.as_ref()))
+    });
+
+    // PartialEq on what is drawn gates the canvas: a rule that changes
+    // nothing on it, or a label that changes only on the status strip, never
+    // tells it to draw again, and the panel keeps its layout.
+    let drawn = Memo::new(move |_| {
+        #[cfg(test)]
+        ran("drawn");
+        labelled.with(|g| (g.nodes.clone(), g.edges.clone()))
+    });
+
+    GraphStages { labelled, drawn }
+}
+
+/// Legend for the promise graph
 #[component]
 fn PromiseGraphLegend() -> impl IntoView {
     view! {
@@ -232,71 +293,10 @@ pub fn PromiseGraphView(
         }
     });
 
-    // The tree walk is the expensive half. Of the display options only
-    // "Unneeded alternatives" reaches into it, since that one folds the
-    // resolution before it is drawn, so the walk stays in its own memo and
-    // the other options never repeat it. What the walk reads of them is
-    // memoized here for the same reason.
-    let walk_options = Memo::new(move |_| options.get().for_walk());
-    let full_graph = Memo::new(move |_| {
-        let options = walk_options.get();
-        tracker
-            .get()
-            .map(|t| promise_graph_with(&t, options))
-            .unwrap_or_default()
-    });
+    let graph = graph_stages(tracker, options, groups);
 
-    // PartialEq on FoldedGraph makes this memo gate re-renders: a rule that
-    // changes nothing in this panel's graph yields an equal value, so the
-    // panel is never told to re-render and keeps its layout.
-    // Where substituted values sit, read only while marking is on. What the
-    // labels read of the options is memoized apart: another option changing
-    // does not re-read the marks.
-    let label_options = Memo::new(move |_| options.get().for_labels());
-    let marks = Memo::new(move |_| {
-        label_options
-            .get()
-            .mark_bound
-            .then(|| tracker.get().map(|t| Marks::new(&t)))
-            .flatten()
-    });
-
-    // Marking only relabels: ids and behaviors are untouched, so the canvas
-    // keeps its layout when the option is switched.
-    let graph_data = Memo::new(move |_| {
-        tracker
-            .get()
-            .map(|t| {
-                let folded = fold(&full_graph.get(), &t, options.get(), &groups.get());
-                match marks.get() {
-                    Some(marks) => mark(folded, &marks),
-                    None => folded,
-                }
-            })
-            .unwrap_or_default()
-    });
-
-    // The status strip's chips: each want as its agent wrote it, and
-    // nothing a condition of the same agent does with the same text.
-    let unsatisfied_chips = move || -> Vec<UnsatisfiedChip> {
-        let marks = marks.get();
-        graph_data
-            .get()
-            .unsatisfied
-            .into_iter()
-            .map(|u| {
-                let label = marks
-                    .as_ref()
-                    .map(|m| m.want(&u.agent, &u.behavior))
-                    .filter(|label| *label != u.behavior);
-                UnsatisfiedChip {
-                    agent: u.agent,
-                    behavior: u.behavior,
-                    label,
-                }
-            })
-            .collect()
-    };
+    // The status strip's chips, in the export too.
+    let unsatisfied_chips = move || graph.labelled.with(|g| g.unsatisfied.clone());
 
     // Determine the current state for conditional rendering
     let state = Memo::new(move |_| {
@@ -307,7 +307,7 @@ pub fn PromiseGraphView(
             None => "loading",
             Some(ref tracker) if tracker.is_empty() => "empty",
             Some(_) => {
-                if graph_data.get().is_empty() {
+                if graph.drawn.with(|(nodes, _)| nodes.is_empty()) {
                     "no_relationships"
                 } else {
                     "ready"
@@ -319,18 +319,18 @@ pub fn PromiseGraphView(
     // Effect to render the graph when data changes AND state is ready
     Effect::new(move |_| {
         let current_state = state.get();
-        let data = graph_data.get();
+        let (nodes, edges) = graph.drawn.get();
         let id = container_id_for_effect.clone();
 
         // Only render if state is "ready" (container exists)
-        if current_state == "ready" && !data.is_empty() {
+        if current_state == "ready" && !nodes.is_empty() {
             // Use double requestAnimationFrame to ensure DOM is fully rendered
             // First RAF waits for Leptos to update the DOM
             // Second RAF waits for the browser to complete the render
             let _ = request_animation_frame(move || {
                 let _ = request_animation_frame(move || {
-                    let nodes = serde_wasm_bindgen::to_value(&data.nodes).unwrap_or(JsValue::NULL);
-                    let edges = serde_wasm_bindgen::to_value(&data.edges).unwrap_or(JsValue::NULL);
+                    let nodes = serde_wasm_bindgen::to_value(&nodes).unwrap_or(JsValue::NULL);
+                    let edges = serde_wasm_bindgen::to_value(&edges).unwrap_or(JsValue::NULL);
                     js_create_promise_graph(&id, nodes, edges);
                 });
             });
@@ -565,7 +565,7 @@ pub fn PromiseGraphView(
                                             let id = strip_id.clone();
                                             let agent = u.agent.clone();
                                             let behavior = u.behavior.clone();
-                                            let label = u.text();
+                                            let label = chip_text(&u);
                                             view! {
                                                 <button
                                                     class="btn btn-sm btn-outline-danger"
@@ -599,4 +599,189 @@ where
     let window = web_sys::window().expect("no global window exists");
     let closure = Closure::once_into_js(f);
     window.request_animation_frame(closure.as_ref().unchecked_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::display_options::shared_tests::{runs, tracker, ALL_ON, SWITCHES};
+    use promise_tracker::components::{Agent, Behavior};
+    use promise_tracker::fold::{fold, mark};
+    use promise_tracker::marks::Marks;
+    use promise_tracker::promise_graph::promise_graph_with;
+
+    /// Everything up to the canvas.
+    const FROM_FOLD: [&str; 4] = ["fold", "label", "drawn", "canvas"];
+
+    /// One panel's stages, with a memo in the place of the effect that draws.
+    struct Page {
+        tracker: RwSignal<Option<Tracker>>,
+        options: RwSignal<ViewOptions>,
+        groups: RwSignal<Vec<GroupSpec>>,
+        graph: GraphStages,
+        canvas: Memo<()>,
+        // The signals last as long as it does.
+        _owner: Owner,
+    }
+
+    impl Page {
+        fn new(tracker: Tracker, options: ViewOptions) -> Page {
+            let owner = Owner::new();
+            owner.set();
+            let tracker = RwSignal::new(Some(tracker));
+            let options = RwSignal::new(options);
+            let groups = RwSignal::new(vec![]);
+            let graph = graph_stages(tracker.into(), options.into(), groups.into());
+            let canvas = Memo::new(move |_| {
+                ran("canvas");
+                graph.drawn.with(|_| ())
+            });
+            let page = Page {
+                tracker,
+                options,
+                groups,
+                graph,
+                canvas,
+                _owner: owner,
+            };
+            let first = page.after(|_| ());
+            assert_eq!(first.len(), 6, "each runs once to begin with: {:?}", first);
+            page
+        }
+
+        /// The memos that run for `change`, in the order they do. They are
+        /// lazy, so the strip and the canvas are read, as the page does.
+        fn after(&self, change: impl FnOnce(&Page)) -> Vec<&'static str> {
+            runs();
+            change(self);
+            self.graph.labelled.with_untracked(|_| ());
+            self.canvas.get_untracked();
+            let ran = runs();
+            self.shows_what_the_options_say();
+            ran
+        }
+
+        fn after_flipping(&self, switch: &str) -> Vec<&'static str> {
+            let (_, flip) = SWITCHES.into_iter().find(|(n, _)| *n == switch).unwrap();
+            self.after(|page| page.options.update(flip))
+        }
+
+        fn shows_what_the_options_say(&self) {
+            let (o, groups) = (self.options.get_untracked(), self.groups.get_untracked());
+            let t = self.tracker.get_untracked().unwrap();
+            let mut graph = fold(&promise_graph_with(&t, o), &t, o, &groups);
+            if o.mark_bound {
+                graph = mark(graph, &Marks::new(&t));
+            }
+            assert_eq!(self.graph.labelled.get_untracked(), graph);
+            let drawn = (graph.nodes, graph.edges);
+            assert_eq!(self.graph.drawn.get_untracked(), drawn);
+        }
+    }
+
+    #[test]
+    fn a_switch_runs_its_own_stage_and_the_ones_after_it() {
+        for start in [ViewOptions::PLAIN, ALL_ON] {
+            let page = Page::new(tracker(start), start);
+            for (switch, runs) in [
+                ("collectives", FROM_FOLD.to_vec()),
+                ("bundle", FROM_FOLD.to_vec()),
+                ("fold_self", FROM_FOLD.to_vec()),
+                ("fold_alternatives", [&["walk"], &FROM_FOLD[..]].concat()),
+                ("mark_bound", vec!["marks", "label", "drawn", "canvas"]),
+            ] {
+                // There and back, so each is tried off and on.
+                for _ in 0..2 {
+                    assert_eq!(page.after_flipping(switch), runs, "{}", switch);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stage_that_comes_out_the_same_repeats_nothing_after_it() {
+        // One line, so there is nothing to fold and nothing to mark.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_wants(vec![Behavior::build("b1")]));
+        t.add_agent(Agent::build("p").with_provides(vec![Behavior::build("b1")]));
+        let page = Page::new(t, ViewOptions::PLAIN);
+        for (switch, runs) in [
+            ("collectives", vec!["fold"]),
+            ("bundle", vec!["fold"]),
+            ("fold_self", vec!["fold"]),
+            ("fold_alternatives", vec!["walk"]),
+            // Whether there are marks to look at has changed, and no label.
+            ("mark_bound", vec!["marks", "label"]),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(page.after_flipping(switch), runs, "{}", switch);
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_only_the_strip_shows_does_not_reach_the_canvas() {
+        // What `a` wants is its own promise, which it cannot keep.
+        let mut t = Tracker::new();
+        t.add_agent(
+            Agent::build("a")
+                .with_wants(vec![Behavior::build("{{!self}} is up")])
+                .with_provides(vec![
+                    Behavior::build("a is up").with_conditions(vec!["power".into()])
+                ]),
+        );
+        let folded = ViewOptions {
+            fold_self: true,
+            ..ViewOptions::PLAIN
+        };
+        let page = Page::new(t, folded);
+        let strip = || -> Vec<String> {
+            let labelled = page.graph.labelled.get_untracked();
+            labelled.unsatisfied.iter().map(chip_text).collect()
+        };
+        assert_eq!(strip(), ["a \u{2717} a is up"]);
+        assert_eq!(
+            page.after_flipping("mark_bound"),
+            ["marks", "label", "drawn"]
+        );
+        assert_eq!(strip(), ["a \u{2717} <a> is up"]);
+    }
+
+    #[test]
+    fn a_group_folds_again_and_walks_nothing() {
+        let group = |member: &str, folded: bool| GroupSpec {
+            name: "readers".to_string(),
+            members: vec![member.to_string()],
+            folded,
+        };
+        for start in [ViewOptions::PLAIN, ALL_ON] {
+            let page = Page::new(tracker(start), start);
+            for folded in [false, true] {
+                let ran = page.after(|p| p.groups.set(vec![group("ann", folded)]));
+                assert_eq!(ran, FROM_FOLD);
+            }
+            assert_eq!(page.after(|p| p.groups.set(vec![])), FROM_FOLD);
+            // Nobody of that name is in this panel's simulation.
+            let ran = page.after(|p| p.groups.set(vec![group("nobody", true)]));
+            assert_eq!(ran, ["fold"]);
+        }
+    }
+
+    #[test]
+    fn a_new_tracker_is_read_once_by_each_stage() {
+        for start in [ViewOptions::PLAIN, ALL_ON] {
+            let page = Page::new(tracker(start), start);
+            // Built again from the same contract.
+            let mut ran = page.after(|p| p.tracker.set(Some(tracker(start))));
+            ran.sort();
+            assert_eq!(ran, ["fold", "marks", "walk"]);
+            // As the SuperAgents switch has it built, a moment after the flip.
+            let mut unfolded = start;
+            unfolded.collectives = false;
+            page.after_flipping("collectives");
+            let mut ran = page.after(|p| p.tracker.set(Some(tracker(unfolded))));
+            ran.sort();
+            assert_eq!(ran, ["canvas", "drawn", "fold", "label", "marks", "walk"]);
+        }
+    }
 }

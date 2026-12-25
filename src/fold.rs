@@ -14,7 +14,7 @@
 
 use crate::display::ViewOptions;
 use crate::marks::Marks;
-use crate::promise_graph::{PromiseGraphData, PromiseKind, PromiseNodeKind, UnsatisfiedWant};
+use crate::promise_graph::{PromiseGraphData, PromiseKind, PromiseNodeKind};
 use crate::Tracker;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -110,11 +110,22 @@ pub struct FoldStats {
     pub lines_drawn: usize,
 }
 
+/// A want nobody keeps, for the status strip above the graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldedWant {
+    pub agent: String,
+    pub behavior: String,
+    /// What to show in place of `behavior` when substituted values are
+    /// marked. Set as [`FoldedPromise::label`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FoldedGraph {
     pub nodes: Vec<FoldedNode>,
     pub edges: Vec<FoldedEdge>,
-    pub unsatisfied: Vec<UnsatisfiedWant>,
+    pub unsatisfied: Vec<FoldedWant>,
     pub stats: FoldStats,
 }
 
@@ -320,7 +331,15 @@ pub fn fold(
     FoldedGraph {
         nodes,
         edges,
-        unsatisfied: graph.unsatisfied.clone(),
+        unsatisfied: graph
+            .unsatisfied
+            .iter()
+            .map(|want| FoldedWant {
+                agent: want.agent.clone(),
+                behavior: want.behavior.clone(),
+                label: None,
+            })
+            .collect(),
         stats,
     }
 }
@@ -329,10 +348,13 @@ pub fn fold(
 /// Bound values" option.
 ///
 /// Only what is drawn changes: a promise gains a `label`, a line of one
-/// promise is relabelled with it, and a missing behavior's node says its
-/// marked name. Ids, `behavior` and everything the canvas selects or looks
-/// up by stay as they were. A line shows what either end substituted; an end
-/// that is a scratch group stands for every agent ([`Marks::edge`]).
+/// promise is relabelled with it, a missing behavior's node says its marked
+/// name, and an unsatisfied want gains a `label` of its own. Ids, `behavior`
+/// and everything the canvas selects or looks up by stay as they were. A line
+/// shows what either end substituted; an end that is a scratch group stands
+/// for every agent ([`Marks::edge`]). An unsatisfied want is shown as its
+/// agent wrote it, with nothing a condition of the same agent does with the
+/// same text ([`Marks::want`]).
 pub fn mark(mut graph: FoldedGraph, marks: &Marks) -> FoldedGraph {
     if marks.is_empty() {
         return graph;
@@ -351,6 +373,10 @@ pub fn mark(mut graph: FoldedGraph, marks: &Marks) -> FoldedGraph {
             promise.label = (label != promise.behavior).then_some(label);
         }
         edge.label = edge_label(&edge.promises, edge.unsatisfied);
+    }
+    for want in graph.unsatisfied.iter_mut() {
+        let label = marks.want(&want.agent, &want.behavior);
+        want.label = (label != want.behavior).then_some(label);
     }
     graph
 }

@@ -221,7 +221,7 @@ Where each view takes its label from, with the option on:
 
 | View | Label |
 |---|---|
-| Overview graph | `fold::mark`: each promise on a line by `Marks::edge(source, target, behavior)`; a missing behavior's node by `Marks::needed`; the unsatisfied strip by `Marks::want(agent, want)`, a want as its agent wrote it |
+| Overview graph | `fold::mark`, as the last of the Overview's stages (`display::graph_labelled`): each promise on a line by `Marks::edge(source, target, behavior)`; a missing behavior's node by `Marks::needed`; each want on the unsatisfied strip by `Marks::want(agent, want)`, as its agent wrote it |
 | Detailed, Text | the spans of the resolution itself, kept beside each row's plain name: the heading as `Resolution::marked_name` (from `Resolved::want`), each behavior row under it as `marked_name_with_offers`, an offer's row under a gathered row as `Resolution::marked_offer` |
 | Detailed, Sequence | the spans of the resolution itself, kept beside each step's plain name: each arrow by the offer's and the needing side's spans together; the marks are written `#lt;` `#gt;` so Mermaid draws them rather than reading markup |
 | Detailed, behavior select and frame subtitle | `Tracker::marked_want(component, want)` (`ViewOptions::want_label`) |

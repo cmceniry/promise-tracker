@@ -1,6 +1,6 @@
 # A simulation as displayed
 
-**Status**: Decided; #45 to #47 are in, issues #48 and #49 implement the rest
+**Status**: Decided; #45 to #48 are in, issue #49 implements the rest
 **Date**: 2026-12-24
 
 ## Goal
@@ -86,6 +86,12 @@ takes what the stage before it returns, so a view cannot apply them in another
 order. The Sequence, the Text view and the Trace say how each step is done
 (`ChainView`: walk, without self promises, bundled, shown) and never when.
 
+The Overview draws every want at once and takes the reader's groups, so it is
+not a `ChainView`. The module has the same three stages for it as functions of
+their own (`graph_walked`, `graph_folded`, `graph_labelled`), which wrap
+`promise_graph_with`, `fold` and `mark`. Within the second, `fold` takes the
+reader's groups first, then self promises, then bundle.
+
 ### Marking is last
 
 Until the last stage a name is plain text with the spans that were
@@ -119,12 +125,16 @@ The queries stay in `src/query.rs`, and their order stays: self, then
 alternatives, then bundle. A list of promises is not a resolution tree, so
 the alternatives rule stays the Inventory's own reading of it
 (`fold-alternatives.md`, Decisions), and the module's docs are where the two
-are set side by side. Marks are looked up when a row is written, as today.
+are set side by side. Marks are looked up when a row is written, as today, in
+what the module's `marks_for` gives: the tracker's `Marks` while Bound values
+is on, and nothing while it is off. The Inventory, `provides`, `providers`,
+`unused` and `check-unsatisfied` all take them from there, and so does the
+Overview.
 
 ## Stages
 
-The four chain views have the same three stages, each a function that the view
-puts in a memo of its own:
+The Overview and the three chain views have the same three stages, each a
+function that the view puts in a memo of its own:
 
 | Stage | Reads | Overview | Sequence | Text | Trace |
 |---|---|---|---|---|---|
@@ -132,10 +142,18 @@ puts in a memo of its own:
 | fold | `fold_self`, `bundle`; on the Overview also `collectives` and the groups | the folded graph | steps | rows | the trail |
 | label | `mark_bound` | the marked graph | the Mermaid text | rows as shown | card labels |
 
-- A switch re-runs its own stage and the ones after it, never one before. The
-  Sequence, the Text view and the Trace have these three memos. The Overview
-  has the walk apart, and folds and marks in one memo, with the marks looked
-  up in another, until #48.
+- A switch re-runs its own stage and the ones after it, never one before. All
+  four views have these three memos. A stage that comes out as it was re-runs
+  nothing after it.
+- **The Overview's marks have a memo of their own**, beside the three. A line
+  of the graph stands for many places in many resolutions and carries no
+  spans, so its labels come from `Marks`, which is read from the whole
+  tracker and not from the graph. Read in the label stage, it would be read
+  again each time Bundle or Self promises flips. The Inventory keeps its marks
+  apart for the same reason.
+- **The canvas is told of the nodes and lines alone**, in one more memo after
+  the label stage. The label stage also marks the strip of unsatisfied wants,
+  and a label that changes only there must not draw the canvas again.
 - **A view does not name the switches a stage reads.** `ViewOptions` gives,
   for each stage, itself with every switch that stage does not read set as in
   `PLAIN`: `for_walk`, `for_fold` and `for_labels`, and `for_lists` for the

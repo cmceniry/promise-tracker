@@ -1,4 +1,5 @@
 use clap::Parser;
+use promise_tracker::display::marks_for;
 use promise_tracker::marks::Marks;
 use promise_tracker::query::{self, AgentProvides, ConditionStatus};
 use std::process;
@@ -29,7 +30,7 @@ pub fn command(parameters: &Parameters) {
         process::exit(1);
     };
     // Display only: the rows keep the plain names.
-    let marks = options.mark_bound.then(|| Marks::new(&tracker));
+    let marks = marks_for(&tracker, options);
     for line in lines(provides, marks.as_ref(), parameters.conditions) {
         println!("{}", line);
     }

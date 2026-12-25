@@ -174,6 +174,33 @@ pub(super) mod shared_tests {
     use super::*;
     use promise_tracker::contract;
     use promise_tracker::Tracker;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static RAN: RefCell<Vec<&'static str>> = const { RefCell::new(vec![]) };
+    }
+
+    /// Note that a memo runs. Each memo a test counts says so as it starts.
+    pub(crate) fn ran(memo: &'static str) {
+        RAN.with_borrow_mut(|ran| ran.push(memo));
+    }
+
+    /// The memos that ran since this was last asked, in the order they did.
+    pub(crate) fn runs() -> Vec<&'static str> {
+        RAN.take()
+    }
+
+    /// A display option's field name, with a way to flip it.
+    type Switch = (&'static str, fn(&mut ViewOptions));
+
+    /// Each switch.
+    pub(crate) const SWITCHES: [Switch; 5] = [
+        ("collectives", |o| o.collectives ^= true),
+        ("bundle", |o| o.bundle ^= true),
+        ("fold_self", |o| o.fold_self ^= true),
+        ("fold_alternatives", |o| o.fold_alternatives ^= true),
+        ("mark_bound", |o| o.mark_bound ^= true),
+    ];
 
     pub(crate) const ALL_ON: ViewOptions = ViewOptions {
         collectives: true,

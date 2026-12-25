@@ -10,6 +10,7 @@
 
 use leptos::ev;
 use leptos::prelude::*;
+use promise_tracker::display::marks_for;
 use promise_tracker::query::{
     self, AgentProvides, BehaviorUse, CauseKind, ConditionStatus, ConsumerKind, UnsatisfiedRow,
     UnusedBehavior,
@@ -19,6 +20,8 @@ use promise_tracker::Tracker;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use wasm_bindgen::JsCast;
 
+#[cfg(test)]
+use super::display_options::shared_tests::ran;
 use super::display_options::ViewOptions;
 use crate::utils::{reasons, search_key};
 
@@ -203,6 +206,95 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", n, if n == 1 { one } else { many })
 }
 
+/// One simulation's lists, and the marks their rows are written with.
+#[derive(Clone, Copy)]
+struct InventoryLists {
+    /// The display options, as far as the lists read them.
+    qopts: Memo<ViewOptions>,
+    unsat: Memo<Vec<UnsatisfiedRow>>,
+    unused: Memo<Vec<UnusedBehavior>>,
+    agent_view: Memo<Option<AgentView>>,
+    behavior_view: Memo<Option<BehaviorView>>,
+    marks: Memo<Option<Marks>>,
+}
+
+/// The Inventory's memos, for the agent and the behavior selected in `state`.
+fn inventory_lists(
+    tracker: Signal<Option<Tracker>>,
+    options: Signal<ViewOptions>,
+    state: InventoryState,
+) -> InventoryLists {
+    // Memoized with only what the lists read, so that Bound values alone
+    // recomputes nothing, and the SuperAgents switch, which the tracker has
+    // already applied, nothing until the tracker is rebuilt.
+    let qopts = Memo::new(move |_| options.get().for_lists());
+
+    let unsat = Memo::new(move |_| {
+        #[cfg(test)]
+        ran("unsat");
+        let o = qopts.get();
+        tracker.with(|t| {
+            t.as_ref()
+                .map(|t| query::unsatisfied(t, o))
+                .unwrap_or_default()
+        })
+    });
+    let unused = Memo::new(move |_| {
+        #[cfg(test)]
+        ran("unused");
+        let o = qopts.get();
+        tracker.with(|t| t.as_ref().map(|t| query::unused(t, o)).unwrap_or_default())
+    });
+    let agent_view = Memo::new(move |_| {
+        #[cfg(test)]
+        ran("agent_view");
+        let agent = state.agent.get()?;
+        let o = qopts.get();
+        tracker.with(|t| {
+            let t = t.as_ref()?;
+            Some(match query::agent_provides(t, &agent, o) {
+                Some(p) => AgentView::Provides(p),
+                None => match t.collective_members(&agent) {
+                    Some(members) => AgentView::Members(agent, members),
+                    None => AgentView::Absent(agent),
+                },
+            })
+        })
+    });
+    let behavior_view = Memo::new(move |_| {
+        #[cfg(test)]
+        ran("behavior_view");
+        let behavior = state.behavior.get()?;
+        let o = qopts.get();
+        tracker.with(|t| {
+            let t = t.as_ref()?;
+            Some(match query::behavior_use(t, &behavior, o) {
+                Some(u) => BehaviorView::Use(u),
+                None => BehaviorView::Absent(behavior),
+            })
+        })
+    });
+
+    // Read only while marking is on, and once per tracker: the switch is a
+    // memo of its own so that Bundle and Self promises do not re-read them.
+    let label_options = Memo::new(move |_| options.get().for_labels());
+    let marks = Memo::new(move |_| {
+        #[cfg(test)]
+        ran("marks");
+        let options = label_options.get();
+        tracker.with(|t| t.as_ref().and_then(|t| marks_for(t, options)))
+    });
+
+    InventoryLists {
+        qopts,
+        unsat,
+        unused,
+        agent_view,
+        behavior_view,
+        marks,
+    }
+}
+
 /// InventoryView component - one simulation's inventory, under the four
 /// inner tabs.
 #[component]
@@ -216,10 +308,14 @@ pub fn InventoryView(
     /// Opens the Trace tab on a want, as (agent, behavior)
     on_trace: Callback<(String, String)>,
 ) -> impl IntoView {
-    // Memoized with only what the lists read, so that Bound values alone
-    // recomputes nothing, and the SuperAgents switch, which the tracker has
-    // already applied, nothing until the tracker is rebuilt.
-    let qopts = Memo::new(move |_| options.get().for_lists());
+    let InventoryLists {
+        qopts,
+        unsat,
+        unused,
+        agent_view,
+        behavior_view,
+        marks,
+    } = inventory_lists(tracker, options, state);
 
     let agent_names = Memo::new(move |_| {
         tracker.with(|t| {
@@ -237,54 +333,6 @@ pub fn InventoryView(
             names.sort();
             names
         })
-    });
-    let unsat = Memo::new(move |_| {
-        let o = qopts.get();
-        tracker.with(|t| {
-            t.as_ref()
-                .map(|t| query::unsatisfied(t, o))
-                .unwrap_or_default()
-        })
-    });
-    let unused = Memo::new(move |_| {
-        let o = qopts.get();
-        tracker.with(|t| t.as_ref().map(|t| query::unused(t, o)).unwrap_or_default())
-    });
-    let agent_view = Memo::new(move |_| {
-        let agent = state.agent.get()?;
-        let o = qopts.get();
-        tracker.with(|t| {
-            let t = t.as_ref()?;
-            Some(match query::agent_provides(t, &agent, o) {
-                Some(p) => AgentView::Provides(p),
-                None => match t.collective_members(&agent) {
-                    Some(members) => AgentView::Members(agent, members),
-                    None => AgentView::Absent(agent),
-                },
-            })
-        })
-    });
-    let behavior_view = Memo::new(move |_| {
-        let behavior = state.behavior.get()?;
-        let o = qopts.get();
-        tracker.with(|t| {
-            let t = t.as_ref()?;
-            Some(match query::behavior_use(t, &behavior, o) {
-                Some(u) => BehaviorView::Use(u),
-                None => BehaviorView::Absent(behavior),
-            })
-        })
-    });
-
-    // Read only while marking is on, and once per tracker: the switch is a
-    // memo of its own so that Bundle and Self promises do not re-read them.
-    let label_options = Memo::new(move |_| options.get().for_labels());
-    let marks = Memo::new(move |_| {
-        label_options
-            .get()
-            .mark_bound
-            .then(|| tracker.with(|t| t.as_ref().map(Marks::new)))
-            .flatten()
     });
 
     let panel = Panel {
@@ -1180,7 +1228,7 @@ fn unused_list(panel: Panel, groups: Vec<UnusedBehavior>) -> AnyView {
 mod tests {
     use super::*;
     use crate::components::display_options::shared_tests::{
-        tracker, ALL_ON, SELF_AND_ALTERNATIVES, SELF_AND_BUNDLE,
+        runs, tracker, ALL_ON, SELF_AND_ALTERNATIVES, SELF_AND_BUNDLE, SWITCHES,
     };
 
     fn folding(member: &str) -> Vec<String> {
@@ -1387,5 +1435,58 @@ mod tests {
             unused: <mirror> copy by mirror\n\
             unused: status by data+mirror"
         );
+    }
+
+    #[test]
+    fn a_switch_runs_the_lists_or_the_marks_or_neither() {
+        const LISTS: [&str; 4] = ["unsat", "unused", "agent_view", "behavior_view"];
+        for start in [ViewOptions::PLAIN, ALL_ON] {
+            let owner = Owner::new();
+            owner.set();
+            let options = RwSignal::new(start);
+            let shown = RwSignal::new(Some(tracker(start)));
+            let state = InventoryState::new();
+            state.select_agent("web".to_string());
+            state.select_behavior("templates".to_string());
+            let found = inventory_lists(shown.into(), options.into(), state);
+            // The memos that run for a change. They are lazy, so each is
+            // read, and has what the options say.
+            let after = |change: &dyn Fn()| -> Vec<&'static str> {
+                runs();
+                change();
+                let o = options.get_untracked();
+                let t = shown.get_untracked().unwrap();
+                assert_eq!(found.unsat.get_untracked(), query::unsatisfied(&t, o));
+                assert_eq!(found.unused.get_untracked(), query::unused(&t, o));
+                assert_eq!(
+                    found.agent_view.get_untracked(),
+                    query::agent_provides(&t, "web", o).map(AgentView::Provides)
+                );
+                assert_eq!(
+                    found.behavior_view.get_untracked(),
+                    query::behavior_use(&t, "templates", o).map(BehaviorView::Use)
+                );
+                let marks = o.mark_bound.then(|| Marks::new(&t));
+                assert_eq!(found.marks.get_untracked(), marks);
+                runs()
+            };
+            let every_one = [&LISTS[..], &["marks"]].concat();
+            assert_eq!(after(&|| ()), every_one);
+            for (switch, ran) in [
+                // Nothing, until the tracker is built the other way.
+                ("collectives", vec![]),
+                ("bundle", LISTS.to_vec()),
+                ("fold_self", LISTS.to_vec()),
+                ("fold_alternatives", LISTS.to_vec()),
+                ("mark_bound", vec!["marks"]),
+            ] {
+                let (_, flip) = SWITCHES.into_iter().find(|(n, _)| *n == switch).unwrap();
+                // There and back, so each is tried off and on.
+                for _ in 0..2 {
+                    assert_eq!(after(&|| options.update(flip)), ran, "{}", switch);
+                }
+            }
+            assert_eq!(after(&|| shown.set(Some(tracker(start)))), every_one);
+        }
     }
 }

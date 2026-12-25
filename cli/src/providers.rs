@@ -1,4 +1,5 @@
 use clap::Parser;
+use promise_tracker::display::marks_for;
 use promise_tracker::marks::Marks;
 use promise_tracker::query::ConditionStatus;
 use promise_tracker::query::{self, BehaviorUse, ConsumerKind};
@@ -26,7 +27,7 @@ pub fn command(parameters: &Parameters) {
         process::exit(1);
     };
     // Display only: the rows keep the plain names.
-    let marks = options.mark_bound.then(|| Marks::new(&tracker));
+    let marks = marks_for(&tracker, options);
     for line in lines(&found, marks.as_ref()) {
         println!("{}", line);
     }
