@@ -18,17 +18,7 @@ pub struct Parameters {
 }
 
 pub fn command(parameters: &Parameters) {
-    let mut tracker = Tracker::new();
-    let todo = match cli::ManifestList::new(&parameters.files) {
-        Ok(todo) => todo,
-        Err(e) => cli::abort(e),
-    };
-    for file in todo.sorted() {
-        match cli::process_file(&file, &mut tracker) {
-            Ok(_) => {}
-            Err(e) => cli::abort(e),
-        }
-    }
+    let tracker = cli::load_tracker(&parameters.files, false);
     cli::require_concrete(&parameters.behavior);
     println!("{}", line(&tracker, parameters));
 }

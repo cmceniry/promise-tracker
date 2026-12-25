@@ -560,7 +560,7 @@ and `get_instance_names` all delete. `SuperAgent` becomes
 *Amended (#51).* Nesting and unfolding came after this was first written, and
 steps 1 to 7 are one function that `rebuild()` calls, `assemble`. `assembly.md`
 has the rule for what stands, what "copied" means, and what else the function
-is to return.
+returns.
 
 The first version was a single pass with no topological sort, because
 collectives did not nest. They do now, and a collective is flattened by
@@ -693,7 +693,7 @@ are still each shown needing only what is outside them. For this to be known:
   Before, a condition `x up` was taken as met by `{{v}} up`, though the copy
   binds `v` to `y`; and one that the bindings make concrete was not reduced.
 
-`test_neither_folding_nor_reducing_changes_what_is_kept` (`src/tracker.rs`)
+`test_neither_folding_nor_reducing_changes_what_is_kept` (`src/assembly.rs`)
 holds this over random contracts. Two promises or conditions with the same text
 are one when folded only if resolution reads them alike (`Behavior::reads_as`):
 with a variable still in them, what `{{!self}}` filled in counts. The two can
@@ -790,7 +790,8 @@ clear message in v1.
 **A SuperAgent containing Instances.** "prod environment = prod-cluster +
 prod-db" is a real thing to want. It is the one feature that forces genuine
 dependency ordering in `rebuild()`, which is why it is the natural second step
-rather than part of this. In v1 `agents:` continues to reference Agents only.
+rather than part of this. `agents:` references Agents and, since collectives
+nest, SuperAgents; never Instances.
 
 **`matrix:` — many instances from one document.**
 

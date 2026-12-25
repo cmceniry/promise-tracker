@@ -1,5 +1,4 @@
 use clap::Parser;
-use promise_tracker::Tracker;
 
 #[derive(Parser)]
 pub struct Parameters {
@@ -9,17 +8,7 @@ pub struct Parameters {
 }
 
 pub fn command(parameters: &Parameters) {
-    let mut tracker = Tracker::new();
-    let todo = match cli::ManifestList::new(&parameters.files) {
-        Ok(todo) => todo,
-        Err(e) => cli::abort(e),
-    };
-    for file in todo.sorted() {
-        match cli::process_file(&file, &mut tracker) {
-            Ok(_) => {}
-            Err(e) => cli::abort(e),
-        }
-    }
+    let tracker = cli::load_tracker(&parameters.files, false);
     let mut agent_names = tracker.get_agent_names();
     agent_names.sort();
     for agent_name in agent_names {

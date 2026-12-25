@@ -1,6 +1,6 @@
 # Assembling the working agents
 
-**Status**: Decided; #52 to #55 are implemented, issue #56 is to come
+**Status**: Implemented (issues #52 to #56)
 **Date**: 2026-12-24
 
 ## Goal
@@ -10,8 +10,7 @@ fold choice, and returns the working agents, the membership facts the views
 ask about, and who wrote each promise. `Tracker` keeps the items, calls it,
 and drops the memo.
 
-This records what issue #51 decided, so that the parts that follow do not
-reopen it. Where the code does something else today, the text says so.
+This records what issue #51 decided, so that later changes do not reopen it.
 
 ## The shape
 
@@ -34,16 +33,17 @@ and the membership graph. The names may change; these do not:
 - It does not fail. What is wrong with the items is reported through
   `Tracker::problems()`, which stays the one list.
 
-Dropped: *`Tracker` changing itself*, as now. Every part of assembly can then
-read every field, and nothing says which it needs.
+Dropped: *`Tracker` changing itself*, as it did before. Every part of assembly
+can then read every field, and nothing says which it needs.
 
 ### Adding one item at a time stays
 
 `add_agent`, `add_superagent`, `add_instance` and `add_item` stay, and each
-rebuilds. About 600 calls in the tests use them, and those tests are the
-evidence that the move changes nothing, which is only good while they are
-unedited. Production code uses `add_items`, which rebuilds once; the CLI's
-`process_file`, the one exception, changes to it.
+rebuilds. About 600 calls in the tests use them, and those tests, left
+unedited, were the evidence that the move changed nothing. Production code uses
+`add_items`, which rebuilds once. (The CLI's `process_file` was the one
+exception. It is gone: `agents` and `simulate`, its two callers, load through
+`load_tracker` as the other commands do.)
 
 ### One agent for each name
 
@@ -244,4 +244,4 @@ is a bug (#96). It is fixed by itself, not as part of these issues.
 | #53 | the membership graph, once; a member that names nothing |
 | #54 | the lookup of a reference, once; templates by kind and name; a base declared several times |
 | #55 | the declarations as written and the pointers to them; `non_ground_wants`; the `Vec` goes |
-| #56 | `process_file` uses `add_items`; the other design docs and `AGENTS.md` describe the result |
+| #56 | the CLI's `process_file` goes, `load_tracker` in its place; the other design docs and `AGENTS.md` describe the result |

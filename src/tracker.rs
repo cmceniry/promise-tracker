@@ -1,7 +1,4 @@
 use crate::assembly::{assemble, Declared, Membership, Written, Writers};
-// For one test, until #56 removes these.
-#[cfg(test)]
-use crate::assembly::{by_name, Standing};
 use crate::components::Agent;
 use crate::components::Behavior;
 use crate::components::Instance;
@@ -12,9 +9,6 @@ use crate::contract::UnknownMember;
 use crate::resolve::SharedMemo;
 use crate::resolve::UnnamableVariable;
 use std::collections::BTreeMap;
-// For one test, until #56 removes it.
-#[cfg(test)]
-use std::collections::BTreeSet;
 use std::collections::HashSet;
 
 /// The fields are private to this module: the rest of the crate reads the
@@ -196,14 +190,6 @@ impl Tracker {
             superagents: &self.available_superagents,
             instances: &self.available_instances,
         }
-    }
-
-    /// For one test, until #56 removes this.
-    #[cfg(test)]
-    fn standing(&self) -> Vec<Standing> {
-        self.declared()
-            .standing(&self.membership, self.fold_collectives)
-            .1
     }
 
     /// Wants of working agents that are still parameterized, as
@@ -469,8 +455,8 @@ impl Tracker {
             .map(|p| p.marked())
     }
 
-    /// The comment on a working agent, if it has one. An instance carries
-    /// its base's comment; a collective's members keep their own.
+    /// The comment on a working agent, if it has one. An Instance and a
+    /// folded collective have none yet, not even their own (#96).
     pub fn get_agent_comment(&self, agent_name: &str) -> Option<String> {
         let comment = self.working_agents.get(agent_name)?.get_comment();
         (!comment.is_empty()).then(|| comment.to_string())
@@ -582,26 +568,6 @@ mod tests {
     }
 
     #[test]
-    fn test_a_promise_made_alike_elsewhere_is_still_folded_in() {
-        // Two copies of one collective: what one keeps the other does, so
-        // each is still shown needing only what is outside.
-        let mut t = Tracker::new();
-        t.add_agent(Agent::build("a").with_provides(vec![
-            Behavior::build("b").with_conditions(vec!["c".into()]),
-            Behavior::build("c").with_conditions(vec!["out".into()]),
-        ]));
-        t.add_superagent(SuperAgent::new("s".into()).with_agent("a"));
-        t.add_instance(Instance::new("s1", "SuperAgent/s"));
-        t.add_instance(Instance::new("s2", "SuperAgent/s"));
-        for name in ["s1", "s2"] {
-            assert_eq!(
-                t.get_agent_promises(name).unwrap()[0],
-                Behavior::build("b").with_conditions(vec!["out".into()])
-            );
-        }
-    }
-
-    #[test]
     fn test_folding_keeps_apart_what_only_reads_the_same() {
         // `a/{{x}} up`, written out and through `{{!self}}`: the wording rule
         // lets only one of them take `a` from `{{n}}/web up`. In one promise,
@@ -659,217 +625,6 @@ mod tests {
     }
 
     #[test]
-    fn test_neither_folding_nor_reducing_changes_what_is_kept() {
-        // Random small contracts: agents in collectives, nested ones, copies
-        // with a binding, and agents outside them, promising the same few
-        // names in several ways, with loops. About half have an agent `s0`
-        // or `s1`, the names collectives have.
-        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
-        let mut below = |n: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed >> 8) % n
-        };
-        let (mut compared, mut kept, mut folded_in) = (0, 0, 0);
-        for _ in 0..1000 {
-            let mut items: Vec<Item> = vec![];
-            for agent in 0..5 {
-                let provides = (0..1 + below(3))
-                    .map(|_| {
-                        let name = match below(8) {
-                            0 => "{{v}} up".to_string(),
-                            n => format!("b{}", n % 7),
-                        };
-                        let conditions = (0..below(3))
-                            .map(|_| match below(10) {
-                                0 if name.contains("{{v}}") => "{{v}} up".to_string(),
-                                1 if name.contains("{{v}}") => "{{v}} near".to_string(),
-                                0 => "x up".to_string(),
-                                1 => "y near".to_string(),
-                                n => format!("b{}", n % 7),
-                            })
-                            .collect();
-                        Behavior::build(&name).with_conditions(conditions)
-                    })
-                    .collect();
-                items.push(Item::Agent(
-                    Agent::build(&format!("a{agent}")).with_provides(provides),
-                ));
-            }
-            if below(2) == 0 {
-                let conditions = (0..below(2)).map(|_| format!("b{}", below(7))).collect();
-                let promise = Behavior::build(&format!("b{}", below(7)));
-                items.push(Item::Agent(
-                    Agent::build(&format!("s{}", below(2)))
-                        .with_provides(vec![promise.with_conditions(conditions)]),
-                ));
-            }
-            for sa in 0..1 + below(3) {
-                let mut collective = SuperAgent::new(format!("s{sa}"))
-                    .with_agent(&format!("a{}", below(5)))
-                    .with_agent(&format!("a{}", below(5)));
-                if sa > 0 && below(2) == 0 {
-                    collective = collective.with_agent(&format!("s{}", sa - 1));
-                }
-                items.push(Item::SuperAgent(collective));
-                if below(3) == 0 {
-                    for copy in 0..1 + below(2) {
-                        let mut i = Instance::new(&format!("i{sa}{copy}"), &format!("s{sa}"));
-                        if below(2) == 0 {
-                            i = i.with_binding("v", ["x", "y"][below(2) as usize]);
-                        }
-                        if below(3) == 0 {
-                            let name = format!("b{}", below(7));
-                            i = i.with_provides(vec![Behavior::build(&name)]);
-                        }
-                        items.push(Item::Instance(i));
-                    }
-                }
-            }
-
-            let mut folded = Tracker::new();
-            folded.add_items(items);
-            let mut unfolded = folded.clone();
-            unfolded.set_fold_collectives(false);
-            let whole = |t: &Tracker| {
-                let mut t = t.clone();
-                t.working_agents = by_name(t.standing().into_iter().map(|s| s.whole).collect()).0;
-                t.memo = SharedMemo::default();
-                t
-            };
-            let all = [whole(&folded), whole(&unfolded), folded, unfolded];
-            let conditions = |t: &Tracker| -> BTreeSet<Behavior> {
-                (t.each_working_agent())
-                    .flat_map(|(_, a)| a.provides())
-                    .cloned()
-                    .collect()
-            };
-            folded_in += usize::from(conditions(&all[0]) != conditions(&all[2]));
-            let goals = (0..7).map(|n| format!("b{n}"));
-            for goal in goals.chain(["x up".into(), "y up".into()]) {
-                let answers = all.each_ref().map(|t| t.resolved().goal(&goal));
-                if answers.iter().any(|r| r.is_over_work_limit()) {
-                    continue;
-                }
-                let got = answers.map(|r| r.is_satisfied());
-                compared += 1;
-                kept += usize::from(got[0]);
-                assert!(
-                    got.iter().all(|k| *k == got[0]),
-                    "`{goal}` kept: whole {} and {}, folded {}, unfolded {}\n{}",
-                    got[0],
-                    got[1],
-                    got[2],
-                    got[3],
-                    serde_yaml::to_string(&(
-                        &all[2].available_agents,
-                        &all[2].available_superagents,
-                        &all[2].available_instances
-                    ))
-                    .unwrap()
-                );
-            }
-        }
-        // It is about something: both answers are common, and reduction did
-        // something in many of them.
-        assert!(kept > 1000 && compared - kept > 1000 && folded_in > 300);
-    }
-
-    #[test]
-    fn test_add_superagent() {
-        let mut t = Tracker::new();
-        t.add_agent(Agent::build("a1").with_provides(vec![Behavior::build("b1")]));
-        t.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b2")]));
-        t.add_agent(Agent::build("a3").with_provides(vec![Behavior::build("b3")]));
-        t.add_superagent(
-            SuperAgent::new(String::from("sa1"))
-                .with_agent("a1")
-                .with_agent("a2")
-                .with_agent("a3"),
-        );
-        assert_eq!(t.working_agents.len(), 1);
-        let wsa = t.working_agents.get("sa1").unwrap();
-        let all_provides = wsa.get_all_provides();
-        let mut combined_provides = all_provides.iter().collect::<Vec<&Behavior>>();
-        combined_provides.sort();
-        assert_eq!(
-            combined_provides,
-            vec![
-                &Behavior::build("b1"),
-                &Behavior::build("b2"),
-                &Behavior::build("b3"),
-            ]
-        );
-
-        let mut t = Tracker::new();
-        t.add_agent(Agent::build("a1").with_provides(vec![
-            Behavior::build("b1").with_conditions(vec![String::from("b2")]),
-        ]));
-        t.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b2")]));
-        t.add_agent(Agent::build("a3").with_provides(vec![
-            Behavior::build("b3").with_conditions(vec![String::from("b4")]),
-        ]));
-        t.add_superagent(
-            SuperAgent::new(String::from("sa1"))
-                .with_agent("a1")
-                .with_agent("a2")
-                .with_agent("a3"),
-        );
-        t.add_instance(
-            Instance::new("i1", "SuperAgent/sa1")
-                .with_provides(vec![Behavior::build("i1p1")])
-                .with_wants(vec![Behavior::build("i1w1")]),
-        );
-        t.add_instance(Instance::new("i2", "SuperAgent/sa1"));
-        // The collective is a template once something is built from it, so
-        // only the copies stand as working agents.
-        assert_eq!(t.working_agents.len(), 2);
-        let wsa = t.working_agents.get("i1").unwrap();
-        let all_provides = wsa.get_all_provides();
-        let mut combined_provides = all_provides.iter().collect::<Vec<&Behavior>>();
-        combined_provides.sort();
-        assert_eq!(
-            combined_provides,
-            vec![
-                &Behavior::build("b1"),
-                &Behavior::build("b2"),
-                &Behavior::build("b3").with_conditions(vec![String::from("b4")]),
-                &Behavior::build("i1p1"),
-            ]
-        );
-        let wsa = t.working_agents.get("i2").unwrap();
-        let all_provides = wsa.get_all_provides();
-        let mut combined_provides = all_provides.iter().collect::<Vec<&Behavior>>();
-        combined_provides.sort();
-        assert_eq!(
-            combined_provides,
-            vec![
-                &Behavior::build("b1"),
-                &Behavior::build("b2"),
-                &Behavior::build("b3").with_conditions(vec![String::from("b4")]),
-            ]
-        );
-
-        assert_eq!(
-            t.get_agent_provides("i1"),
-            Some(
-                HashSet::from(["i1p1", "b1", "b2", "b3"])
-                    .iter()
-                    .map(|x| x.to_string())
-                    .collect()
-            )
-        );
-
-        // Instance-specific wants land on that instance and no other.
-        assert_eq!(
-            t.get_agent_wants(String::from("i1")),
-            HashSet::from([String::from("i1w1")])
-        );
-        assert_eq!(t.get_agent_wants(String::from("i2")), HashSet::new());
-    }
-
-    #[test]
     fn add_items_matches_adding_one_at_a_time() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/kubernetes");
         let mut paths: Vec<_> = std::fs::read_dir(dir)
@@ -902,21 +657,13 @@ mod tests {
             batched.add_items(items());
 
             assert!(!batched.is_empty());
-            // Same inputs kept, and the same working agents built from them
-            // (compared in name order: working_agents is a BTreeMap).
+            // Same inputs kept, and the same working agents built from them.
             let view = |t: &Tracker| {
-                let mut working: Vec<String> = t
-                    .working_agents
-                    .iter()
-                    .map(|(name, agents)| format!("{name}: {agents:?}"))
+                let working: Vec<String> = t
+                    .each_working_agent()
+                    .map(|(name, agent)| format!("{name}: {agent:?}"))
                     .collect();
-                working.sort();
-                (
-                    format!("{:?}", t.available_agents),
-                    format!("{:?}", t.available_superagents),
-                    format!("{:?}", t.available_instances),
-                    working,
-                )
+                (format!("{:?}", t.declared()), working)
             };
             assert_eq!(view(&batched), view(&one_by_one));
             assert_eq!(
@@ -934,16 +681,16 @@ mod tests {
         ]));
         let before = t.resolved().goal("top");
         assert!(!before.is_satisfied());
-        assert!(t.memo.holds("top"));
+        assert!(t.memo().holds("top"));
 
         let earlier = t.clone();
-        assert!(earlier.memo.is_shared_with(&t.memo));
+        assert!(earlier.memo().is_shared_with(t.memo()));
 
         t.add_item(Item::Agent(
             Agent::build("b").with_provides(vec![Behavior::build("base")]),
         ));
-        assert!(!earlier.memo.is_shared_with(&t.memo));
-        assert!(!t.memo.holds("top"));
+        assert!(!earlier.memo().is_shared_with(t.memo()));
+        assert!(!t.memo().holds("top"));
         assert!(t.resolved().goal("top").is_satisfied());
         assert_eq!(earlier.resolved().goal("top"), before);
     }

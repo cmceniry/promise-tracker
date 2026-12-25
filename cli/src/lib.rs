@@ -187,20 +187,6 @@ fn read_items(path: &str, err: &mut impl Write) -> Result<Vec<Item>, AddError> {
     Ok(reading.items)
 }
 
-/// Add one file's items to `tracker`, saying on stderr what `check_items`
-/// found in them.
-pub fn process_file(path: &str, tracker: &mut Tracker) -> Result<(), AddError> {
-    add_file(path, tracker, &mut std::io::stderr())
-}
-
-/// [`process_file`] with the warnings written to `err`.
-fn add_file(path: &str, tracker: &mut Tracker, err: &mut impl Write) -> Result<(), AddError> {
-    for item in read_items(path, err)? {
-        tracker.add_item(item);
-    }
-    Ok(())
-}
-
 /// Load the given files and dirs into a tracker, stopping on the first
 /// failure and saying on stderr what `check_items` found. `unfold` stands
 /// collectives' members on their own (see
@@ -396,12 +382,6 @@ mod tests {
             .collect();
         assert_eq!(expected.len(), 2, "{:?}", expected);
 
-        let mut tracker = Tracker::new();
-        let mut err = vec![];
-        add_file(&path, &mut tracker, &mut err).expect("process_file loads it");
-        assert_eq!(tracker.get_agent_names(), vec!["a"]);
-        assert_eq!(warnings(err), expected);
-
         let mut err = vec![];
         let tracker = load(&vec![path.clone()], false, &mut err).expect("load loads it");
         assert_eq!(tracker.get_agent_names(), vec!["a"]);
@@ -412,9 +392,7 @@ mod tests {
     #[test]
     fn loading_a_file_with_no_problem_warns_nothing() {
         let path = temp_file("load-clean", "kind: Agent\nname: a\n");
-        let mut tracker = Tracker::new();
         let mut err = vec![];
-        add_file(&path, &mut tracker, &mut err).expect("process_file loads it");
         load(&vec![path.clone()], false, &mut err).expect("load loads it");
         assert_eq!(warnings(err), Vec::<String>::new());
         std::fs::remove_file(&path).unwrap();
@@ -430,9 +408,6 @@ mod tests {
                 problem: contract::read(text).problems[0].clone(),
             }
             .to_string();
-            let mut tracker = Tracker::new();
-            let e = process_file(&path, &mut tracker).expect_err("process_file stops");
-            assert_eq!(e.to_string(), expected);
             let e = load(&vec![path.clone()], false, &mut vec![])
                 .err()
                 .expect("load stops");

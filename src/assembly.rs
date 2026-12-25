@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 /// The items as they were added, borrowed from the tracker.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Declared<'a> {
     pub(crate) agents: &'a [Agent],
     pub(crate) superagents: &'a [SuperAgent],
@@ -51,7 +51,7 @@ pub(crate) fn assemble(declared: &Declared, fold: bool) -> Assembly {
 /// it: agents, then instances, in the order declared. `{{!self}}` is that
 /// name, and nothing else is changed.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Declarations {
+struct Declarations {
     promises: Vec<(String, Behavior)>,
     wants: Vec<(String, Behavior)>,
 }
@@ -114,7 +114,7 @@ impl Sources {
 /// Where everything one agent promises and wants came from: one entry for each
 /// of its promises, and one for each of its wants, in the agent's own order.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct AgentSources {
+struct AgentSources {
     promises: Vec<Sources>,
     wants: Vec<Sources>,
 }
@@ -126,7 +126,7 @@ pub(crate) struct AgentSources {
 /// same place. This is the one type that changes either, and it changes both;
 /// the places `Agent::merge` and `Agent::reduce` return are places in them.
 #[derive(Debug, Clone)]
-pub(crate) struct Traced {
+struct Traced {
     agent: Agent,
     sources: AgentSources,
 }
@@ -364,7 +364,7 @@ impl Membership {
     /// What a reference to `name` names: the one lookup of a member (which
     /// has no `kind`) or a base. With no kind, a collective comes first.
     fn named(&self, name: &str, kind: Option<BaseKind>) -> Named {
-        let is_collective = self.collectives.contains_key(name);
+        let is_collective = self.is_collective(name);
         let is_agent = self.agents.contains(name);
         match kind {
             Some(BaseKind::SuperAgent) | None if is_collective => Named::Collective,
@@ -373,6 +373,11 @@ impl Membership {
                 is_instance: self.instances.contains(name),
             },
         }
+    }
+
+    /// Is a collective of this name declared?
+    fn is_collective(&self, name: &str) -> bool {
+        self.collectives.contains_key(name)
     }
 
     /// What an instance's base names.
@@ -513,7 +518,7 @@ impl Membership {
 
     /// A collective's agents; see [`crate::Tracker::collective_members`].
     pub(crate) fn collective_members(&self, name: &str) -> Option<Vec<String>> {
-        self.collectives.contains_key(name).then(|| {
+        self.is_collective(name).then(|| {
             let reached = self.reached_from([name]).agents;
             reached.into_iter().map(str::to_string).collect()
         })
@@ -526,7 +531,7 @@ impl Membership {
 
     /// Is there a collective of this name that stands when folded?
     pub(crate) fn stands_folded(&self, name: &str) -> bool {
-        self.collectives.contains_key(name) && !self.template_collectives.contains(name)
+        self.is_collective(name) && !self.template_collectives.contains(name)
     }
 
     /// The collectives folding `member` in; see
@@ -540,8 +545,8 @@ impl Membership {
 }
 
 /// One thing that stands as a working agent, before it is reduced.
-pub(crate) struct Standing {
-    pub(crate) whole: Traced,
+struct Standing {
+    whole: Traced,
     /// It is a collective, or a copy of one: what it meets itself is to be
     /// reduced away.
     collective: bool,
@@ -584,9 +589,7 @@ fn reduced(standing: &[Standing]) -> Vec<Traced> {
 
 /// Working agents by name, those that share one merged, and by the same name
 /// where what each promises and wants came from.
-pub(crate) fn by_name(
-    agents: Vec<Traced>,
-) -> (BTreeMap<String, Agent>, BTreeMap<String, AgentSources>) {
+fn by_name(agents: Vec<Traced>) -> (BTreeMap<String, Agent>, BTreeMap<String, AgentSources>) {
     let mut merged: BTreeMap<String, Traced> = BTreeMap::new();
     for one in agents {
         match merged.get_mut(one.agent.get_name()) {
@@ -605,11 +608,7 @@ impl Declared<'_> {
     /// Every promise and want as declared, and everything that stands as a
     /// working agent, whole: a collective with its members merged in, and
     /// nothing reduced yet.
-    pub(crate) fn standing(
-        &self,
-        membership: &Membership,
-        fold: bool,
-    ) -> (Declarations, Vec<Standing>) {
+    fn standing(&self, membership: &Membership, fold: bool) -> (Declarations, Vec<Standing>) {
         let mut declarations = Declarations::default();
         let agents: Vec<Traced> = (self.agents.iter())
             .map(|a| {
@@ -701,12 +700,13 @@ fn flatten_collective(name: &str, membership: &Membership, agents: &[Traced]) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{assemble, Declared, Source};
+    use super::{assemble, by_name, Declared, Membership, Source};
     use crate::components::{Agent, Behavior, Instance, Item, SuperAgent};
     use crate::contract::UnknownMember;
     use crate::test_contracts::load;
     use crate::Tracker;
     use std::collections::BTreeSet;
+    use std::collections::HashSet;
 
     /// An agent promising `NAME up`.
     fn agent(name: &str) -> Agent {
@@ -738,6 +738,12 @@ mod tests {
     fn promised(t: &Tracker, name: &str) -> Vec<String> {
         let promises = t.get_agent_promises(name).expect("a working agent");
         let mut names: Vec<String> = promises.iter().map(|p| p.get_name().clone()).collect();
+        names.sort();
+        names
+    }
+
+    fn working(t: &Tracker) -> Vec<String> {
+        let mut names: Vec<String> = t.get_working_agent_names().into_iter().cloned().collect();
         names.sort();
         names
     }
@@ -947,6 +953,80 @@ mod tests {
     }
 
     #[test]
+    fn test_membership_cycles_reports_two_collectives_containing_each_other() {
+        let mut t = Tracker::new();
+        t.add_superagent(SuperAgent::new(String::from("sa1")).with_agent("sa2"));
+        t.add_superagent(SuperAgent::new(String::from("sa2")).with_agent("sa1"));
+
+        assert_eq!(
+            t.membership_cycles(),
+            vec![vec!["sa1".to_string(), "sa2".to_string()]]
+        );
+        // and the reason it is worth saying: neither is left standing
+        assert!(t.get_working_agent_names().is_empty());
+    }
+
+    #[test]
+    fn test_membership_cycles_is_empty_for_plain_nesting() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a1").with_provides(vec![Behavior::build("b1")]));
+        t.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b2")]));
+        t.add_superagent(SuperAgent::new(String::from("sa1")).with_agent("a1"));
+        t.add_superagent(
+            SuperAgent::new(String::from("sa2"))
+                .with_agent("sa1")
+                .with_agent("a2"),
+        );
+
+        assert!(t.membership_cycles().is_empty());
+        // Two collectives naming the same member is sharing, not a loop.
+        t.add_superagent(SuperAgent::new(String::from("sa3")).with_agent("sa1"));
+        assert!(t.membership_cycles().is_empty());
+    }
+
+    #[test]
+    fn test_membership_cycles_reports_a_longer_ring_once() {
+        let mut t = Tracker::new();
+        t.add_superagent(SuperAgent::new(String::from("sa1")).with_agent("sa2"));
+        t.add_superagent(SuperAgent::new(String::from("sa2")).with_agent("sa3"));
+        t.add_superagent(SuperAgent::new(String::from("sa3")).with_agent("sa1"));
+
+        // Reachable from all three names; reported as one loop.
+        assert_eq!(
+            t.membership_cycles(),
+            vec![vec![
+                "sa1".to_string(),
+                "sa2".to_string(),
+                "sa3".to_string()
+            ]]
+        );
+    }
+
+    #[test]
+    fn test_membership_cycles_from_a_written_contract() {
+        let mut t = Tracker::new();
+        for item in crate::contract::items(
+            "kind: SuperAgent
+name: sa1
+agents:
+  - sa2
+---
+kind: SuperAgent
+name: sa2
+agents:
+  - sa1
+",
+        ) {
+            t.add_item(item);
+        }
+
+        assert_eq!(
+            t.membership_cycles(),
+            vec![vec!["sa1".to_string(), "sa2".to_string()]]
+        );
+    }
+
+    #[test]
     fn a_collective_reached_two_ways_gives_its_members_once() {
         let mut t = contracts(
             &["a", "b", "c", "d"],
@@ -962,6 +1042,198 @@ mod tests {
         assert!(t.membership_cycles().is_empty());
         t.set_fold_collectives(false);
         assert_eq!(t.get_working_agent_names(), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn test_add_superagent() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a1").with_provides(vec![Behavior::build("b1")]));
+        t.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b2")]));
+        t.add_agent(Agent::build("a3").with_provides(vec![Behavior::build("b3")]));
+        t.add_superagent(
+            SuperAgent::new(String::from("sa1"))
+                .with_agent("a1")
+                .with_agent("a2")
+                .with_agent("a3"),
+        );
+        assert_eq!(t.each_working_agent().count(), 1);
+        let wsa = t.working_agent("sa1").unwrap();
+        let all_provides = wsa.get_all_provides();
+        let mut combined_provides = all_provides.iter().collect::<Vec<&Behavior>>();
+        combined_provides.sort();
+        assert_eq!(
+            combined_provides,
+            vec![
+                &Behavior::build("b1"),
+                &Behavior::build("b2"),
+                &Behavior::build("b3"),
+            ]
+        );
+
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a1").with_provides(vec![
+            Behavior::build("b1").with_conditions(vec![String::from("b2")]),
+        ]));
+        t.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b2")]));
+        t.add_agent(Agent::build("a3").with_provides(vec![
+            Behavior::build("b3").with_conditions(vec![String::from("b4")]),
+        ]));
+        t.add_superagent(
+            SuperAgent::new(String::from("sa1"))
+                .with_agent("a1")
+                .with_agent("a2")
+                .with_agent("a3"),
+        );
+        t.add_instance(
+            Instance::new("i1", "SuperAgent/sa1")
+                .with_provides(vec![Behavior::build("i1p1")])
+                .with_wants(vec![Behavior::build("i1w1")]),
+        );
+        t.add_instance(Instance::new("i2", "SuperAgent/sa1"));
+        // The collective is a template once something is built from it, so
+        // only the copies stand as working agents.
+        assert_eq!(t.each_working_agent().count(), 2);
+        let wsa = t.working_agent("i1").unwrap();
+        let all_provides = wsa.get_all_provides();
+        let mut combined_provides = all_provides.iter().collect::<Vec<&Behavior>>();
+        combined_provides.sort();
+        assert_eq!(
+            combined_provides,
+            vec![
+                &Behavior::build("b1"),
+                &Behavior::build("b2"),
+                &Behavior::build("b3").with_conditions(vec![String::from("b4")]),
+                &Behavior::build("i1p1"),
+            ]
+        );
+        let wsa = t.working_agent("i2").unwrap();
+        let all_provides = wsa.get_all_provides();
+        let mut combined_provides = all_provides.iter().collect::<Vec<&Behavior>>();
+        combined_provides.sort();
+        assert_eq!(
+            combined_provides,
+            vec![
+                &Behavior::build("b1"),
+                &Behavior::build("b2"),
+                &Behavior::build("b3").with_conditions(vec![String::from("b4")]),
+            ]
+        );
+
+        assert_eq!(
+            t.get_agent_provides("i1"),
+            Some(
+                HashSet::from(["i1p1", "b1", "b2", "b3"])
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect()
+            )
+        );
+
+        // Instance-specific wants land on that instance and no other.
+        assert_eq!(
+            t.get_agent_wants(String::from("i1")),
+            HashSet::from([String::from("i1w1")])
+        );
+        assert_eq!(t.get_agent_wants(String::from("i2")), HashSet::new());
+    }
+
+    #[test]
+    fn test_an_uninstantiated_base_stands_on_its_own() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("api").with_provides(vec![Behavior::build("thing")]));
+        // Nothing is built from it, so it is a component rather than a template.
+        assert_eq!(t.get_working_agent_names(), vec!["api"]);
+
+        t.add_instance(Instance::new("copy", "api"));
+        assert_eq!(t.get_working_agent_names(), vec!["copy"]);
+    }
+
+    /// The documented wrinkle: a collective's members keep their own names, so
+    /// two instances of it say the same thing unless a binding tells them
+    /// apart.
+    #[test]
+    fn test_self_overlaps_across_instances_of_a_collective() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("db").with_wants(vec![
+            Behavior::build("{{!self}} reads R1"),
+            Behavior::build("{{!self}}/{{env}} reads R2"),
+        ]));
+        t.add_superagent(SuperAgent::new(String::from("site")).with_agent("db"));
+        t.add_instance(Instance::new("prod", "SuperAgent/site").with_binding("env", "prod"));
+        t.add_instance(Instance::new("staging", "SuperAgent/site").with_binding("env", "staging"));
+
+        assert_eq!(
+            t.get_agent_wants(String::from("prod")),
+            HashSet::from([String::from("db reads R1"), String::from("db/prod reads R2")])
+        );
+        assert_eq!(
+            t.get_agent_wants(String::from("staging")),
+            HashSet::from([
+                String::from("db reads R1"),
+                String::from("db/staging reads R2")
+            ])
+        );
+    }
+
+    #[test]
+    fn test_unfolded_membership_loop_leaves_its_agents_standing() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a1").with_provides(vec![Behavior::build("w")]));
+        t.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("wa1")]));
+        t.add_superagent(
+            SuperAgent::new(String::from("sa1"))
+                .with_agent("a1")
+                .with_agent("sa2"),
+        );
+        t.add_superagent(
+            SuperAgent::new(String::from("sa2"))
+                .with_agent("a2")
+                .with_agent("sa1"),
+        );
+        t.set_fold_collectives(false);
+        assert_eq!(working(&t), vec!["a1", "a2"]);
+    }
+
+    /// An agent that is a plain instance base but also sits in a collective
+    /// stands unfolded, as it counts inside that collective folded.
+    #[test]
+    fn test_unfold_keeps_an_instance_base_another_collective_holds() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a1").with_provides(vec![Behavior::build("x")]));
+        t.add_superagent(SuperAgent::new(String::from("sa2")).with_agent("a1"));
+        t.add_instance(Instance::new("i1", "Agent/a1"));
+        t.set_fold_collectives(false);
+        assert_eq!(working(&t), vec!["a1", "i1"]);
+    }
+
+    #[test]
+    fn test_folding_collectives_names_the_outermost_collective() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a"));
+        t.add_agent(Agent::build("b"));
+        t.add_agent(Agent::build("loose"));
+        t.add_superagent(SuperAgent::new(String::from("inner")).with_agent("a"));
+        t.add_superagent(
+            SuperAgent::new(String::from("outer"))
+                .with_agent("inner")
+                .with_agent("b"),
+        );
+        t.add_superagent(SuperAgent::new(String::from("other")).with_agent("b"));
+        assert_eq!(t.folding_collectives("a"), vec!["outer"]);
+        assert_eq!(t.folding_collectives("b"), vec!["other", "outer"]);
+        assert!(t.folding_collectives("loose").is_empty());
+        // Unfolded, the answer is the same: it says where folding would go.
+        t.set_fold_collectives(false);
+        assert_eq!(t.folding_collectives("a"), vec!["outer"]);
+    }
+
+    #[test]
+    fn test_folding_collectives_skips_a_collective_only_copied() {
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a"));
+        t.add_superagent(SuperAgent::new(String::from("sa")).with_agent("a"));
+        t.add_instance(Instance::new("i", "SuperAgent/sa"));
+        assert!(t.folding_collectives("a").is_empty());
     }
 
     #[test]
@@ -1056,6 +1328,151 @@ mod tests {
         t.set_fold_collectives(true);
         assert_eq!(t.get_working_agent_names(), ["i", "top"]);
         assert_eq!(promised(&t, "top"), every);
+    }
+
+    #[test]
+    fn test_a_promise_made_alike_elsewhere_is_still_folded_in() {
+        // Two copies of one collective: what one keeps the other does, so
+        // each is still shown needing only what is outside.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("a").with_provides(vec![
+            Behavior::build("b").with_conditions(vec!["c".into()]),
+            Behavior::build("c").with_conditions(vec!["out".into()]),
+        ]));
+        t.add_superagent(SuperAgent::new("s".into()).with_agent("a"));
+        t.add_instance(Instance::new("s1", "SuperAgent/s"));
+        t.add_instance(Instance::new("s2", "SuperAgent/s"));
+        for name in ["s1", "s2"] {
+            assert_eq!(
+                t.get_agent_promises(name).unwrap()[0],
+                Behavior::build("b").with_conditions(vec!["out".into()])
+            );
+        }
+    }
+
+    #[test]
+    fn test_neither_folding_nor_reducing_changes_what_is_kept() {
+        // Random small contracts: agents in collectives, nested ones, copies
+        // with a binding, and agents outside them, promising the same few
+        // names in several ways, with loops. About half have an agent `s0`
+        // or `s1`, the names collectives have.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) % n
+        };
+        let (mut compared, mut kept, mut folded_in) = (0, 0, 0);
+        for _ in 0..1000 {
+            let mut agents: Vec<Agent> = vec![];
+            let mut superagents: Vec<SuperAgent> = vec![];
+            let mut instances: Vec<Instance> = vec![];
+            for agent in 0..5 {
+                let provides = (0..1 + below(3))
+                    .map(|_| {
+                        let name = match below(8) {
+                            0 => "{{v}} up".to_string(),
+                            n => format!("b{}", n % 7),
+                        };
+                        let conditions = (0..below(3))
+                            .map(|_| match below(10) {
+                                0 if name.contains("{{v}}") => "{{v}} up".to_string(),
+                                1 if name.contains("{{v}}") => "{{v}} near".to_string(),
+                                0 => "x up".to_string(),
+                                1 => "y near".to_string(),
+                                n => format!("b{}", n % 7),
+                            })
+                            .collect();
+                        Behavior::build(&name).with_conditions(conditions)
+                    })
+                    .collect();
+                agents.push(Agent::build(&format!("a{agent}")).with_provides(provides));
+            }
+            if below(2) == 0 {
+                let conditions = (0..below(2)).map(|_| format!("b{}", below(7))).collect();
+                let promise = Behavior::build(&format!("b{}", below(7)));
+                agents.push(
+                    Agent::build(&format!("s{}", below(2)))
+                        .with_provides(vec![promise.with_conditions(conditions)]),
+                );
+            }
+            for sa in 0..1 + below(3) {
+                let mut collective = SuperAgent::new(format!("s{sa}"))
+                    .with_agent(&format!("a{}", below(5)))
+                    .with_agent(&format!("a{}", below(5)));
+                if sa > 0 && below(2) == 0 {
+                    collective = collective.with_agent(&format!("s{}", sa - 1));
+                }
+                superagents.push(collective);
+                if below(3) == 0 {
+                    for copy in 0..1 + below(2) {
+                        let mut i = Instance::new(&format!("i{sa}{copy}"), &format!("s{sa}"));
+                        if below(2) == 0 {
+                            i = i.with_binding("v", ["x", "y"][below(2) as usize]);
+                        }
+                        if below(3) == 0 {
+                            let name = format!("b{}", below(7));
+                            i = i.with_provides(vec![Behavior::build(&name)]);
+                        }
+                        instances.push(i);
+                    }
+                }
+            }
+
+            let mut folded = Tracker::new();
+            let items = (agents.iter().cloned().map(Item::Agent))
+                .chain(superagents.iter().cloned().map(Item::SuperAgent))
+                .chain(instances.iter().cloned().map(Item::Instance));
+            folded.add_items(items);
+            let mut unfolded = folded.clone();
+            unfolded.set_fold_collectives(false);
+            // What stands before anything is reduced, loaded as plain agents,
+            // which nothing reduces.
+            let declared = Declared {
+                agents: &agents,
+                superagents: &superagents,
+                instances: &instances,
+            };
+            let whole = |fold| {
+                let membership = Membership::of(&declared);
+                let (_, standing) = declared.standing(&membership, fold);
+                let (working_agents, _) = by_name(standing.into_iter().map(|s| s.whole).collect());
+                let mut t = Tracker::new();
+                t.add_items(working_agents.into_values().map(Item::Agent));
+                t
+            };
+            let all = [whole(true), whole(false), folded, unfolded];
+            let conditions = |t: &Tracker| -> BTreeSet<Behavior> {
+                (t.each_working_agent())
+                    .flat_map(|(_, a)| a.provides())
+                    .cloned()
+                    .collect()
+            };
+            folded_in += usize::from(conditions(&all[0]) != conditions(&all[2]));
+            let goals = (0..7).map(|n| format!("b{n}"));
+            for goal in goals.chain(["x up".into(), "y up".into()]) {
+                let answers = all.each_ref().map(|t| t.resolved().goal(&goal));
+                if answers.iter().any(|r| r.is_over_work_limit()) {
+                    continue;
+                }
+                let got = answers.map(|r| r.is_satisfied());
+                compared += 1;
+                kept += usize::from(got[0]);
+                assert!(
+                    got.iter().all(|k| *k == got[0]),
+                    "`{goal}` kept: whole {} and {}, folded {}, unfolded {}\n{}",
+                    got[0],
+                    got[1],
+                    got[2],
+                    got[3],
+                    serde_yaml::to_string(&(&agents, &superagents, &instances)).unwrap()
+                );
+            }
+        }
+        // It is about something: both answers are common, and reduction did
+        // something in many of them.
+        assert!(kept > 1000 && compared - kept > 1000 && folded_in > 300);
     }
 
     fn needing(name: &str, conditions: &[&str]) -> Behavior {
@@ -1267,6 +1684,32 @@ provides:
         assert_eq!(
             writers(&t, "i", "x up"),
             only(&["x: x up <- ", "i: x up <- "], &[])
+        );
+    }
+
+    #[test]
+    fn test_dangling_and_open_wants_are_reported() {
+        let mut t = Tracker::new();
+        t.add_instance(Instance::new("orphan", "SuperAgent/nowhere"));
+        t.add_agent(Agent::build("w").with_wants(vec![Behavior::build("thing/{{v}}")]));
+
+        assert_eq!(
+            t.dangling_instance_bases(),
+            vec![("orphan".to_string(), "SuperAgent/nowhere".to_string())]
+        );
+        assert_eq!(
+            t.non_ground_wants(),
+            vec![("w".to_string(), "thing/{{v}}".to_string())]
+        );
+
+        // Binding it from an instance settles it.
+        let mut t = Tracker::new();
+        t.add_agent(Agent::build("base").with_wants(vec![Behavior::build("thing/{{v}}")]));
+        t.add_instance(Instance::new("bound", "base").with_binding("v", "x"));
+        assert!(t.non_ground_wants().is_empty());
+        assert_eq!(
+            t.get_agent_wants(String::from("bound")),
+            HashSet::from([String::from("thing/x")])
         );
     }
 

@@ -46,7 +46,8 @@ just test-page        # Test what the page draws, in headless Chrome
 
 ### Core Library (`src/`)
 - `lib.rs` - Module declarations, the re-exports (`Tracker` among them) and
-  the tests that go through `Tracker`
+  the tests that go through `Tracker` (those that ask only about assembly are
+  in `assembly.rs`)
 - `assembly.rs` - Private: `assemble` makes the working agents from the
   declared items (`Declared`) and the fold choice, and with them the
   `Membership` graph, which the tracker keeps: built once from the items, it

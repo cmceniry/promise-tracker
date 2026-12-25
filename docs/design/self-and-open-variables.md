@@ -278,10 +278,12 @@ As built:
   carried through later substitutions and left out of equality, ordering,
   hashing and serialization. `Pattern::marked()` renders them in `<>`.
 - `src/assembly.rs`: `flatten_collective` binds each member with its own name
-  before merging; `Agent::make_instance` binds the instance name;
-  `Instance::materialize` binds it in the instance's own promises and wants;
-  `assemble` binds every agent that stands on its own. No working agent holds
-  an unsubstituted `{{!self}}`.
+  before merging, and `Declared::standing` binds every agent that stands on
+  its own. For an Instance, `Instance::materialize` binds the instance name:
+  in what it copies from its base through `Agent::make_instance`, and in its
+  own promises and wants. `Declarations::add` binds the writing document's
+  name in the declarations as written. No working agent holds an
+  unsubstituted `{{!self}}`.
 - `Tracker::marked_name(agent, name)` returns a name as that agent declares
   it — promise, condition or want — marked, or None when nothing in it was
   substituted. `Tracker::marked_want(agent, want)` looks at the agent's wants

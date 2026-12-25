@@ -881,20 +881,6 @@ mod tests {
     }
 
     #[test]
-    fn test_membership_cycles_reports_two_collectives_containing_each_other() {
-        let mut t = Tracker::new();
-        t.add_superagent(SuperAgent::new(String::from("sa1")).with_agent("sa2"));
-        t.add_superagent(SuperAgent::new(String::from("sa2")).with_agent("sa1"));
-
-        assert_eq!(
-            t.membership_cycles(),
-            vec![vec!["sa1".to_string(), "sa2".to_string()]]
-        );
-        // and the reason it is worth saying: neither is left standing
-        assert!(t.get_working_agent_names().is_empty());
-    }
-
-    #[test]
     fn test_membership_cycles_reports_a_collective_listing_itself() {
         let mut t = Tracker::new();
         t.add_agent(Agent::build("a1").with_provides(vec![Behavior::build("b1")]));
@@ -908,66 +894,6 @@ mod tests {
         // a1 is folded in, and sa1 makes a template of itself, so b1 is gone
         assert!(t.get_working_agent_names().is_empty());
         assert_eq!(t.resolved().goal("b1"), Resolution::new("b1"));
-    }
-
-    #[test]
-    fn test_membership_cycles_is_empty_for_plain_nesting() {
-        let mut t = Tracker::new();
-        t.add_agent(Agent::build("a1").with_provides(vec![Behavior::build("b1")]));
-        t.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b2")]));
-        t.add_superagent(SuperAgent::new(String::from("sa1")).with_agent("a1"));
-        t.add_superagent(
-            SuperAgent::new(String::from("sa2"))
-                .with_agent("sa1")
-                .with_agent("a2"),
-        );
-
-        assert!(t.membership_cycles().is_empty());
-        // Two collectives naming the same member is sharing, not a loop.
-        t.add_superagent(SuperAgent::new(String::from("sa3")).with_agent("sa1"));
-        assert!(t.membership_cycles().is_empty());
-    }
-
-    #[test]
-    fn test_membership_cycles_reports_a_longer_ring_once() {
-        let mut t = Tracker::new();
-        t.add_superagent(SuperAgent::new(String::from("sa1")).with_agent("sa2"));
-        t.add_superagent(SuperAgent::new(String::from("sa2")).with_agent("sa3"));
-        t.add_superagent(SuperAgent::new(String::from("sa3")).with_agent("sa1"));
-
-        // Reachable from all three names; reported as one loop.
-        assert_eq!(
-            t.membership_cycles(),
-            vec![vec![
-                "sa1".to_string(),
-                "sa2".to_string(),
-                "sa3".to_string()
-            ]]
-        );
-    }
-
-    #[test]
-    fn test_membership_cycles_from_a_written_contract() {
-        let mut t = Tracker::new();
-        for item in crate::contract::items(
-            "kind: SuperAgent
-name: sa1
-agents:
-  - sa2
----
-kind: SuperAgent
-name: sa2
-agents:
-  - sa1
-",
-        ) {
-            t.add_item(item);
-        }
-
-        assert_eq!(
-            t.membership_cycles(),
-            vec![vec!["sa1".to_string(), "sa2".to_string()]]
-        );
     }
 
     #[test]
@@ -1848,33 +1774,6 @@ provides:
             HashSet::from([String::from("db reads R1")])
         );
         assert!(unfolded.resolved().goal("web serves").is_satisfied());
-    }
-
-    /// The documented wrinkle: a collective's members keep their own names, so
-    /// two instances of it say the same thing unless a binding tells them
-    /// apart.
-    #[test]
-    fn test_self_overlaps_across_instances_of_a_collective() {
-        let mut t = Tracker::new();
-        t.add_agent(Agent::build("db").with_wants(vec![
-            Behavior::build("{{!self}} reads R1"),
-            Behavior::build("{{!self}}/{{env}} reads R2"),
-        ]));
-        t.add_superagent(SuperAgent::new(String::from("site")).with_agent("db"));
-        t.add_instance(Instance::new("prod", "SuperAgent/site").with_binding("env", "prod"));
-        t.add_instance(Instance::new("staging", "SuperAgent/site").with_binding("env", "staging"));
-
-        assert_eq!(
-            t.get_agent_wants(String::from("prod")),
-            HashSet::from([String::from("db reads R1"), String::from("db/prod reads R2")])
-        );
-        assert_eq!(
-            t.get_agent_wants(String::from("staging")),
-            HashSet::from([
-                String::from("db reads R1"),
-                String::from("db/staging reads R2")
-            ])
-        );
     }
 
     /// O1 does not care which document shows the usage, only that one does.
@@ -3400,43 +3299,6 @@ provides:
     }
 
     #[test]
-    fn test_an_uninstantiated_base_stands_on_its_own() {
-        let mut t = Tracker::new();
-        t.add_agent(Agent::build("api").with_provides(vec![Behavior::build("thing")]));
-        // Nothing is built from it, so it is a component rather than a template.
-        assert_eq!(t.get_working_agent_names(), vec!["api"]);
-
-        t.add_instance(Instance::new("copy", "api"));
-        assert_eq!(t.get_working_agent_names(), vec!["copy"]);
-    }
-
-    #[test]
-    fn test_dangling_and_open_wants_are_reported() {
-        let mut t = Tracker::new();
-        t.add_instance(Instance::new("orphan", "SuperAgent/nowhere"));
-        t.add_agent(Agent::build("w").with_wants(vec![Behavior::build("thing/{{v}}")]));
-
-        assert_eq!(
-            t.dangling_instance_bases(),
-            vec![("orphan".to_string(), "SuperAgent/nowhere".to_string())]
-        );
-        assert_eq!(
-            t.non_ground_wants(),
-            vec![("w".to_string(), "thing/{{v}}".to_string())]
-        );
-
-        // Binding it from an instance settles it.
-        let mut t = Tracker::new();
-        t.add_agent(Agent::build("base").with_wants(vec![Behavior::build("thing/{{v}}")]));
-        t.add_instance(Instance::new("bound", "base").with_binding("v", "x"));
-        assert!(t.non_ground_wants().is_empty());
-        assert_eq!(
-            t.get_agent_wants(String::from("bound")),
-            HashSet::from([String::from("thing/x")])
-        );
-    }
-
-    #[test]
     fn test_instance_of_a_plain_agent_from_yaml() {
         let mut t = Tracker::new();
         for item in crate::contract::items(
@@ -3592,25 +3454,6 @@ bindings:
         );
     }
 
-    #[test]
-    fn test_unfolded_membership_loop_leaves_its_agents_standing() {
-        let mut t = Tracker::new();
-        t.add_agent(Agent::build("a1").with_provides(vec![Behavior::build("w")]));
-        t.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("wa1")]));
-        t.add_superagent(
-            SuperAgent::new(String::from("sa1"))
-                .with_agent("a1")
-                .with_agent("sa2"),
-        );
-        t.add_superagent(
-            SuperAgent::new(String::from("sa2"))
-                .with_agent("a2")
-                .with_agent("sa1"),
-        );
-        t.set_fold_collectives(false);
-        assert_eq!(working(&t), vec!["a1", "a2"]);
-    }
-
     /// a1 is in sa1, which is only copied, and in sa2, which is not: sa2's
     /// share of a1 must not vanish when unfolded.
     #[test]
@@ -3645,48 +3488,6 @@ bindings:
         assert_eq!(working(&t), vec!["a1", "i1"]);
         assert_eq!(offers(&t, "x"), vec!["a1", "i1"]);
         assert_eq!(offers(&t, "y"), vec!["i1"]);
-    }
-
-    /// An agent that is a plain instance base but also sits in a collective
-    /// stands unfolded, as it counts inside that collective folded.
-    #[test]
-    fn test_unfold_keeps_an_instance_base_another_collective_holds() {
-        let mut t = Tracker::new();
-        t.add_agent(Agent::build("a1").with_provides(vec![Behavior::build("x")]));
-        t.add_superagent(SuperAgent::new(String::from("sa2")).with_agent("a1"));
-        t.add_instance(Instance::new("i1", "Agent/a1"));
-        t.set_fold_collectives(false);
-        assert_eq!(working(&t), vec!["a1", "i1"]);
-    }
-
-    #[test]
-    fn test_folding_collectives_names_the_outermost_collective() {
-        let mut t = Tracker::new();
-        t.add_agent(Agent::build("a"));
-        t.add_agent(Agent::build("b"));
-        t.add_agent(Agent::build("loose"));
-        t.add_superagent(SuperAgent::new(String::from("inner")).with_agent("a"));
-        t.add_superagent(
-            SuperAgent::new(String::from("outer"))
-                .with_agent("inner")
-                .with_agent("b"),
-        );
-        t.add_superagent(SuperAgent::new(String::from("other")).with_agent("b"));
-        assert_eq!(t.folding_collectives("a"), vec!["outer"]);
-        assert_eq!(t.folding_collectives("b"), vec!["other", "outer"]);
-        assert!(t.folding_collectives("loose").is_empty());
-        // Unfolded, the answer is the same: it says where folding would go.
-        t.set_fold_collectives(false);
-        assert_eq!(t.folding_collectives("a"), vec!["outer"]);
-    }
-
-    #[test]
-    fn test_folding_collectives_skips_a_collective_only_copied() {
-        let mut t = Tracker::new();
-        t.add_agent(Agent::build("a"));
-        t.add_superagent(SuperAgent::new(String::from("sa")).with_agent("a"));
-        t.add_instance(Instance::new("i", "SuperAgent/sa"));
-        assert!(t.folding_collectives("a").is_empty());
     }
 
     #[test]
