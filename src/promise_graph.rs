@@ -5,6 +5,7 @@
 //! offers become dashed "missing" ghost nodes so unmet needs stay visible
 //! in the graph.
 
+use crate::display::ViewOptions;
 use crate::resolve::{AnswerId, Resolution};
 use crate::Tracker;
 use serde::{Deserialize, Serialize};
@@ -225,21 +226,22 @@ impl PromiseGraphBuilder {
 /// that provider to whoever satisfies them, recursively. Wants that resolve
 /// to nothing are listed in `unsatisfied` for the status strip.
 pub fn promise_graph(tracker: &Tracker) -> PromiseGraphData {
-    promise_graph_with(tracker, false)
+    promise_graph_with(tracker, ViewOptions::PLAIN)
 }
 
 /// [`promise_graph`], with the "Fold: Unneeded alternatives" display option.
 ///
-/// When `fold_alternatives` is on, every want is drawn from its resolution
-/// without the offers that fail to keep a behavior another offer already
-/// keeps ([`Resolution::without_unneeded_alternatives`]). A promise two
-/// chains share is still drawn when either chain that reaches it is.
+/// Of `options` only `fold_alternatives` is read. When it is on, every want is
+/// drawn from its resolution without the offers that fail to keep a behavior
+/// another offer already keeps
+/// ([`Resolution::without_unneeded_alternatives`]). A promise two chains share
+/// is still drawn when either chain that reaches it is.
 ///
 /// An agent that was only on the canvas for such offers goes with them: one
 /// with a promise in the full graph and none in the folded one has no node.
 /// An agent with no promises to begin with keeps its node, as it does with
 /// the option off. `unsatisfied` is the same either way.
-pub fn promise_graph_with(tracker: &Tracker, fold_alternatives: bool) -> PromiseGraphData {
+pub fn promise_graph_with(tracker: &Tracker, options: ViewOptions) -> PromiseGraphData {
     if tracker.is_empty() {
         return PromiseGraphData::default();
     }
@@ -248,7 +250,7 @@ pub fn promise_graph_with(tracker: &Tracker, fold_alternatives: bool) -> Promise
     // The graph as it is with the option off, kept beside the folded one
     // only to tell an agent the folding left alone from one that never had
     // a promise drawn.
-    let mut unfolded = fold_alternatives.then(PromiseGraphBuilder::new);
+    let mut unfolded = options.fold_alternatives.then(PromiseGraphBuilder::new);
 
     // Every want, by agent then want, as the agents are: each agent's wants
     // sit together, right where the agent comes in the list.
@@ -291,6 +293,11 @@ pub fn promise_graph_with(tracker: &Tracker, fold_alternatives: bool) -> Promise
 mod tests {
     use super::*;
     use crate::components::{Agent, Behavior, SuperAgent};
+
+    const ALTERNATIVES: ViewOptions = ViewOptions {
+        fold_alternatives: true,
+        ..ViewOptions::PLAIN
+    };
 
     fn edge(
         source: &str,
@@ -861,7 +868,10 @@ mod tests {
     #[test]
     fn test_fold_alternatives_off_is_the_plain_graph() {
         let tracker = shared_chain();
-        assert_eq!(promise_graph_with(&tracker, false), promise_graph(&tracker));
+        assert_eq!(
+            promise_graph_with(&tracker, ViewOptions::PLAIN),
+            promise_graph(&tracker)
+        );
         let graph = promise_graph(&tracker);
         assert_eq!(
             node_ids(&graph),
@@ -882,7 +892,7 @@ mod tests {
     #[test]
     fn test_fold_alternatives_keeps_a_promise_a_kept_chain_still_reaches() {
         let tracker = shared_chain();
-        let graph = promise_graph_with(&tracker, true);
+        let graph = promise_graph_with(&tracker, ALTERNATIVES);
         assert_eq!(node_ids(&graph), vec!["alt", "cprov", "good", "x"]);
         // alt -> cprov is shared: the broken offer of b1 is gone, the kept
         // offer of b2 still rests on it.
@@ -913,7 +923,7 @@ mod tests {
             vec!["alt", "cprov", "good", "idle", "missing:d", "x"]
         );
 
-        let folded = promise_graph_with(&tracker, true);
+        let folded = promise_graph_with(&tracker, ALTERNATIVES);
         // alt and cprov were only there for the offer that is gone, and the
         // ghost with them; idle stays, as isolated as it always was.
         assert_eq!(node_ids(&folded), vec!["good", "idle", "x"]);
@@ -937,7 +947,7 @@ mod tests {
         tracker.add_agent(Agent::build("ay1").with_provides(vec![conditional("z1", &["y1"])]));
 
         let plain = promise_graph(&tracker);
-        let folded = promise_graph_with(&tracker, true);
+        let folded = promise_graph_with(&tracker, ALTERNATIVES);
         assert_eq!(folded.unsatisfied, plain.unsatisfied);
         assert_eq!(folded.unsatisfied.len(), 1);
         // ay1's failing offer of z1 goes, inside the broken chain too
@@ -969,10 +979,19 @@ mod tests {
         );
 
         assert!(node_ids(&promise_graph(&tracker)).contains(&"sa"));
-        let folded = promise_graph_with(&tracker, true);
+        let folded = promise_graph_with(&tracker, ALTERNATIVES);
         assert_eq!(node_ids(&folded), vec!["good", "x"]);
 
-        let drawn = crate::fold::fold(&folded, &tracker, crate::fold::FoldOptions::default());
+        let drawn = crate::fold::fold(
+            &folded,
+            &tracker,
+            ViewOptions {
+                bundle: true,
+                fold_self: true,
+                ..ALTERNATIVES
+            },
+            &[],
+        );
         assert_eq!(
             drawn.nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
             vec!["good", "x"]

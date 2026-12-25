@@ -225,7 +225,7 @@ Where each view takes its label from, with the option on:
 |---|---|
 | Overview graph | `fold::mark`: each promise on a line by `Marks::edge(source, target, behavior)`; a missing behavior's node by `Marks::needed`; the unsatisfied strip by `Marks::want(agent, want)`, a want as its agent wrote it |
 | Detailed, Text | the resolution itself: heading `Resolution::marked_name` (from `Resolved::want`), each behavior row under it `marked_name_with_offers`, an offer's row under a gathered row `Resolution::marked_offer` |
-| Detailed, Sequence | `DiagramOptions::mark_bound`: each arrow by the offer's and the needing side's spans together; the marks are written `#lt;` `#gt;` so Mermaid draws them rather than reading markup |
+| Detailed, Sequence | `ViewOptions::mark_bound`: each arrow by the offer's and the needing side's spans together; the marks are written `#lt;` `#gt;` so Mermaid draws them rather than reading markup |
 | Detailed, behavior select and frame subtitle | `Tracker::marked_want(component, want)` (`ViewOptions::want_label`) |
 | Trace | wants list and frame title `Tracker::marked_want(agent, want)`; cards and their needs `Trail::labels_when`, from the spans the trail took from its own resolution, with no whole-tracker `Marks` built: the want card as its agent wrote it; a need row as the one condition it stands for filled it in, with what the answering promise names through a variable; a promise card by its own promise and every need reaching it on the trail; a missing card by the needs reaching it |
 | Inventory, Agents | a promise `Marks::made(agent, promise, promise)`; its conditions `Marks::condition(agent, promise, …)` |
@@ -327,8 +327,8 @@ As built:
   moves a folded promise's rows, spans and all, to the card that takes them
   over; `bundled()` merges the spans of the rows it merges into one, and of
   no others. What a promise names through a variable is kept by (agent,
-  behavior). `Trail::labels_when(mark)` builds the labels from those;
-  `Trail::labels(marks)` is the same with `mark` taken from whether the
+  behavior). `Trail::labels_when(options)` builds the labels from those;
+  `Trail::labels(marks)` is the same with marking taken from whether the
   tracker substitutes anything at all. Not serialized.
 - Views that already walk a resolution — the text view, the sequence
   diagram — read the spans off it directly.

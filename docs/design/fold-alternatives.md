@@ -20,7 +20,7 @@ what it did before.
 
 - CLI flag: `--fold-alternatives`
 - UI: the "Fold:" group, after "Self promises": **Unneeded alternatives**
-- Fields: `ViewOptions::fold_alternatives`, `QueryOptions::fold_alternatives`
+- Field: `ViewOptions::fold_alternatives`
 
 ## The rule
 
@@ -79,10 +79,9 @@ b1 |-> aforb1
 ## Where it applies
 
 As the code is now. `display.md` decides that one module does the folding for
-every row of this table, that the sequence diagram and the text view are
-walked from the folded resolution as the trace is, and that `unused` accepts
-the flag, which changes nothing there. What each row shows stays as it is
-here.
+every row of this table, and that the sequence diagram and the text view are
+walked from the folded resolution as the trace is. What each row shows stays
+as it is here.
 
 | View / command | Effect |
 |---|---|
@@ -91,10 +90,10 @@ here.
 | CLI `simulate` | the resolution is folded before printing |
 | CLI `providers` | provider rows not held are dropped when another is held |
 | CLI `provides` | the agent's rows not held are dropped when the behavior is kept anyway |
-| CLI `unused` | no flag |
+| CLI `unused` | flag accepted, changes nothing |
 | Overview graph | drawn from the folded resolutions (`promise_graph_with`); agents left with no promise are not drawn |
 | Detailed: sequence diagram | folded before `diagram_with` |
-| Detailed: text view and its export | folded in `view_rows` |
+| Detailed: text view and its export | folded in `text::view_rows` |
 | Trace | walked from the folded resolution (`trail_with`); counts in the status strip follow |
 | Inventory: Agents, Behaviors | as CLI `provides` / `providers` |
 | Inventory: Unsatisfied, Unused | unaffected |
@@ -163,5 +162,5 @@ Inline, beside the code: `src/resolve/mod.rs` (the rule), `src/lib.rs`
 (tracker-level: nested alternative under an unsatisfied want, open-variable
 candidates, a cycle), `src/promise_graph.rs` (shared sub-chain, lone agents),
 `src/trace.rs`, `src/query.rs`, `cli/src/check_unsatisfied.rs` (including the
-`samples/` directory's lone agents), and the frontend's `display_options.rs`
-and `contract_text.rs`.
+`samples/` directory's lone agents), `cli/src/unused.rs`, `src/display.rs`
+and `src/text.rs`.

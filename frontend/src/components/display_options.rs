@@ -1,82 +1,11 @@
 use leptos::prelude::*;
-use promise_tracker::Tracker;
+pub use promise_tracker::display::ViewOptions;
 
-/// How every view reads the contract. One value, so the overview, the
-/// detailed views and the trace never disagree about what is folded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ViewOptions {
-    /// Agents stand folded into their SuperAgent. Off, the tracker is built
-    /// with every member as an agent of its own.
-    pub collectives: bool,
-    /// Promises between the same two agents, in the same direction, are
-    /// shown as one.
-    pub bundle: bool,
-    /// Promises an agent makes to itself are folded away.
-    pub fold_self: bool,
-    /// Offers that are not kept are folded away, with everything they rest
-    /// on, where another offer already keeps the same behavior. A behavior
-    /// nobody keeps still shows every offer. Display only.
-    pub fold_alternatives: bool,
-    /// Values a variable was replaced with are wrapped in `<>` wherever a
-    /// behavior is named. Display only.
-    pub mark_bound: bool,
-}
-
-impl Default for ViewOptions {
-    fn default() -> Self {
-        ViewOptions {
-            collectives: true,
-            bundle: true,
-            fold_self: false,
-            fold_alternatives: false,
-            mark_bound: false,
-        }
-    }
-}
-
-impl ViewOptions {
-    /// What is folded, for an export's subtitle.
-    pub fn describe(&self) -> String {
-        let mut folded: Vec<&str> = vec![];
-        if self.collectives {
-            folded.push("SuperAgents folded");
-        }
-        if self.bundle {
-            folded.push("parallel promises bundled");
-        }
-        if self.fold_self {
-            folded.push("self-fulfilling promises folded");
-        }
-        // Said only when on, like the mark below.
-        if self.fold_alternatives {
-            folded.push("unneeded alternatives folded");
-        }
-        let folded = if folded.is_empty() {
-            "nothing folded".to_string()
-        } else {
-            folded.join(", ")
-        };
-        // Said only when on, so an export without it reads as it always has.
-        if self.mark_bound {
-            format!("{}, bound values marked", folded)
-        } else {
-            folded
-        }
-    }
-
-    /// A want as a view's heading names it: while bound values are marked,
-    /// as `agent` wrote it, with what a substitution filled in wrapped in
-    /// `<>`; otherwise, or with no tracker to ask, the want itself.
-    ///
-    /// For titles and labels only. A file name, an option's value and every
-    /// lookup keep the plain want.
-    pub fn want_label(&self, tracker: Option<&Tracker>, agent: &str, want: &str) -> String {
-        match tracker {
-            Some(tracker) if self.mark_bound => tracker.marked_want(agent, want),
-            _ => want.to_string(),
-        }
-    }
-}
+/// The options the page starts with.
+pub const STARTING_OPTIONS: ViewOptions = ViewOptions {
+    bundle: true,
+    ..ViewOptions::PLAIN
+};
 
 /// The subtitle of a Detailed view's frame and export: whose want it shows,
 /// how the view is folded, and when it was made. `behavior` is the want as
@@ -210,6 +139,7 @@ pub fn DisplayOptions(
 pub(super) mod shared_tests {
     use super::*;
     use promise_tracker::contract;
+    use promise_tracker::Tracker;
 
     pub(crate) const ALL_ON: ViewOptions = ViewOptions {
         collectives: true,
@@ -246,6 +176,7 @@ pub(super) mod shared_tests {
 mod tests {
     use super::*;
     use promise_tracker::components::{Agent, Behavior};
+    use promise_tracker::Tracker;
 
     fn tracker() -> Tracker {
         let mut t = Tracker::new();
@@ -261,27 +192,9 @@ mod tests {
     }
 
     #[test]
-    fn a_heading_marks_the_want_only_while_marking_is_on() {
-        let t = tracker();
-        let off = ViewOptions::default();
-        let on = ViewOptions {
-            mark_bound: true,
-            ..off
-        };
-        assert_eq!(off.want_label(Some(&t), "a1", "a1 reads r1"), "a1 reads r1");
-        assert_eq!(on.want_label(Some(&t), "a1", "a1 reads r1"), "<a1> reads r1");
-        // Written out: plain either way, whatever the agent's promise does
-        // with the same text.
-        assert_eq!(on.want_label(Some(&t), "a1", "a2 reads r1"), "a2 reads r1");
-        // Nothing chosen yet, or nothing to ask.
-        assert_eq!(on.want_label(Some(&t), "---", "---"), "---");
-        assert_eq!(on.want_label(None, "a1", "a1 reads r1"), "a1 reads r1");
-    }
-
-    #[test]
     fn the_subtitle_names_the_want_as_it_is_given() {
         let t = tracker();
-        let off = ViewOptions::default();
+        let off = STARTING_OPTIONS;
         let on = ViewOptions {
             mark_bound: true,
             ..off
@@ -308,38 +221,5 @@ mod tests {
             "a1 -> <a1> reads r1 - SuperAgents folded, parallel promises bundled, \
              bound values marked - generated now"
         );
-    }
-
-    #[test]
-    fn describe_names_alternative_folding_only_when_on() {
-        let off = ViewOptions::default();
-        assert!(!off.fold_alternatives);
-        assert_eq!(off.describe(), "SuperAgents folded, parallel promises bundled");
-        let on = ViewOptions {
-            fold_alternatives: true,
-            ..off
-        };
-        assert_eq!(
-            on.describe(),
-            "SuperAgents folded, parallel promises bundled, unneeded alternatives folded"
-        );
-        // after the other folds, before the mark
-        let all = ViewOptions {
-            fold_self: true,
-            mark_bound: true,
-            ..on
-        };
-        assert_eq!(
-            all.describe(),
-            "SuperAgents folded, parallel promises bundled, self-fulfilling promises folded, \
-             unneeded alternatives folded, bound values marked"
-        );
-        // alone, it is still something folded
-        let only = ViewOptions {
-            collectives: false,
-            bundle: false,
-            ..on
-        };
-        assert_eq!(only.describe(), "unneeded alternatives folded");
     }
 }

@@ -1818,7 +1818,7 @@ provides:
             t.problems(),
             vec![crate::contract::SetProblem::OverWorkLimit("1 p 2".into())]
         );
-        let rows = crate::query::unsatisfied(&t, crate::query::QueryOptions::default());
+        let rows = crate::query::unsatisfied(&t, crate::display::ViewOptions::PLAIN);
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].causes[0].kind,

@@ -1,6 +1,6 @@
 # A simulation as displayed
 
-**Status**: Decided; #45 is in, issues #46 to #49 implement the rest
+**Status**: Decided; #45 and #46 are in, issues #47 to #49 implement the rest
 **Date**: 2026-12-24
 
 ## Goal
@@ -27,8 +27,8 @@ applying the options by itself.
 
 ## One options type
 
-`ViewOptions` moves to the core, with `describe` and `want_label`, and is what
-every entry point takes. It replaces `QueryOptions`, `DiagramOptions`,
+`ViewOptions` is in the core, with `describe` and `want_label`, and is what
+every entry point takes. It replaced `QueryOptions`, `DiagramOptions`,
 `FoldOptions` and the bare `bool`s on `promise_graph_with`, `trail_with` and
 `Trail::labels_when`.
 
@@ -41,19 +41,18 @@ every entry point takes. It replaces `QueryOptions`, `DiagramOptions`,
 | Bound values | `mark_bound` | `self-and-open-variables.md`, Display |
 
 - **On always means folded, or marked.** `show_self_promises`, `show_self`
-  and `own_inside` go.
+  and `own_inside` are gone.
 - **No `Default`.** Bundle starts on in the UI and off in the CLI, so one
   default would be wrong for one of them. `ViewOptions::PLAIN` (`collectives`
   on, the rest off) is what the CLI and the core's tests start from. The UI's
   starting value (`PLAIN` with `bundle` on) is a constant in
   `display_options.rs`, beside the switches.
-- **The reader's groups do not ride along.** `FoldOptions::groups` is a
-  drawing kept in the browser, not an option. The Overview's fold takes
-  `&[GroupSpec]` as an argument of its own, and still folds the groups before
-  the other rules.
+- **The reader's groups do not ride along.** They are a drawing kept in the
+  browser, not an option. The Overview's fold takes `&[GroupSpec]` as an
+  argument of its own, and still folds the groups before the other rules.
 - **Older options still read.** `ViewOptions` is serialized as `QueryOptions`
   was, and a field that is absent takes its value from `PLAIN`. Nothing but a
-  test reads one today, and nothing stores a `FoldOptions`.
+  test reads one today, and nothing stored a `FoldOptions`.
 
 Dropped: *a `Default` equal to `PLAIN`*, which the UI would have to remember
 not to use; and *keeping the three structs behind one mapping*, which leaves
@@ -69,9 +68,9 @@ one switch with several names inside the core.
 They answer different questions. A chain view looks at one need and one offer
 for it. The Inventory lists promises, and a promise that anyone else uses
 belongs in the list (`inventory-tab.md`, Self). Both are switched by
-`fold_self`; the Inventory's predicate, `is_self_promise` today, takes the
-name above. On the Overview, "itself" is the node drawn, so a promise between
-two members of a folded group is a self promise there.
+`fold_self`; the Inventory's predicate has the name above. On the Overview,
+"itself" is the node drawn, so a promise between two members of a folded group
+is a self promise there.
 
 ## The order
 
@@ -133,8 +132,9 @@ puts in a memo of its own:
   Sequence is one memo and the Text view has none, so both gain stages.
 - **A view does not name the switches a stage reads.** `ViewOptions` gives,
   for each stage, itself with every switch that stage does not read set as in
-  `PLAIN`. The view memoizes that value and hands it on, so a new fold is
-  added in the module and in no view.
+  `PLAIN`: `for_walk` and `for_labels`, and `for_lists` for the Inventory's
+  queries. The one for the fold comes with its stage. The view memoizes that
+  value and hands it on, so a new fold is added in the module and in no view.
 - **What a stage returns compares its spans.** The memos gate on equality.
   `Resolution` leaves its spans out of `==`, so a memo must not hold one: the
   same want written another way would read as unchanged and keep the old
@@ -197,8 +197,10 @@ once and turned into `ViewOptions` in one function:
 
 `--unfold`, `--fold-self`, `--bundle`, `--fold-alternatives`, `--mark-bound`
 
-What a command prints with the flags it has today does not change. What the
-flags do (**new** where the command does not have the flag today):
+`provides`, `providers` and `unused` have the set (`DisplayFlags` in
+`cli/src/lib.rs`); the other two get it in #47. What a command prints with the
+flags it had before does not change. What the flags do (**new** where the
+command did not have the flag):
 
 | | `--unfold` | `--fold-self` | `--bundle` | `--fold-alternatives` | `--mark-bound` |
 |---|---|---|---|---|---|

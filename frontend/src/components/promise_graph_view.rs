@@ -7,7 +7,7 @@
 //! one line, and self promises stay inside their node.
 
 use leptos::prelude::*;
-use promise_tracker::fold::{fold, mark, FoldOptions, GroupSpec};
+use promise_tracker::fold::{fold, mark, GroupSpec};
 use promise_tracker::marks::Marks;
 use promise_tracker::promise_graph::promise_graph_with;
 use promise_tracker::Tracker;
@@ -15,6 +15,7 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use web_sys::CustomEvent;
 
+use super::display_options::ViewOptions;
 use super::view_frame::ViewFrame;
 use crate::utils::{generated_at, slugify};
 
@@ -133,16 +134,9 @@ pub fn PromiseGraphView(
     #[prop(into)]
     blocked: Signal<bool>,
     sim_id: String,
-    /// Which folding rules to apply before drawing
+    /// The display options shared by every view
     #[prop(into)]
-    fold_options: Signal<FoldOptions>,
-    /// Whether offers that are not kept are left out where another offer
-    /// keeps the same behavior, with the agents only they reached
-    #[prop(into)]
-    fold_alternatives: Signal<bool>,
-    /// Whether substituted values are drawn wrapped in `<>`
-    #[prop(into)]
-    mark_bound: Signal<bool>,
+    options: Signal<ViewOptions>,
     /// The reader's scratch groups, shared by every panel
     #[prop(into)]
     groups: Signal<Vec<GroupSpec>>,
@@ -241,27 +235,28 @@ pub fn PromiseGraphView(
     // The tree walk is the expensive half. Of the display options only
     // "Unneeded alternatives" reaches into it, since that one folds the
     // resolution before it is drawn, so the walk stays in its own memo and
-    // the other options never repeat it. The switch arrives derived from the
-    // whole options value, so it is memoized here for the same reason.
-    let fold_alternatives = Memo::new(move |_| fold_alternatives.get());
+    // the other options never repeat it. What the walk reads of them is
+    // memoized here for the same reason.
+    let walk_options = Memo::new(move |_| options.get().for_walk());
     let full_graph = Memo::new(move |_| {
-        let fold_alternatives = fold_alternatives.get();
+        let options = walk_options.get();
         tracker
             .get()
-            .map(|t| promise_graph_with(&t, fold_alternatives))
+            .map(|t| promise_graph_with(&t, options))
             .unwrap_or_default()
     });
 
     // PartialEq on FoldedGraph makes this memo gate re-renders: a rule that
     // changes nothing in this panel's graph yields an equal value, so the
     // panel is never told to re-render and keeps its layout.
-    // Where substituted values sit, read only while marking is on. The
-    // switch arrives derived from the whole options value, so it is memoized
-    // here: another option changing does not re-read the marks.
-    let mark_bound = Memo::new(move |_| mark_bound.get());
+    // Where substituted values sit, read only while marking is on. What the
+    // labels read of the options is memoized apart: another option changing
+    // does not re-read the marks.
+    let label_options = Memo::new(move |_| options.get().for_labels());
     let marks = Memo::new(move |_| {
-        mark_bound
+        label_options
             .get()
+            .mark_bound
             .then(|| tracker.get().map(|t| Marks::new(&t)))
             .flatten()
     });
@@ -272,7 +267,7 @@ pub fn PromiseGraphView(
         tracker
             .get()
             .map(|t| {
-                let folded = fold(&full_graph.get(), &t, fold_options.get());
+                let folded = fold(&full_graph.get(), &t, options.get(), &groups.get());
                 match marks.get() {
                     Some(marks) => mark(folded, &marks),
                     None => folded,
@@ -374,20 +369,19 @@ pub fn PromiseGraphView(
     let sim_for_file = sim_label.clone();
     let frame_title = Signal::derive(move || format!("Overview - Simulation {}", sim_for_title));
     let frame_subtitle = Signal::derive(move || {
-        let opts = fold_options.get();
-        let marking = mark_bound.get();
+        let opts = options.get();
         let mut rules: Vec<&str> = vec![];
         if opts.collectives {
             rules.push("SuperAgents folded");
         }
-        if opts.own_inside {
+        if opts.fold_self {
             rules.push("self promises inside");
         }
         if opts.bundle {
             rules.push("bundled");
         }
         // Said only when on, so an export without it reads as it always has.
-        if fold_alternatives.get() {
+        if opts.fold_alternatives {
             rules.push("unneeded alternatives folded");
         }
         let folded = if rules.is_empty() {
@@ -398,7 +392,7 @@ pub fn PromiseGraphView(
         format!(
             "{}{} - generated {}",
             folded,
-            if marking { ", bound values marked" } else { "" },
+            if opts.mark_bound { ", bound values marked" } else { "" },
             generated_at()
         )
     });

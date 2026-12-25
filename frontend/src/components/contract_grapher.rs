@@ -2,7 +2,7 @@ use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 use promise_tracker::components::Item;
 use promise_tracker::contract;
-use promise_tracker::fold::{FoldOptions, GroupSpec};
+use promise_tracker::fold::GroupSpec;
 use promise_tracker::Tracker;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ use super::blocked_strip::BlockedStrip;
 use super::contract_graph::ContractGraph;
 use super::contract_text::ContractText;
 use super::cycle_banner::CycleBanner;
-use super::display_options::{DisplayOptions, ViewOptions};
+use super::display_options::{DisplayOptions, ViewOptions, STARTING_OPTIONS};
 use super::inventory_view::{InventoryState, InventoryView};
 use super::promise_graph_view::PromiseGraphView;
 use super::simulation_controls::SimulationControls;
@@ -62,17 +62,6 @@ fn build_tracker_from_contracts(
     tracker
 }
 
-/// The overview's folding rules, read off the display options. Scratch groups
-/// are the reader's drawing, not an option, and ride along.
-fn overview_fold(o: ViewOptions, groups: Vec<GroupSpec>) -> FoldOptions {
-    FoldOptions {
-        collectives: o.collectives,
-        bundle: o.bundle,
-        own_inside: o.fold_self,
-        groups,
-    }
-}
-
 /// Main visualization container with tabs for overview and detailed view.
 #[component]
 pub fn ContractGrapher(
@@ -97,7 +86,7 @@ pub fn ContractGrapher(
     // Read these only inside the child components: reading one in the per-sim
     // closures below would rebuild every panel on a toggle, resetting each
     // one's inner tab and tearing down its graph.
-    let (view_options, set_view_options) = signal(ViewOptions::default());
+    let (view_options, set_view_options) = signal(STARTING_OPTIONS);
     let view_options_signal: Signal<ViewOptions> = view_options.into();
 
     // The SuperAgent switch changes how the trackers are built, so it is
@@ -110,8 +99,6 @@ pub fn ContractGrapher(
     let (groups, set_groups) = signal::<Vec<GroupSpec>>(load(held, GROUPS, vec![]));
     Effect::new(move |_| groups.with(|g| save(held, GROUPS, g)));
     let on_groups_change = Callback::new(move |next: Vec<GroupSpec>| set_groups.set(next));
-
-    let effective_fold = Signal::derive(move || overview_fold(view_options.get(), groups.get()));
 
     // A SuperAgent card made from an overview selection. Members are checked
     // against what that simulation declares, since that is what drew them;
@@ -470,9 +457,7 @@ pub fn ContractGrapher(
                                                 tracker=tracker_signal
                                                 blocked=blocked
                                                 sim_id=sim_id
-                                                fold_options=effective_fold
-                                                fold_alternatives=Signal::derive(move || view_options.get().fold_alternatives)
-                                                mark_bound=Signal::derive(move || view_options.get().mark_bound)
+                                                options=view_options_signal
                                                 groups=groups
                                                 on_groups_change=on_groups_change
                                                 sim_label=sim_for_graph.clone()
@@ -733,8 +718,8 @@ mod tests {
             members: vec!["ann".to_string()],
             folded: false,
         }];
-        let raw = promise_graph_with(&t, o.fold_alternatives);
-        let mut graph = fold(&raw, &t, overview_fold(o, groups));
+        let raw = promise_graph_with(&t, o);
+        let mut graph = fold(&raw, &t, o, &groups);
         if o.mark_bound {
             graph = mark(graph, &Marks::new(&t));
         }

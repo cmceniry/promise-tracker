@@ -11,8 +11,8 @@
 use leptos::ev;
 use leptos::prelude::*;
 use promise_tracker::query::{
-    self, AgentProvides, BehaviorUse, CauseKind, ConditionStatus, ConsumerKind, QueryOptions,
-    UnsatisfiedRow, UnusedBehavior,
+    self, AgentProvides, BehaviorUse, CauseKind, ConditionStatus, ConsumerKind, UnsatisfiedRow,
+    UnusedBehavior,
 };
 use promise_tracker::marks::Marks;
 use promise_tracker::Tracker;
@@ -168,7 +168,8 @@ enum Subject {
 struct Panel {
     state: InventoryState,
     tracker: Signal<Option<Tracker>>,
-    qopts: Memo<QueryOptions>,
+    /// The display options, as far as the lists read them.
+    qopts: Memo<ViewOptions>,
     /// Where substituted values sit in every behavior name, while "Mark:
     /// Bound values" is on; None while it is off. Only ever read to choose
     /// what a name is shown as, never what it is.
@@ -202,16 +203,6 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", n, if n == 1 { one } else { many })
 }
 
-/// The options that shape the lists: only Self, Bundle and Unneeded
-/// alternatives do. SuperAgent folding is already in the tracker.
-fn query_options(o: ViewOptions) -> QueryOptions {
-    QueryOptions {
-        fold_self: o.fold_self,
-        bundle: o.bundle,
-        fold_alternatives: o.fold_alternatives,
-    }
-}
-
 /// InventoryView component - one simulation's inventory, under the four
 /// inner tabs.
 #[component]
@@ -225,9 +216,10 @@ pub fn InventoryView(
     /// Opens the Trace tab on a want, as (agent, behavior)
     on_trace: Callback<(String, String)>,
 ) -> impl IntoView {
-    // Memoized so the SuperAgents switch alone recomputes nothing until the
-    // tracker is rebuilt.
-    let qopts = Memo::new(move |_| query_options(options.get()));
+    // Memoized with only what the lists read, so that Bound values alone
+    // recomputes nothing, and the SuperAgents switch, which the tracker has
+    // already applied, nothing until the tracker is rebuilt.
+    let qopts = Memo::new(move |_| options.get().for_lists());
 
     let agent_names = Memo::new(move |_| {
         tracker.with(|t| {
@@ -286,10 +278,11 @@ pub fn InventoryView(
 
     // Read only while marking is on, and once per tracker: the switch is a
     // memo of its own so that Bundle and Self promises do not re-read them.
-    let mark_bound = Memo::new(move |_| options.get().mark_bound);
+    let label_options = Memo::new(move |_| options.get().for_labels());
     let marks = Memo::new(move |_| {
-        mark_bound
+        label_options
             .get()
+            .mark_bound
             .then(|| tracker.with(|t| t.as_ref().map(Marks::new)))
             .flatten()
     });
@@ -1237,7 +1230,7 @@ mod tests {
     /// The four tabs' lists, a line per row, for every agent and behavior.
     fn lists(o: ViewOptions) -> String {
         let t = tracker(o);
-        let q = query_options(o);
+        let q = o.for_lists();
         let marks = o.mark_bound.then(|| Marks::new(&t));
         let promised = |agents: &[String], name: &str| match &marks {
             Some(m) => m.made_by(agents, name, name),

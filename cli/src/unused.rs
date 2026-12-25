@@ -1,48 +1,28 @@
 use clap::Parser;
 use promise_tracker::marks::Marks;
-use promise_tracker::query::{self, QueryOptions, UnusedBehavior};
+use promise_tracker::query::{self, UnusedBehavior};
 
 #[derive(Parser)]
+#[command(
+    after_help = "--fold-self and --fold-alternatives change nothing here: a promise its own \
+                  agent uses is not unused, and an unused one is nobody's alternative."
+)]
 pub struct Parameters {
     /// The file(s) and dir(s) to check
     #[clap(short, long = "file")]
     files: Vec<String>,
 
-    /// Show SuperAgent members as agents of their own
-    #[clap(long)]
-    unfold: bool,
-
-    /// Collapse providers that differ only by agent
-    #[clap(long)]
-    bundle: bool,
-
-    /// Wrap values a variable was replaced with in `<>`, as the agents
-    /// making each promise wrote it
-    #[clap(long)]
-    mark_bound: bool,
+    #[clap(flatten)]
+    display: cli::DisplayFlags,
 }
 
 pub fn command(parameters: &Parameters) {
-    let tracker = cli::load_tracker(&parameters.files, parameters.unfold);
+    let tracker = cli::load_tracker(&parameters.files, parameters.display.unfold);
+    let options = parameters.display.options();
     // Display only: the rows keep the plain names.
-    let marks = parameters.mark_bound.then(|| Marks::new(&tracker));
-    for line in lines(
-        &query::unused(&tracker, options(parameters)),
-        marks.as_ref(),
-    ) {
+    let marks = options.mark_bound.then(|| Marks::new(&tracker));
+    for line in lines(&query::unused(&tracker, options), marks.as_ref()) {
         println!("{}", line);
-    }
-}
-
-/// The flags that shape the list.
-fn options(parameters: &Parameters) -> QueryOptions {
-    // Self folding never changes this list: a self-promise is used by its
-    // own provider, and folded away rather than unused.
-    QueryOptions {
-        fold_self: false,
-        bundle: parameters.bundle,
-        // An unused promise is nobody's alternative: nothing asks for it.
-        fold_alternatives: false,
     }
 }
 
@@ -95,12 +75,10 @@ mod tests {
     fn printed(flags: &[&str]) -> Vec<String> {
         let args = ["unused", "-f", crate::DISPLAY_OPTIONS].into_iter();
         let parameters = Parameters::parse_from(args.chain(flags.iter().copied()));
-        let tracker = cli::load_tracker(&parameters.files, parameters.unfold);
-        let marks = parameters.mark_bound.then(|| Marks::new(&tracker));
-        lines(
-            &query::unused(&tracker, options(&parameters)),
-            marks.as_ref(),
-        )
+        let tracker = cli::load_tracker(&parameters.files, parameters.display.unfold);
+        let options = parameters.display.options();
+        let marks = options.mark_bound.then(|| Marks::new(&tracker));
+        lines(&query::unused(&tracker, options), marks.as_ref())
     }
 
     #[test]
@@ -130,5 +108,19 @@ mod tests {
             status\n\
             \x20 db, mirror (\u{d7}2)"
         );
+    }
+
+    #[test]
+    fn the_other_folds_change_nothing() {
+        for flags in [&[][..], &["--bundle"], &["--unfold", "--mark-bound"]] {
+            for folds in [
+                &["--fold-self"][..],
+                &["--fold-alternatives"],
+                &["--fold-self", "--fold-alternatives"],
+            ] {
+                let folded = printed(&[folds, flags].concat());
+                assert_eq!(folded, printed(flags), "{:?} {:?}", folds, flags);
+            }
+        }
     }
 }

@@ -1,5 +1,6 @@
 use clap::Parser;
-use promise_tracker::query::{self, Cause, CauseKind, QueryOptions};
+use promise_tracker::display::ViewOptions;
+use promise_tracker::query::{self, Cause, CauseKind};
 use promise_tracker::resolve::Resolution;
 use promise_tracker::{HoldsForAny, Tracker};
 use std::collections::BTreeMap;
@@ -38,12 +39,11 @@ pub struct Parameters {
 pub fn command(parameters: &Parameters) {
     let tracker = cli::load_tracker(&parameters.files, parameters.unfold);
     if parameters.summary || parameters.bundle {
-        let options = QueryOptions {
-            fold_self: false,
+        // The summary lists only wants nobody keeps, each by its leaf causes:
+        // there is no kept behavior in it to fold around.
+        let options = ViewOptions {
             bundle: parameters.bundle,
-            // The summary lists only wants nobody keeps, each by its leaf
-            // causes: there is no kept behavior in it to fold around.
-            fold_alternatives: false,
+            ..ViewOptions::PLAIN
         };
         for row in query::unsatisfied(&tracker, options) {
             println!(
@@ -248,7 +248,7 @@ mod tests {
                 .with_provides(vec![bc("{{x}}", &["{{x}}x", "{{x}}y"])])
                 .with_wants(vec![Behavior::build("a")]),
         );
-        let rows = query::unsatisfied(&t, QueryOptions::default());
+        let rows = query::unsatisfied(&t, ViewOptions::PLAIN);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].causes[0].kind, CauseKind::WorkLimit);
         assert_eq!(
@@ -420,7 +420,11 @@ wants:
         let tracker = cli::load_tracker(&vec![dir.to_str().unwrap().to_string()], false);
         std::fs::remove_dir_all(&dir).unwrap();
         let plain = promise_graph(&tracker);
-        let folded = promise_graph_with(&tracker, true);
+        let alternatives = ViewOptions {
+            fold_alternatives: true,
+            ..ViewOptions::PLAIN
+        };
+        let folded = promise_graph_with(&tracker, alternatives);
         let ids = |g: &promise_tracker::promise_graph::PromiseGraphData| -> Vec<String> {
             g.nodes.iter().map(|n| n.id.clone()).collect()
         };

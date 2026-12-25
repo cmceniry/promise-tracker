@@ -1,5 +1,5 @@
 use leptos::prelude::*;
-use promise_tracker::diagram::{diagram_with, DiagramOptions};
+use promise_tracker::diagram::diagram_with;
 use promise_tracker::Tracker;
 use wasm_bindgen::prelude::*;
 
@@ -169,16 +169,7 @@ fn want_diagram(pt: &Tracker, component: &str, behavior: &str, o: ViewOptions) -
     if o.fold_alternatives {
         resolution = resolution.without_unneeded_alternatives();
     }
-    diagram_with(
-        component,
-        behavior,
-        &resolution,
-        DiagramOptions {
-            show_self_promises: !o.fold_self,
-            bundle: o.bundle,
-            mark_bound: o.mark_bound,
-        },
-    )
+    diagram_with(component, behavior, &resolution, o)
 }
 
 /// Sequence diagram component showing promise resolution flow.

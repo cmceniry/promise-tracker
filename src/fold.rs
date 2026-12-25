@@ -12,6 +12,7 @@
 //! is not kept still counts against its node, and a bundle with a broken
 //! promise inside is drawn broken.
 
+use crate::display::ViewOptions;
 use crate::marks::Marks;
 use crate::promise_graph::{PromiseGraphData, PromiseKind, PromiseNodeKind, UnsatisfiedWant};
 use crate::Tracker;
@@ -35,34 +36,6 @@ impl GroupSpec {
     /// draws in.
     pub fn node_id(&self) -> String {
         format!("group:{}", self.name)
-    }
-}
-
-/// Which rules to apply.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoldOptions {
-    /// Mark a collective's node as one and count its members. Whether a
-    /// collective is folded at all is the tracker's choice
-    /// ([`Tracker::set_fold_collectives`]); this only labels what it folded.
-    pub collectives: bool,
-    /// One line per ordered pair of agents, labelled with the count.
-    pub bundle: bool,
-    /// Promises an agent makes to itself stay inside the node as a count.
-    pub own_inside: bool,
-    /// Groups the reader drew. A folded one becomes a node before the other
-    /// rules run, so its lines bundle like any other node's.
-    #[serde(default)]
-    pub groups: Vec<GroupSpec>,
-}
-
-impl Default for FoldOptions {
-    fn default() -> Self {
-        FoldOptions {
-            collectives: true,
-            bundle: true,
-            own_inside: true,
-            groups: vec![],
-        }
     }
 }
 
@@ -163,8 +136,23 @@ fn edge_label(promises: &[FoldedPromise], unsatisfied: usize) -> String {
 /// Apply the rules to a raw promise graph.
 ///
 /// The tracker is only consulted for which nodes are collectives and who
-/// their members are.
-pub fn fold(graph: &PromiseGraphData, tracker: &Tracker, options: FoldOptions) -> FoldedGraph {
+/// their members are. Of `options` this reads:
+///
+/// - `collectives`: a collective's node is marked as one and its members are
+///   counted. Whether a collective is folded at all is the tracker's choice
+///   ([`Tracker::set_fold_collectives`]); this only labels what it folded.
+/// - `fold_self`: promises an agent makes to itself stay inside the node as
+///   a count.
+/// - `bundle`: one line per ordered pair of agents, labelled with the count.
+///
+/// `groups` are the ones the reader drew. A folded one becomes a node before
+/// the other rules run, so its lines bundle like any other node's.
+pub fn fold(
+    graph: &PromiseGraphData,
+    tracker: &Tracker,
+    options: ViewOptions,
+    groups: &[GroupSpec],
+) -> FoldedGraph {
     if graph.is_empty() {
         return FoldedGraph::default();
     }
@@ -210,7 +198,7 @@ pub fn fold(graph: &PromiseGraphData, tracker: &Tracker, options: FoldOptions) -
     // one node and reroutes their lines; an open group only marks them.
     // Edge endpoints are mapped through `alias` from here on.
     let mut alias: HashMap<String, String> = HashMap::new();
-    for spec in &options.groups {
+    for spec in groups {
         let present: Vec<String> = spec
             .members
             .iter()
@@ -275,7 +263,7 @@ pub fn fold(graph: &PromiseGraphData, tracker: &Tracker, options: FoldOptions) -
             if !e.satisfied {
                 nodes[s].own_unsatisfied += 1;
             }
-            if options.own_inside {
+            if options.fold_self {
                 stats.own_folded += 1;
                 continue;
             }
@@ -373,6 +361,13 @@ mod tests {
     use crate::components::{Agent, Behavior, SuperAgent};
     use crate::promise_graph::promise_graph;
 
+    /// Every rule on.
+    const FOLDED: ViewOptions = ViewOptions {
+        bundle: true,
+        fold_self: true,
+        ..ViewOptions::PLAIN
+    };
+
     fn node<'a>(g: &'a FoldedGraph, id: &str) -> &'a FoldedNode {
         g.nodes
             .iter()
@@ -409,7 +404,7 @@ mod tests {
     #[test]
     fn empty_graph() {
         let t = Tracker::new();
-        let g = fold(&promise_graph(&t), &t, FoldOptions::default());
+        let g = fold(&promise_graph(&t), &t, FOLDED, &[]);
         assert!(g.is_empty());
     }
 
@@ -420,12 +415,11 @@ mod tests {
         let g = fold(
             &raw,
             &t,
-            FoldOptions {
+            ViewOptions {
                 collectives: false,
-                bundle: false,
-                own_inside: false,
-                groups: vec![],
+                ..ViewOptions::PLAIN
             },
+            &[],
         );
         assert_eq!(g.edges.len(), raw.edges.len());
         assert!(g.edges.iter().all(|e| e.count() == 1));
@@ -441,10 +435,11 @@ mod tests {
         let g = fold(
             &promise_graph(&t),
             &t,
-            FoldOptions {
+            ViewOptions {
                 bundle: false,
-                ..FoldOptions::default()
+                ..FOLDED
             },
+            &[],
         );
         assert!(g.edges.iter().all(|e| e.source != e.target));
         assert_eq!(g.stats.own_folded, 1);
@@ -458,7 +453,7 @@ mod tests {
     #[test]
     fn bundling_makes_one_line_per_pair() {
         let t = sample();
-        let g = fold(&promise_graph(&t), &t, FoldOptions::default());
+        let g = fold(&promise_graph(&t), &t, FOLDED, &[]);
         let e = edge(&g, "c4", "p");
         assert_eq!(e.count(), 2);
         assert_eq!(e.label, "\u{00d7}2");
@@ -478,7 +473,7 @@ mod tests {
         );
         let raw = promise_graph(&t);
 
-        let g = fold(&raw, &t, FoldOptions::default());
+        let g = fold(&raw, &t, FOLDED, &[]);
         let e = edge(&g, "c", "p");
         assert_eq!(e.unsatisfied, 1);
         assert_eq!(e.label, "\u{00d7}2 (1\u{2717})");
@@ -495,14 +490,7 @@ mod tests {
             members: vec!["c1".into(), "c4".into(), "nobody".into()],
             folded: true,
         };
-        let g = fold(
-            &promise_graph(&t),
-            &t,
-            FoldOptions {
-                groups: vec![group],
-                ..FoldOptions::default()
-            },
-        );
+        let g = fold(&promise_graph(&t), &t, FOLDED, &[group]);
         assert!(g.nodes.iter().all(|n| n.id != "c1" && n.id != "c4"));
         let pair = node(&g, "group:pair");
         assert_eq!(pair.kind, FoldedNodeKind::Group);
@@ -521,14 +509,7 @@ mod tests {
             members: vec!["p".into(), "c5".into()],
             folded: true,
         };
-        let g = fold(
-            &promise_graph(&t),
-            &t,
-            FoldOptions {
-                groups: vec![group],
-                ..FoldOptions::default()
-            },
-        );
+        let g = fold(&promise_graph(&t), &t, FOLDED, &[group]);
         let node_g = node(&g, "group:providers");
         assert_eq!(node_g.kind, FoldedNodeKind::Group);
         // p's self promise plus c5 -> p are now inside the group.
@@ -547,15 +528,8 @@ mod tests {
             folded: false,
         };
         let raw = promise_graph(&t);
-        let plain = fold(&raw, &t, FoldOptions::default());
-        let g = fold(
-            &raw,
-            &t,
-            FoldOptions {
-                groups: vec![group],
-                ..FoldOptions::default()
-            },
-        );
+        let plain = fold(&raw, &t, FOLDED, &[]);
+        let g = fold(&raw, &t, FOLDED, &[group]);
         assert_eq!(g.edges, plain.edges);
         assert_eq!(node(&g, "c1").group.as_deref(), Some("group:pair"));
         assert_eq!(node(&g, "c4").group.as_deref(), Some("group:pair"));
@@ -575,7 +549,7 @@ mod tests {
         t.add_agent(Agent::build("m2").with_provides(vec![Behavior::build("b2")]));
         t.add_agent(Agent::build("c").with_wants(vec![Behavior::build("b1")]));
 
-        let g = fold(&promise_graph(&t), &t, FoldOptions::default());
+        let g = fold(&promise_graph(&t), &t, FOLDED, &[]);
         let team = node(&g, "team");
         assert_eq!(team.kind, FoldedNodeKind::Collective);
         assert_eq!(team.members, vec!["m1".to_string(), "m2".to_string()]);
@@ -583,10 +557,11 @@ mod tests {
         let g = fold(
             &promise_graph(&t),
             &t,
-            FoldOptions {
+            ViewOptions {
                 collectives: false,
-                ..FoldOptions::default()
+                ..FOLDED
             },
+            &[],
         );
         assert_eq!(node(&g, "team").kind, FoldedNodeKind::Agent);
         assert!(node(&g, "team").members.is_empty());
@@ -594,7 +569,7 @@ mod tests {
         // Unfolded by the tracker, the members are nodes of their own and
         // there is no collective to mark.
         t.set_fold_collectives(false);
-        let g = fold(&promise_graph(&t), &t, FoldOptions::default());
+        let g = fold(&promise_graph(&t), &t, FOLDED, &[]);
         assert!(g.nodes.iter().all(|n| n.id != "team"));
         assert_eq!(node(&g, "m1").kind, FoldedNodeKind::Agent);
         assert_eq!(edge(&g, "c", "m1").count(), 1);
@@ -603,7 +578,7 @@ mod tests {
     #[test]
     fn an_agent_is_not_marked_as_a_template_of_its_name() {
         let drawn = |t: &Tracker| {
-            let g = fold(&promise_graph(t), t, FoldOptions::default());
+            let g = fold(&promise_graph(t), t, FOLDED, &[]);
             let x = node(&g, "x");
             (x.kind, x.members.clone())
         };
@@ -630,12 +605,7 @@ mod tests {
         use crate::promise_graph::promise_graph;
         let tracker = crate::marks::tracker(crate::marks::IAM);
         let marks = Marks::new(&tracker);
-        let options = FoldOptions {
-            bundle: false,
-            own_inside: false,
-            ..FoldOptions::default()
-        };
-        let plain = fold(&promise_graph(&tracker), &tracker, options.clone());
+        let plain = fold(&promise_graph(&tracker), &tracker, ViewOptions::PLAIN, &[]);
         let marked = mark(plain.clone(), &marks);
 
         let labels = |g: &FoldedGraph| -> Vec<(String, String, String)> {
@@ -707,7 +677,7 @@ mod tests {
         ]));
         let marks = Marks::new(&tracker);
         let graph = mark(
-            fold(&promise_graph(&tracker), &tracker, FoldOptions::default()),
+            fold(&promise_graph(&tracker), &tracker, FOLDED, &[]),
             &marks,
         );
 
@@ -738,7 +708,7 @@ mod tests {
         let mut tracker = Tracker::new();
         tracker.add_agent(Agent::build("a1").with_wants(vec![Behavior::build("b1")]));
         tracker.add_agent(Agent::build("a2").with_provides(vec![Behavior::build("b1")]));
-        let graph = fold(&promise_graph(&tracker), &tracker, FoldOptions::default());
+        let graph = fold(&promise_graph(&tracker), &tracker, FOLDED, &[]);
         assert_eq!(mark(graph.clone(), &Marks::new(&tracker)), graph);
         assert!(!serde_json::to_string(&graph)
             .unwrap()
@@ -750,12 +720,13 @@ mod tests {
     fn own_promises_fold_with_alternatives_and_with_bundle() {
         let t = crate::test_contracts::load(crate::test_contracts::DISPLAY_OPTIONS);
         let shown = |fold_alternatives: bool, bundle: bool| -> String {
-            let options = FoldOptions {
+            let options = ViewOptions {
+                fold_alternatives,
                 bundle,
-                ..FoldOptions::default()
+                ..FOLDED
             };
-            let raw = crate::promise_graph::promise_graph_with(&t, fold_alternatives);
-            let g = fold(&raw, &t, options);
+            let raw = crate::promise_graph::promise_graph_with(&t, options);
+            let g = fold(&raw, &t, options, &[]);
             let nodes = g.nodes.iter().map(|n| format!("{} +{} own", n.id, n.own));
             let edges = g
                 .edges

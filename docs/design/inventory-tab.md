@@ -120,7 +120,7 @@ With Self on, self-promises disappear entirely:
   away, not unused.
 
 The other views' rule is another one: an offer from the agent that needs it.
-`display.md` keeps both under the one switch, and names this one
+`display.md` keeps both under the one switch; this one is
 `kept_only_for_itself` in the code.
 
 ### Unneeded alternatives (`fold_alternatives`)

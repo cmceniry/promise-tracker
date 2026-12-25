@@ -16,13 +16,19 @@
 
 use crate::components::{Agent, Behavior, Item, SuperAgent};
 use crate::contract::{self, SetProblem};
+use crate::display::ViewOptions;
 use crate::promise_graph::promise_graph_with;
-use crate::query::{self, QueryOptions};
+use crate::query;
 use crate::trace::trail_with;
 use crate::Tracker;
 use std::fmt::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+const ALTERNATIVES: ViewOptions = ViewOptions {
+    fold_alternatives: true,
+    ..ViewOptions::PLAIN
+};
 
 const CONTRACTS: u64 = 1000;
 const SLOW: Duration = Duration::from_millis(1000);
@@ -168,9 +174,9 @@ fn resolve(items: Vec<Item>) {
     let kept = t.resolved().kept_not_in_full().len();
     t.problems();
     at("unsatisfied");
-    let unsatisfied = query::unsatisfied(&t, QueryOptions::default()).len();
+    let unsatisfied = query::unsatisfied(&t, ViewOptions::PLAIN).len();
     at("graph");
-    promise_graph_with(&t, true);
+    promise_graph_with(&t, ALTERNATIVES);
     at("done");
     eprintln!(
         "           {loops} loops, {wants} wants, {unsatisfied} unsatisfied, \
@@ -210,15 +216,15 @@ fn an_answer_of_any_size_is_resolved_and_read_once_per_goal() {
     assert!(t.problems().is_empty());
     // The want, two goals for each step after the first, and the last.
     let promises = 1 + 2 * 59 + 1;
-    for fold in [false, true] {
-        let graph = promise_graph_with(&t, fold);
+    for options in [ViewOptions::PLAIN, ALTERNATIVES] {
+        let graph = promise_graph_with(&t, options);
         assert_eq!(graph.edges.len(), promises);
-        assert_eq!(trail_with(&t, "w", "a0", fold).promise_count(), promises);
+        assert_eq!(trail_with(&t, "w", "a0", options).promise_count(), promises);
     }
 
     // Not kept: the one cause, by both ways into it.
     let t = ladder(60, "nobody");
-    let rows = query::unsatisfied(&t, QueryOptions::default());
+    let rows = query::unsatisfied(&t, ViewOptions::PLAIN);
     assert_eq!(rows.len(), 1);
     let causes: Vec<&str> = rows[0].causes.iter().map(|c| c.behavior.as_str()).collect();
     assert_eq!(causes, ["nobody", "nobody"]);

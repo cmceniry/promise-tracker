@@ -2,6 +2,7 @@ mod assembly;
 pub mod components;
 pub mod contract;
 pub mod diagram;
+pub mod display;
 pub mod fold;
 pub mod marks;
 pub mod promise_graph;
@@ -1082,7 +1083,7 @@ provides:
             t.set_fold_collectives(fold);
             assert!(!t.resolved().goal("b1").is_satisfied());
             assert_eq!(t.resolved().loops(), [["c", "d"]]);
-            let rows = query::unsatisfied(&t, query::QueryOptions::default());
+            let rows = query::unsatisfied(&t, crate::display::ViewOptions::PLAIN);
             assert_eq!(rows.len(), 1);
             let kinds = rows[0].causes.iter().map(|c| c.kind.clone());
             assert_eq!(kinds.collect::<Vec<_>>(), [query::CauseKind::Cycle]);
@@ -2742,7 +2743,7 @@ provides:
             assert!(!r.is_satisfied());
             assert!(r.is_cut_short());
             assert_eq!(r.get_unsatisfying_offers().len(), MAX_CONDITION_READINGS);
-            let causes = crate::query::unsatisfied(&t, crate::query::QueryOptions::default());
+            let causes = crate::query::unsatisfied(&t, crate::display::ViewOptions::PLAIN);
             // said first, before the causes as far as resolution went
             assert_eq!(
                 causes[0].causes[0],
@@ -2771,7 +2772,7 @@ provides:
         let row = &r.get_unsatisfying_offers()[0].get_resolved_conditions()[0];
         assert_eq!(row.get_behavior_name(), "{{x}} is go");
         assert!(row.is_cut_short());
-        let rows = crate::query::unsatisfied(&t, crate::query::QueryOptions::default());
+        let rows = crate::query::unsatisfied(&t, crate::display::ViewOptions::PLAIN);
         assert_eq!(rows[0].causes[0].kind, crate::query::CauseKind::CutShort);
     }
 
@@ -2860,7 +2861,7 @@ provides:
         let r = t.resolved().goal("go");
         assert!(!r.is_satisfied());
         assert!(!r.is_cut_short());
-        let causes = &crate::query::unsatisfied(&t, crate::query::QueryOptions::default())[0].causes;
+        let causes = &crate::query::unsatisfied(&t, crate::display::ViewOptions::PLAIN)[0].causes;
         assert!(causes.iter().all(|c| c.kind != crate::query::CauseKind::CutShort));
         assert!(causes.iter().any(|c| c.behavior == "missing thing"));
         // Without it, the one reading that could keep `go` was never tried.
@@ -2885,7 +2886,7 @@ provides:
     #[test]
     fn test_offers_shown_over_the_cap_cover_every_reading_in_any_order() {
         let summary = |t: &Tracker| -> Vec<String> {
-            let rows = crate::query::unsatisfied(t, crate::query::QueryOptions::default());
+            let rows = crate::query::unsatisfied(t, crate::display::ViewOptions::PLAIN);
             rows[0].causes.iter().map(|c| c.behavior.clone()).collect()
         };
         let (xy, yx) = (combos(true), combos(false));
@@ -2899,7 +2900,7 @@ provides:
         assert_eq!(causes, summary(&yx));
         // and the provides listing reads the same, condition by condition
         let held = |t: &Tracker| -> BTreeSet<(String, bool)> {
-            crate::query::agent_provides(t, "A", crate::query::QueryOptions::default())
+            crate::query::agent_provides(t, "A", crate::display::ViewOptions::PLAIN)
                 .unwrap()
                 .provides[0]
                 .conditions
@@ -3022,7 +3023,7 @@ provides:
     fn test_offers_shown_cover_every_reading_whatever_the_sizes() {
         for sizes in [vec![12, 18], vec![20, 30], vec![8, 8, 8], vec![1, 256, 2], vec![12, 18, 24]] {
             let causes = |t: &Tracker| -> Vec<String> {
-                crate::query::unsatisfied(t, crate::query::QueryOptions::default())[0]
+                crate::query::unsatisfied(t, crate::display::ViewOptions::PLAIN)[0]
                     .causes
                     .iter()
                     .map(|c| c.behavior.clone())
@@ -3665,7 +3666,7 @@ bindings:
         let b1 = wants.iter().find(|w| w.want() == "b1").unwrap();
         assert!(!b1.resolution().is_over_work_limit());
 
-        let rows = crate::query::unsatisfied(&t, crate::query::QueryOptions::default());
+        let rows = crate::query::unsatisfied(&t, crate::display::ViewOptions::PLAIN);
         let row = rows.iter().find(|r| r.behavior == "c on").unwrap();
         assert_eq!(
             row.causes[0],
@@ -3706,7 +3707,7 @@ bindings:
         let b2 = wants.iter().find(|w| w.want() == "b2").unwrap();
         assert!(!b2.resolution().is_over_work_limit());
 
-        let rows = crate::query::unsatisfied(&t, crate::query::QueryOptions::default());
+        let rows = crate::query::unsatisfied(&t, crate::display::ViewOptions::PLAIN);
         let row = rows
             .iter()
             .find(|r| r.agents == ["i0_0"] && r.behavior == "x ready")
@@ -3761,7 +3762,7 @@ bindings:
             vec![crate::contract::SetProblem::OverWorkLimit("goal".into())]
         );
         assert!(t.unnamable_variables().is_empty());
-        let rows = crate::query::unsatisfied(&t, crate::query::QueryOptions::default());
+        let rows = crate::query::unsatisfied(&t, crate::display::ViewOptions::PLAIN);
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].causes,

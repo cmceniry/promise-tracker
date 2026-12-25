@@ -1,61 +1,37 @@
 use clap::Parser;
 use promise_tracker::marks::Marks;
-use promise_tracker::query::{self, AgentProvides, ConditionStatus, QueryOptions};
+use promise_tracker::query::{self, AgentProvides, ConditionStatus};
 use std::process;
 
 #[derive(Parser)]
+#[command(after_help = "--bundle changes nothing here: the list is one agent's.")]
 pub struct Parameters {
     /// The file(s) and dir(s) to check
     #[clap(short, long = "file")]
     files: Vec<String>,
 
-    /// Show SuperAgent members as agents of their own
-    #[clap(long)]
-    unfold: bool,
-
-    /// Leave out promises the agent makes only to itself
-    #[clap(long)]
-    fold_self: bool,
+    #[clap(flatten)]
+    display: cli::DisplayFlags,
 
     /// Show each conditional provide's conditions, held or broken
     #[clap(short, long)]
     conditions: bool,
-
-    /// Wrap values a variable was replaced with in `<>`: the agent's own
-    /// name where it wrote `{{!self}}`, an Instance binding, a value a
-    /// condition found for a variable its promise declares (`forSome`)
-    #[clap(long)]
-    mark_bound: bool,
-
-    /// Leave out the agent's promises that are not kept, where something
-    /// else keeps the same behavior; one nobody keeps is still listed
-    #[clap(long)]
-    fold_alternatives: bool,
 
     /// The agent name to show actions for
     agent: String,
 }
 
 pub fn command(parameters: &Parameters) {
-    let tracker = cli::load_tracker(&parameters.files, parameters.unfold);
-    let Some(provides) = query::agent_provides(&tracker, &parameters.agent, options(parameters))
-    else {
+    let tracker = cli::load_tracker(&parameters.files, parameters.display.unfold);
+    let options = parameters.display.options();
+    let Some(provides) = query::agent_provides(&tracker, &parameters.agent, options) else {
         println!("Agent {} not found", parameters.agent);
         process::exit(1);
     };
     // Display only: the rows keep the plain names.
-    let marks = parameters.mark_bound.then(|| Marks::new(&tracker));
+    let marks = options.mark_bound.then(|| Marks::new(&tracker));
     for line in lines(provides, marks.as_ref(), parameters.conditions) {
         println!("{}", line);
-    }
-}
-
-/// The flags that shape the list.
-fn options(parameters: &Parameters) -> QueryOptions {
-    QueryOptions {
-        fold_self: parameters.fold_self,
-        bundle: false,
-        fold_alternatives: parameters.fold_alternatives,
     }
 }
 
@@ -150,6 +126,7 @@ pub fn conditions(conditions: &[ConditionStatus]) -> String {
 mod tests {
     use super::*;
     use promise_tracker::contract::{self, ProblemKind};
+    use promise_tracker::display::ViewOptions;
     use promise_tracker::Tracker;
 
     fn tracker(yaml: &str) -> Tracker {
@@ -169,7 +146,7 @@ mod tests {
     }
 
     fn printed(t: &Tracker, agent: &str, mark: bool, with_conditions: bool) -> Vec<String> {
-        let provides = query::agent_provides(t, agent, QueryOptions::default()).unwrap();
+        let provides = query::agent_provides(t, agent, ViewOptions::PLAIN).unwrap();
         let marks = mark.then(|| Marks::new(t));
         lines(provides, marks.as_ref(), with_conditions)
     }
@@ -241,9 +218,10 @@ provides:
     fn with_flags(flags: &[&str]) -> Vec<String> {
         let args = ["provides", "-f", crate::DISPLAY_OPTIONS].into_iter();
         let parameters = Parameters::parse_from(args.chain(flags.iter().copied()));
-        let tracker = cli::load_tracker(&parameters.files, parameters.unfold);
-        let marks = parameters.mark_bound.then(|| Marks::new(&tracker));
-        let provides = query::agent_provides(&tracker, &parameters.agent, options(&parameters));
+        let tracker = cli::load_tracker(&parameters.files, parameters.display.unfold);
+        let options = parameters.display.options();
+        let marks = options.mark_bound.then(|| Marks::new(&tracker));
+        let provides = query::agent_provides(&tracker, &parameters.agent, options);
         lines(provides.unwrap(), marks.as_ref(), parameters.conditions)
     }
 
@@ -300,5 +278,18 @@ provides:
             web disk\n\
             {{name}} table\t(pattern)"
         );
+    }
+
+    #[test]
+    fn bundling_changes_nothing() {
+        for flags in [
+            &["-c", "mirror"][..],
+            &["web"],
+            &["--fold-self", "-c", "web"],
+            &["--unfold", "--mark-bound", "-c", "web"],
+        ] {
+            let bundled = with_flags(&[&["--bundle"], flags].concat());
+            assert_eq!(bundled, with_flags(flags), "{:?}", flags);
+        }
     }
 }

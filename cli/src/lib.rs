@@ -1,5 +1,6 @@
 use promise_tracker::components::Item;
 use promise_tracker::contract::{self, ProblemKind, Reading};
+use promise_tracker::display::ViewOptions;
 use promise_tracker::Tracker;
 use std::collections::HashSet;
 use std::io::Write;
@@ -212,6 +213,47 @@ fn load(files: &Vec<String>, unfold: bool, err: &mut impl Write) -> Result<Track
     Ok(tracker)
 }
 
+/// The display flags, the same ones for every command that takes them. A
+/// command says in its own help which of them change nothing there.
+#[derive(clap::Args)]
+pub struct DisplayFlags {
+    /// Show SuperAgent members as agents of their own
+    #[clap(long)]
+    pub unfold: bool,
+
+    /// Leave out promises an agent makes only to itself
+    #[clap(long)]
+    pub fold_self: bool,
+
+    /// Collapse rows that differ only by agent
+    #[clap(long)]
+    pub bundle: bool,
+
+    /// Leave out promises that are not kept, where something else keeps the
+    /// same behavior; one nobody keeps is still listed
+    #[clap(long)]
+    pub fold_alternatives: bool,
+
+    /// Wrap values a variable was replaced with in `<>`: the agent's own
+    /// name where it wrote `{{!self}}`, an Instance binding, a value a
+    /// condition found for a variable its promise declares (`forSome`)
+    #[clap(long)]
+    pub mark_bound: bool,
+}
+
+impl DisplayFlags {
+    /// What the flags ask for. Every switch comes from a flag.
+    pub fn options(&self) -> ViewOptions {
+        ViewOptions {
+            collectives: !self.unfold,
+            bundle: self.bundle,
+            fold_self: self.fold_self,
+            fold_alternatives: self.fold_alternatives,
+            mark_bound: self.mark_bound,
+        }
+    }
+}
+
 /// Several agents on one line, with a count when there is more than one.
 pub fn agent_list(agents: &[String]) -> String {
     if agents.len() > 1 {
@@ -248,6 +290,62 @@ mod tests {
         }
         .to_string();
         (problem.clone(), printed)
+    }
+
+    #[test]
+    fn each_display_flag_sets_its_own_switch() {
+        #[derive(clap::Parser)]
+        struct Parameters {
+            #[clap(flatten)]
+            display: DisplayFlags,
+        }
+        let options = |flags: &[&str]| {
+            let args = ["cli"].into_iter().chain(flags.iter().copied());
+            let parameters: Parameters = clap::Parser::parse_from(args);
+            parameters.display.options()
+        };
+        let plain = ViewOptions::PLAIN;
+        assert_eq!(options(&[]), plain);
+        let each = [
+            (
+                "--unfold",
+                ViewOptions {
+                    collectives: false,
+                    ..plain
+                },
+            ),
+            (
+                "--fold-self",
+                ViewOptions {
+                    fold_self: true,
+                    ..plain
+                },
+            ),
+            (
+                "--bundle",
+                ViewOptions {
+                    bundle: true,
+                    ..plain
+                },
+            ),
+            (
+                "--fold-alternatives",
+                ViewOptions {
+                    fold_alternatives: true,
+                    ..plain
+                },
+            ),
+            (
+                "--mark-bound",
+                ViewOptions {
+                    mark_bound: true,
+                    ..plain
+                },
+            ),
+        ];
+        for (flag, expected) in each {
+            assert_eq!(options(&[flag]), expected, "{}", flag);
+        }
     }
 
     #[test]

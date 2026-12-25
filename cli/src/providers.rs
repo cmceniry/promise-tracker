@@ -1,7 +1,7 @@
 use clap::Parser;
 use promise_tracker::marks::Marks;
 use promise_tracker::query::ConditionStatus;
-use promise_tracker::query::{self, BehaviorUse, ConsumerKind, QueryOptions};
+use promise_tracker::query::{self, BehaviorUse, ConsumerKind};
 use std::process;
 
 #[derive(Parser)]
@@ -10,53 +10,25 @@ pub struct Parameters {
     #[clap(short, long = "file")]
     files: Vec<String>,
 
-    /// Show SuperAgent members as agents of their own
-    #[clap(long)]
-    unfold: bool,
-
-    /// Leave out promises an agent makes only to itself
-    #[clap(long)]
-    fold_self: bool,
-
-    /// Collapse rows that differ only by agent
-    #[clap(long)]
-    bundle: bool,
-
-    /// Wrap values a variable was replaced with in `<>`, as each row's
-    /// agents have them
-    #[clap(long)]
-    mark_bound: bool,
-
-    /// Leave out providers whose promise is not kept, where another
-    /// provider keeps the behavior; one nobody keeps still shows them all
-    #[clap(long)]
-    fold_alternatives: bool,
+    #[clap(flatten)]
+    display: cli::DisplayFlags,
 
     /// The behavior to show providers and consumers for
     behavior: String,
 }
 
 pub fn command(parameters: &Parameters) {
-    let tracker = cli::load_tracker(&parameters.files, parameters.unfold);
+    let tracker = cli::load_tracker(&parameters.files, parameters.display.unfold);
     cli::require_concrete(&parameters.behavior);
-    let Some(found) = query::behavior_use(&tracker, &parameters.behavior, options(parameters))
-    else {
+    let options = parameters.display.options();
+    let Some(found) = query::behavior_use(&tracker, &parameters.behavior, options) else {
         println!("Behavior {} not found", parameters.behavior);
         process::exit(1);
     };
     // Display only: the rows keep the plain names.
-    let marks = parameters.mark_bound.then(|| Marks::new(&tracker));
+    let marks = options.mark_bound.then(|| Marks::new(&tracker));
     for line in lines(&found, marks.as_ref()) {
         println!("{}", line);
-    }
-}
-
-/// The flags that shape the lists.
-fn options(parameters: &Parameters) -> QueryOptions {
-    QueryOptions {
-        fold_self: parameters.fold_self,
-        bundle: parameters.bundle,
-        fold_alternatives: parameters.fold_alternatives,
     }
 }
 
@@ -121,9 +93,10 @@ mod tests {
     fn printed(flags: &[&str]) -> Vec<String> {
         let args = ["providers", "-f", crate::DISPLAY_OPTIONS].into_iter();
         let parameters = Parameters::parse_from(args.chain(flags.iter().copied()));
-        let tracker = cli::load_tracker(&parameters.files, parameters.unfold);
-        let marks = parameters.mark_bound.then(|| Marks::new(&tracker));
-        let found = query::behavior_use(&tracker, &parameters.behavior, options(&parameters));
+        let tracker = cli::load_tracker(&parameters.files, parameters.display.unfold);
+        let options = parameters.display.options();
+        let marks = options.mark_bound.then(|| Marks::new(&tracker));
+        let found = query::behavior_use(&tracker, &parameters.behavior, options);
         lines(&found.unwrap(), marks.as_ref())
     }
 

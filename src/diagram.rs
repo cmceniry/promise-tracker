@@ -4,6 +4,7 @@
 //! between components and behaviors.
 
 use crate::components::mark_spans_with;
+use crate::display::ViewOptions;
 use crate::resolve::{Offer, Resolution};
 
 /// Input data for generating a sequence diagram.
@@ -14,34 +15,6 @@ pub struct DiagramInput<'a> {
     /// ([`Resolution::kept_by`]), and the parts whoever needs it filled in
     /// ([`Resolution::get_bound`], only read when marking is on).
     pub resolution: &'a Resolution,
-}
-
-/// What to draw.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DiagramOptions {
-    /// When false, an offer whose provider is the requirer itself gets no
-    /// arrow. Its conditions are still drawn, so whatever the hidden provider
-    /// needs from *other* agents stays visible.
-    pub show_self_promises: bool,
-    /// When true, every promise from one participant to another becomes one
-    /// arrow, labelled with all of them; see [`bundle`].
-    pub bundle: bool,
-    /// When true, every value that took the place of a variable is wrapped
-    /// in `<>` on the arrow that names it. Display only.
-    pub mark_bound: bool,
-}
-
-impl Default for DiagramOptions {
-    /// Everything is drawn, one arrow per promise. Written out rather than
-    /// derived, since the derived `false` would be the opposite of the
-    /// long-standing behavior.
-    fn default() -> Self {
-        DiagramOptions {
-            show_self_promises: true,
-            bundle: false,
-            mark_bound: false,
-        }
-    }
 }
 
 /// The diagram as a tree, before it is written out as Mermaid.
@@ -75,7 +48,7 @@ struct Promise {
 /// Mermaid reads `<` and `>` in a message as markup, so the marks are written
 /// as its entity codes, which it draws as the characters themselves. Only the
 /// marks are: the name's own text goes out as it always has.
-fn marked(text: &str, spans: &[(usize, usize)], options: DiagramOptions) -> String {
+fn marked(text: &str, spans: &[(usize, usize)], options: ViewOptions) -> String {
     if options.mark_bound {
         mark_spans_with(text, spans, "#lt;", "#gt;")
     } else {
@@ -149,10 +122,10 @@ fn offer_steps(
     resolution: &Resolution,
     offer: &Offer,
     held: bool,
-    options: DiagramOptions,
+    options: ViewOptions,
 ) -> Vec<Step> {
     let agent_name = offer.get_agent_name();
-    let hidden = !options.show_self_promises && component == agent_name;
+    let hidden = options.fold_self && component == agent_name;
     // An offer answering a gathered row is drawn under the concrete behavior
     // it keeps.
     let behavior = resolution.kept_by(offer);
@@ -190,8 +163,8 @@ fn offer_steps(
 }
 
 /// Whether every offer in a group comes from the agent that needs it.
-fn only_self_offers(component: &str, offers: &[Offer], options: DiagramOptions) -> bool {
-    !options.show_self_promises
+fn only_self_offers(component: &str, offers: &[Offer], options: ViewOptions) -> bool {
+    options.fold_self
         && offers
             .iter()
             .all(|offer| offer.get_agent_name() == component)
@@ -208,7 +181,7 @@ fn group_step(
     resolution: &Resolution,
     offers: &[Offer],
     held: bool,
-    options: DiagramOptions,
+    options: ViewOptions,
 ) -> Step {
     let body: Vec<Step> = offers
         .iter()
@@ -223,7 +196,7 @@ fn group_step(
 }
 
 /// Recursively generate the steps for a resolution.
-fn generate_steps(input: DiagramInput, options: DiagramOptions) -> Vec<Step> {
+fn generate_steps(input: DiagramInput, options: ViewOptions) -> Vec<Step> {
     let DiagramInput {
         component,
         behavior,
@@ -361,17 +334,28 @@ fn bundle(steps: &mut Vec<Step>) {
 /// # Returns
 /// A string containing the complete Mermaid sequence diagram DSL.
 pub fn diagram(component: &str, behavior: &str, resolution: &Resolution) -> String {
-    diagram_with(component, behavior, resolution, DiagramOptions::default())
+    diagram_with(component, behavior, resolution, ViewOptions::PLAIN)
 }
 
 /// Generate a Mermaid sequence diagram DSL string, choosing what to draw.
 ///
-/// See [`diagram`] for the default rendering.
+/// See [`diagram`] for the default rendering. Of `options` this reads:
+///
+/// - `fold_self`: an offer whose provider is the requirer itself gets no
+///   arrow. Its conditions are still drawn, so whatever the hidden provider
+///   needs from *other* agents stays visible.
+/// - `bundle`: every promise from one participant to another becomes one
+///   arrow, labelled with all of them; see [`bundle`].
+/// - `mark_bound`: every value that took the place of a variable is wrapped
+///   in `<>` on the arrow that names it.
+///
+/// Folding unneeded alternatives is left to the caller, who does it on the
+/// resolution.
 pub fn diagram_with(
     component: &str,
     behavior: &str,
     resolution: &Resolution,
-    options: DiagramOptions,
+    options: ViewOptions,
 ) -> String {
     let mut steps = generate_steps(
         DiagramInput {
@@ -424,10 +408,10 @@ mod tests {
         }
     }
 
-    fn hide_self() -> DiagramOptions {
-        DiagramOptions {
-            show_self_promises: false,
-            ..DiagramOptions::default()
+    fn hide_self() -> ViewOptions {
+        ViewOptions {
+            fold_self: true,
+            ..ViewOptions::PLAIN
         }
     }
 
@@ -544,7 +528,7 @@ mod tests {
         );
         assert_eq!(
             diagram("c1", "b1", &resolution),
-            diagram_with("c1", "b1", &resolution, DiagramOptions::default())
+            diagram_with("c1", "b1", &resolution, ViewOptions::PLAIN)
         );
     }
 
@@ -665,10 +649,10 @@ mod tests {
         assert_no_empty_rect(&result);
     }
 
-    fn marked_options() -> DiagramOptions {
-        DiagramOptions {
+    fn marked_options() -> ViewOptions {
+        ViewOptions {
             mark_bound: true,
-            ..DiagramOptions::default()
+            ..ViewOptions::PLAIN
         }
     }
 
@@ -719,7 +703,7 @@ mod tests {
         let on = diagram_with("a1", "b1", &resolution, marked_options());
         assert!(on.contains("a2 -X a2: #lt;a2#gt; is nowhere"), "{}", on);
 
-        let both = DiagramOptions {
+        let both = ViewOptions {
             bundle: true,
             ..marked_options()
         };
@@ -737,10 +721,10 @@ mod tests {
         );
     }
 
-    fn bundled() -> DiagramOptions {
-        DiagramOptions {
+    fn bundled() -> ViewOptions {
+        ViewOptions {
             bundle: true,
-            ..DiagramOptions::default()
+            ..ViewOptions::PLAIN
         }
     }
 
@@ -876,10 +860,10 @@ mod tests {
         let tracker = crate::test_contracts::load(crate::test_contracts::DISPLAY_OPTIONS);
         let page = tracker.resolved().want("ann", "ann page");
         let shown = |resolution: &Resolution, bundle: bool| {
-            let options = DiagramOptions {
-                show_self_promises: false,
+            let options = ViewOptions {
+                fold_self: true,
                 bundle,
-                mark_bound: false,
+                ..ViewOptions::PLAIN
             };
             diagram_with("ann", "ann page", resolution, options)
         };

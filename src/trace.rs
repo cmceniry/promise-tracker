@@ -12,6 +12,7 @@
 //! on, and so on to the right.
 
 use crate::components::{mark_spans, merge_spans};
+use crate::display::ViewOptions;
 use crate::marks::Marks;
 use crate::resolve::{Gap, Offer, Resolution, Spans};
 use crate::Tracker;
@@ -499,7 +500,10 @@ impl Trail {
     /// [`Trail::labels_when`], marking unless `marks` is empty: the option
     /// is off, or the contract substitutes nothing anywhere.
     pub fn labels(&self, marks: &Marks) -> Vec<CardLabels> {
-        self.labels_when(!marks.is_empty())
+        self.labels_when(ViewOptions {
+            mark_bound: !marks.is_empty(),
+            ..ViewOptions::PLAIN
+        })
     }
 }
 
@@ -545,9 +549,9 @@ impl Trail {
     ///
     /// The marks are this trail's own: what resolution substituted on the
     /// way down from this want, and nothing another want or another promise
-    /// did with the same text. With `mark` false (the option off) every
-    /// label is the plain name; the trail needs nothing else to mark itself,
-    /// so a view has no whole-tracker [`Marks`] to build for it.
+    /// did with the same text. Of `options` only `mark_bound` is read; with it
+    /// off every label is the plain name. The trail needs nothing else to
+    /// mark itself, so a view has no whole-tracker [`Marks`] to build for it.
     ///
     /// - The want card: as its agent wrote the want.
     /// - A need: what the condition it stands for filled in, together with
@@ -561,8 +565,8 @@ impl Trail {
     ///
     /// A bundled card or need stands for several promises and shows what any
     /// of those substituted, each behavior by itself.
-    pub fn labels_when(&self, mark: bool) -> Vec<CardLabels> {
-        if !mark || self.spans.is_empty() {
+    pub fn labels_when(&self, options: ViewOptions) -> Vec<CardLabels> {
+        if !options.mark_bound || self.spans.is_empty() {
             return self
                 .cards
                 .iter()
@@ -780,16 +784,17 @@ impl TrailBuilder {
 /// ([`Resolved::want`](crate::resolve::Resolved::want)); resolution is by behavior, so two agents
 /// wanting the same thing get the same cards under different headers.
 pub fn trail(tracker: &Tracker, agent: &str, want: &str) -> Trail {
-    trail_with(tracker, agent, want, false)
+    trail_with(tracker, agent, want, ViewOptions::PLAIN)
 }
 
-/// [`trail`], with the "Fold: Unneeded alternatives" display option: when
-/// `fold_alternatives` is on, offers that do not keep a behavior another
-/// offer already keeps are left out, with everything they rest on
+/// [`trail`], with the "Fold: Unneeded alternatives" display option. Of
+/// `options` only `fold_alternatives` is read: when it is on, offers that do
+/// not keep a behavior another offer already keeps are left out, with
+/// everything they rest on
 /// ([`Resolution::without_unneeded_alternatives`]).
-pub fn trail_with(tracker: &Tracker, agent: &str, want: &str, fold_alternatives: bool) -> Trail {
+pub fn trail_with(tracker: &Tracker, agent: &str, want: &str, options: ViewOptions) -> Trail {
     let mut resolution = tracker.resolved().want(agent, want);
-    if fold_alternatives {
+    if options.fold_alternatives {
         resolution = resolution.without_unneeded_alternatives();
     }
     let mut builder = TrailBuilder::new();
@@ -815,6 +820,15 @@ pub fn trail_with(tracker: &Tracker, agent: &str, want: &str, fold_alternatives:
 mod tests {
     use super::*;
     use crate::components::{Agent, Behavior};
+
+    const ALTERNATIVES: ViewOptions = ViewOptions {
+        fold_alternatives: true,
+        ..ViewOptions::PLAIN
+    };
+    const MARKED: ViewOptions = ViewOptions {
+        mark_bound: true,
+        ..ViewOptions::PLAIN
+    };
 
     fn card<'a>(t: &'a Trail, behavior: &str, agent: Option<&str>) -> &'a TrailCard {
         t.cards
@@ -1463,9 +1477,12 @@ provides: [{name: z is up}]
 
         // Off, nothing is marked either way.
         let folded = full.without_own_promises();
-        assert_eq!(folded.labels_when(true), folded.labels(&marks));
-        assert_eq!(folded.labels_when(false), folded.labels(&Marks::default()));
-        let labels = folded.labels_when(false);
+        assert_eq!(folded.labels_when(MARKED), folded.labels(&marks));
+        assert_eq!(
+            folded.labels_when(ViewOptions::PLAIN),
+            folded.labels(&Marks::default())
+        );
+        let labels = folded.labels_when(ViewOptions::PLAIN);
         assert_eq!(
             labels[card(&folded, "top", Some("a")).id].needs,
             vec!["z is up", "z is up"]
@@ -1633,12 +1650,12 @@ provides: [{name: z is up}]
         ]));
         tracker.add_agent(Agent::build("cprov").with_provides(vec![Behavior::build("c")]));
 
-        let full = trail_with(&tracker, "x", "b1", false);
+        let full = trail_with(&tracker, "x", "b1", ViewOptions::PLAIN);
         assert_eq!(full, trail(&tracker, "x", "b1"));
         assert_eq!(full.promise_count(), 4);
         assert_eq!(full.broken_count(), 2);
 
-        let folded = trail_with(&tracker, "x", "b1", true);
+        let folded = trail_with(&tracker, "x", "b1", ALTERNATIVES);
         assert!(folded.satisfied);
         assert_eq!(folded.promise_count(), 1);
         assert_eq!(folded.broken_count(), 0);
@@ -1646,7 +1663,7 @@ provides: [{name: z is up}]
         card(&folded, "b1", Some("good"));
 
         // a want kept only through the alternative's other promise is whole
-        let b2 = trail_with(&tracker, "x", "b2", true);
+        let b2 = trail_with(&tracker, "x", "b2", ALTERNATIVES);
         assert_eq!(b2, trail(&tracker, "x", "b2"));
     }
 
@@ -1824,8 +1841,8 @@ provides: [{name: z is up}]
         tracker.add_agent(agent("h", &[("top", &["m0"]), ("m0", &["m1", "m2"])]));
         tracker.add_agent(agent("a", &[("m1", &["top"]), ("m2", &["gone"])]));
 
-        for alternatives in [false, true] {
-            let full = trail_with(&tracker, "w", "top", alternatives);
+        for options in [ViewOptions::PLAIN, ALTERNATIVES] {
+            let full = trail_with(&tracker, "w", "top", options);
             let folded = full.clone().without_own_promises();
             let bundled = full.clone().bundled();
             let both = folded.clone().bundled();
@@ -1869,7 +1886,7 @@ provides: [{name: z is up}]
             t.cards.iter().map(card).collect::<Vec<_>>().join("\n")
         };
         assert_eq!(
-            shown(trail_with(&tracker, "ann", "ann page", true).without_own_promises()),
+            shown(trail_with(&tracker, "ann", "ann page", ALTERNATIVES).without_own_promises()),
             "\
             0 ann: ann page <- ann page\n\
             1 web: ann page <- ann table + web disk + file disk\n\

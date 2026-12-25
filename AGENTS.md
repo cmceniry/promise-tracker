@@ -125,7 +125,7 @@ just test-page        # Test what the page draws, in headless Chrome
   apart only when that question ran out of work and the promise has no offer,
   one resting on a condition so marked, or offers saying that readings of it
   were passed over, `Offer::has_readings_passed_over`).
-  `QueryOptions::fold_alternatives` drops promises that are not held, for a
+  `ViewOptions::fold_alternatives` drops promises that are not held, for a
   behavior something else keeps, from a behavior's providers and an agent's
   provides; unsatisfied and unused ignore it
 - `marks.rs` - Where substituted values sit in behavior names, for the "Mark:
@@ -213,8 +213,11 @@ files through `contract::read` and only formats what it returns.
 values in `<>` (see `docs/design/self-and-open-variables.md`).
 `--fold-alternatives` on `check-unsatisfied` / `simulate` / `providers` /
 `provides` leaves out offers that are not kept where another offer keeps the
-same behavior (a no-op with `check-unsatisfied --summary`; `unused` has no
-such flag; see `docs/design/fold-alternatives.md`).
+same behavior (a no-op with `check-unsatisfied --summary`; see
+`docs/design/fold-alternatives.md`).
+`provides` / `providers` / `unused` take one set of display flags
+(`DisplayFlags`); one that changes nothing for a command is accepted, and its
+help says so.
 `provides` / `providers` / `unused` / `check-unsatisfied --summary` are thin
 printers over `src/query.rs`, which the UI's Inventory tab shares.
 

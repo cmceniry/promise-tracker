@@ -363,17 +363,17 @@ pub fn TraceView(
 
     // Of the display options the walk depends only on "Unneeded
     // alternatives", which folds the resolution before it is walked, so it
-    // is memoized apart from the folds below and that one switch apart from
+    // is memoized apart from the folds below and what it reads apart from
     // the rest of the options.
-    let fold_alternatives = Memo::new(move |_| options.get().fold_alternatives);
+    let walk_options = Memo::new(move |_| options.get().for_walk());
     let full_trail = Memo::new(move |_| {
-        let fold_alternatives = fold_alternatives.get();
+        let options = walk_options.get();
         let (agent, behavior) = selection.get()?;
         let t = tracker.get()?;
         if !t.has_agent(agent.clone()) || !t.get_agent_wants(agent.clone()).contains(&behavior) {
             return None;
         }
-        Some(trail_with(&t, &agent, &behavior, fold_alternatives))
+        Some(trail_with(&t, &agent, &behavior, options))
     });
 
     let current_trail = Memo::new(move |_| {
@@ -381,16 +381,16 @@ pub fn TraceView(
         Some(folded_trail(t, options.get()))
     });
 
-    // Only this one option decides the labels; a memo of its own so that
-    // the other switches relabel nothing.
-    let mark_bound = Memo::new(move |_| options.get().mark_bound);
+    // Only "Bound values" decides the labels; what they read is a memo of
+    // its own so that the other switches relabel nothing.
+    let label_options = Memo::new(move |_| options.get().for_labels());
     // What each card says, by card id: plain names, or marked ones. The
     // cards keep plain names either way, for selection and lookups. A trail
     // carries its own marks, so nothing is read from the whole tracker.
     let card_labels = Memo::new(move |_| {
         current_trail
             .get()
-            .map(|t| t.labels_when(mark_bound.get()))
+            .map(|t| t.labels_when(label_options.get()))
             .unwrap_or_default()
     });
 
@@ -520,7 +520,7 @@ pub fn TraceView(
     // by (agent, want); empty while marking is off. Once per tracker, so a
     // row only looks its label up.
     let want_labels = Memo::new(move |_| -> HashMap<(String, String), String> {
-        if !mark_bound.get() {
+        if !label_options.get().mark_bound {
             return HashMap::new();
         }
         tracker.with(|t| {
@@ -995,6 +995,7 @@ mod tests {
     use crate::components::display_options::shared_tests::{
         tracker, ALL_ON, SELF_AND_ALTERNATIVES, SELF_AND_BUNDLE,
     };
+    use crate::components::display_options::STARTING_OPTIONS;
 
     fn want(agent: &str, behavior: &str) -> WantSummary {
         WantSummary {
@@ -1016,7 +1017,7 @@ mod tests {
         use promise_tracker::components::{Agent, Behavior};
         let mut t = Tracker::new();
         t.add_agent(Agent::build("a1").with_wants(vec![Behavior::build("{{!self}} reads r1")]));
-        let off = ViewOptions::default();
+        let off = STARTING_OPTIONS;
         let on = ViewOptions {
             mark_bound: true,
             ..off
@@ -1148,8 +1149,8 @@ mod tests {
     /// ann's page, a line per card, put together as the view does it.
     fn page_cards(o: ViewOptions) -> String {
         let t = tracker(o);
-        let trail = folded_trail(trail_with(&t, "ann", "ann page", o.fold_alternatives), o);
-        let labels = trail.labels_when(o.mark_bound);
+        let trail = folded_trail(trail_with(&t, "ann", "ann page", o), o);
+        let labels = trail.labels_when(o);
         let card = |card: &TrailCard| {
             let said = labels_for(&labels, card);
             let mut line = format!(

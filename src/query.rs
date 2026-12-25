@@ -7,8 +7,9 @@
 //! tab, so the two read the contract the same way. Nothing here prints.
 //!
 //! SuperAgent folding is a property of the tracker
-//! ([`Tracker::set_fold_collectives`]); the other display options travel in
-//! [`QueryOptions`].
+//! ([`Tracker::set_fold_collectives`]). Of [`ViewOptions`] the queries read
+//! `fold_self`, `bundle` and `fold_alternatives`; a list keeps plain names,
+//! and whoever writes a row marks them.
 //!
 //! # Terms
 //!
@@ -16,13 +17,13 @@
 //!   agents with a promise conditioned on it (a parameterized condition counts
 //!   when it could name the behavior).
 //! - A **self-promise** is agent A providing X where A is X's only user. With
-//!   [`QueryOptions::fold_self`] on these disappear from every list, and they
+//!   [`ViewOptions::fold_self`] on these disappear from every list, and they
 //!   are never reported as unused either way: A uses X.
-//! - **Bundling** ([`QueryOptions::bundle`]) collapses rows that differ only
+//! - **Bundling** ([`ViewOptions::bundle`]) collapses rows that differ only
 //!   by agent into one row whose `agents` lists them all. Unbundled, every
 //!   such row names exactly one agent.
 //! - An **unneeded alternative** is a promise that is not held, for a
-//!   behavior something else keeps. With [`QueryOptions::fold_alternatives`]
+//!   behavior something else keeps. With [`ViewOptions::fold_alternatives`]
 //!   on these leave a behavior's providers ([`behavior_use`]) and an agent's
 //!   provides ([`agent_provides`]); a behavior nobody keeps still shows every
 //!   promise for it. It is the Inventory's reading of
@@ -30,24 +31,11 @@
 //!   [`unsatisfied`] or [`unused`].
 
 use crate::components::Behavior;
+use crate::display::ViewOptions;
 use crate::resolve::{AnswerId, Gap, Offer, Resolution};
 use crate::{HoldsForAny, Tracker};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-
-/// The display options that shape a query's lists.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueryOptions {
-    /// Drop self-promises everywhere; see the module docs.
-    pub fold_self: bool,
-    /// Collapse rows that differ only by agent; see the module docs.
-    pub bundle: bool,
-    /// Drop promises that are not kept where the behavior is kept anyway;
-    /// see the module docs. Absent from older serialized options, where it
-    /// is off.
-    #[serde(default)]
-    pub fold_alternatives: bool,
-}
 
 /// One condition on a promise, resolved against the tracker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,10 +206,12 @@ pub struct UnusedBehavior {
 }
 
 /// What an agent provides. None when the tracker has no such working agent.
+/// Of `options` this reads `fold_self` and `fold_alternatives`: every row is
+/// this one agent's, so there is nothing to bundle.
 pub fn agent_provides(
     tracker: &Tracker,
     agent: &str,
-    options: QueryOptions,
+    options: ViewOptions,
 ) -> Option<AgentProvides> {
     let promises = tracker.get_agent_promises(agent)?;
     let index = Index::new(tracker);
@@ -239,7 +229,7 @@ pub fn agent_provides(
                     .iter()
                     .filter(|n| promise.match_goal(n).is_some())
                     .collect();
-                if !kept.is_empty() && kept.iter().all(|n| index.is_self_promise(agent, n)) {
+                if !kept.is_empty() && kept.iter().all(|n| index.kept_only_for_itself(agent, n)) {
                     continue;
                 }
             }
@@ -249,7 +239,7 @@ pub fn agent_provides(
             });
             continue;
         }
-        if options.fold_self && index.is_self_promise(agent, promise.get_name()) {
+        if options.fold_self && index.kept_only_for_itself(agent, promise.get_name()) {
             continue;
         }
         let conditions = conditions(tracker, agent, promise, promise.get_name());
@@ -278,11 +268,12 @@ pub fn agent_provides(
 }
 
 /// Who provides `behavior` and who uses it. None when nothing in the tracker
-/// promises, wants or depends on it.
+/// promises, wants or depends on it. Of `options` this reads `fold_self`,
+/// `fold_alternatives` and `bundle`.
 pub fn behavior_use(
     tracker: &Tracker,
     behavior: &str,
-    options: QueryOptions,
+    options: ViewOptions,
 ) -> Option<BehaviorUse> {
     if !tracker.has_ground_behavior(behavior) {
         return None;
@@ -358,9 +349,10 @@ pub fn behavior_use(
 ///
 /// Want-level only: a conditional offer that fails while another provider
 /// still keeps the want is not listed. A cause is the first behavior down a
-/// chain of failing conditions that nothing keeps. Self folding does not
-/// change this list: a want an agent keeps for itself is never unsatisfied.
-pub fn unsatisfied(tracker: &Tracker, options: QueryOptions) -> Vec<UnsatisfiedRow> {
+/// chain of failing conditions that nothing keeps. Of `options` only
+/// `bundle` is read. Self folding does not change this list: a want an agent
+/// keeps for itself is never unsatisfied.
+pub fn unsatisfied(tracker: &Tracker, options: ViewOptions) -> Vec<UnsatisfiedRow> {
     let mut rows: Vec<UnsatisfiedRow> = vec![];
     for want in tracker.resolved().wants().iter() {
         let resolution = want.resolution();
@@ -405,8 +397,8 @@ pub fn unsatisfied(tracker: &Tracker, options: QueryOptions) -> Vec<UnsatisfiedR
 /// when it matches no wanted or conditioned behavior, counting conditions as
 /// resolution reaches them with bindings filled in. Self-promises are never
 /// reported, with self folding or without: on, they are folded away; off,
-/// their provider uses them.
-pub fn unused(tracker: &Tracker, options: QueryOptions) -> Vec<UnusedBehavior> {
+/// their provider uses them. So of `options` only `bundle` is read.
+pub fn unused(tracker: &Tracker, options: ViewOptions) -> Vec<UnusedBehavior> {
     let index = Index::new(tracker);
     let needed = index.needed_names(tracker);
 
@@ -703,7 +695,7 @@ impl Index {
     }
 
     /// `agent` promises `behavior` and is its only user.
-    fn is_self_promise(&self, agent: &str, behavior: &str) -> bool {
+    fn kept_only_for_itself(&self, agent: &str, behavior: &str) -> bool {
         if !self.provides(agent, behavior) {
             return false;
         }
@@ -766,25 +758,18 @@ mod tests {
     use super::*;
     use crate::components::{Agent, SuperAgent};
 
-    const PLAIN: QueryOptions = QueryOptions {
-        fold_self: false,
-        bundle: false,
-        fold_alternatives: false,
-    };
-    const SELF: QueryOptions = QueryOptions {
+    const PLAIN: ViewOptions = ViewOptions::PLAIN;
+    const SELF: ViewOptions = ViewOptions {
         fold_self: true,
-        bundle: false,
-        fold_alternatives: false,
+        ..PLAIN
     };
-    const BUNDLE: QueryOptions = QueryOptions {
-        fold_self: false,
+    const BUNDLE: ViewOptions = ViewOptions {
         bundle: true,
-        fold_alternatives: false,
+        ..PLAIN
     };
-    const ALTERNATIVES: QueryOptions = QueryOptions {
-        fold_self: false,
-        bundle: false,
+    const ALTERNATIVES: ViewOptions = ViewOptions {
         fold_alternatives: true,
+        ..PLAIN
     };
 
     fn b(name: &str) -> Behavior {
@@ -820,7 +805,7 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    fn unused_names(t: &Tracker, options: QueryOptions) -> Vec<String> {
+    fn unused_names(t: &Tracker, options: ViewOptions) -> Vec<String> {
         unused(t, options).into_iter().map(|u| u.behavior).collect()
     }
 
@@ -2147,7 +2132,7 @@ provides:
             agent("n1", vec![bc("b1", &["d"])], &[]),
             agent("n2", vec![bc("b1", &["d"])], &[]),
         ]);
-        let both = QueryOptions {
+        let both = ViewOptions {
             bundle: true,
             ..ALTERNATIVES
         };
@@ -2222,7 +2207,7 @@ provides:
         assert_eq!(unused(&t, ALTERNATIVES), unused(&t, PLAIN));
         assert_eq!(unused_names(&t, PLAIN), names(&["unasked"]));
         assert_eq!(unused(&t, PLAIN)[0].providers.len(), 2);
-        let bundled = QueryOptions {
+        let bundled = ViewOptions {
             bundle: true,
             ..ALTERNATIVES
         };
@@ -2232,7 +2217,7 @@ provides:
 
     #[test]
     fn options_without_the_field_read_as_off() {
-        let old: QueryOptions =
+        let old: ViewOptions =
             serde_json::from_str(r#"{"fold_self":true,"bundle":false}"#).unwrap();
         assert_eq!(old, SELF);
     }
@@ -2865,7 +2850,7 @@ wants:
     #[test]
     fn self_folding_with_alternatives_and_with_bundling() {
         let t = crate::test_contracts::load(crate::test_contracts::DISPLAY_OPTIONS);
-        let shown = |options: QueryOptions| -> String {
+        let shown = |options: ViewOptions| -> String {
             let provides = |agent: &str| {
                 let p = agent_provides(&t, agent, options).unwrap();
                 let rows = p.provides.into_iter().map(|r| r.behavior);
@@ -2887,14 +2872,10 @@ wants:
             ];
             lines.join("\n")
         };
-        let fold_self = QueryOptions {
-            fold_self: true,
-            ..QueryOptions::default()
-        };
         assert_eq!(
-            shown(QueryOptions {
+            shown(ViewOptions {
                 fold_alternatives: true,
-                ..fold_self
+                ..SELF
             }),
             "\
             web provides {{who}} page\n\
@@ -2903,9 +2884,9 @@ wants:
             status by data, mirror"
         );
         assert_eq!(
-            shown(QueryOptions {
+            shown(ViewOptions {
                 bundle: true,
-                ..fold_self
+                ..SELF
             }),
             "\
             web provides {{who}} page\n\
