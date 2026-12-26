@@ -1,17 +1,23 @@
 use clap::Parser;
-use promise_tracker::contract_path::NameMode;
-use promise_tracker_store::find_name_mode;
+use promise_tracker::contract_path::{DirPath, NameMode};
+use promise_tracker_store::{find_name_mode, Found, Refused, Store};
 use std::path::PathBuf;
 use tracing::{info, warn};
 
 mod server;
 mod static_files;
-mod storage;
 mod validation;
 mod watch;
 
 use server::{create_router, AppState};
-use storage::Storage;
+
+/// A refusal as an error, for the start.
+fn error(refused: Refused) -> anyhow::Error {
+    match refused {
+        Refused::Disk(error) => error,
+        refused => anyhow::anyhow!("{}", refused),
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "api")]
@@ -75,15 +81,21 @@ async fn main() -> anyhow::Result<()> {
     };
     info!("Contract names: {} ({})", said, why);
 
-    // Create storage and scan directory
+    // Open the store and walk the base directory. The walk says nothing
+    // itself: what it passed by (a link, a name the rule refuses, a
+    // directory nested too deep) is said here, once each.
     info!(
         "Initializing storage from base directory: {:?}",
         cli.base_dir
     );
-    let storage = Storage::new(&cli.base_dir, names)?;
+    let store = Store::open(&cli.base_dir, names)?;
+    let walked = store.walk(&DirPath::root()).map_err(error)?;
+    for passed in &walked.passed_by {
+        warn!("Passing by '{}': {}", passed.path, passed.reason);
+    }
 
     // Validate all found contracts
-    let contracts = storage.list_contracts();
+    let contracts = walked.contracts;
     info!("Found {} contract(s) in base directory", contracts.len());
 
     let mut valid_count = 0;
@@ -91,9 +103,15 @@ async fn main() -> anyhow::Result<()> {
 
     // One run of questions for them all: each directory's listing is read
     // once, however many contracts are in it.
-    let mut asking = storage.store().asking();
+    let mut asking = store.asking();
     for contract_id in &contracts {
-        match storage.load_contract(&mut asking, contract_id) {
+        let loaded = match asking.get(&contract_id.as_dir()) {
+            Ok(Found::Contract(content)) => Ok(content),
+            // Gone, or a contract no more, since the walk.
+            Ok(_) => Err(anyhow::anyhow!("Contract not found: {}", contract_id)),
+            Err(refused) => Err(error(refused)),
+        };
+        match loaded {
             Ok(content) => match validation::validate_contract(&content) {
                 Ok(_) => {
                     valid_count += 1;
@@ -109,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
+    drop(asking);
 
     if invalid_count > 0 {
         warn!(
@@ -124,7 +143,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Create app state
-    let app_state = AppState::new(storage, cli.dev, cli.dev_server_url.clone())?;
+    let app_state = AppState::new(store, cli.dev, cli.dev_server_url.clone())?;
 
     // Create router
     let app = create_router(app_state);

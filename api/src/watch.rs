@@ -4,8 +4,19 @@
 //! [`WatchManager`] turns that into OS watches - the parent directory
 //! (non-recursive) of a followed file, the directory itself (recursive) for a
 //! followed directory - shared and reference-counted across subscribers. One
-//! debounced watcher feeds a dispatch task that keeps the storage path map
-//! current and hands each subscriber a [`ChangeBatch`] filtered to its set.
+//! debounced watcher feeds a dispatch task that compares the disk with what
+//! the watcher remembers and hands each subscriber a [`ChangeBatch`] filtered
+//! to its set.
+//!
+//! **The watcher remembers what it watches**
+//! (`docs/design/contract-store.md`, "Who remembers what was there"). The
+//! store keeps nothing between questions, and the disk cannot say which
+//! contracts were under a directory that has just gone. So each watched
+//! directory ([`Root`]) holds the contract paths last seen under its watch:
+//! those directly in the one directory for a watch that is not recursive,
+//! every one under it for a recursive one. They are taken from the disk
+//! after the watch is registered, brought up to date by each batch, and
+//! dropped with the watch.
 //!
 //! No link is followed. A watch is taken only where the store says a real
 //! directory is, a follow set with a link at a path or on the way to one is
@@ -19,14 +30,25 @@
 //! to and no longer lists that way (after a rename in case alone) is not
 //! there. A subscription and a batch of events are each one run of questions
 //! (the store's `Asking`): a directory's listing is read once for it.
+//!
+//! Two locks. `Shared::inner` (a plain mutex) guards the watches, what they
+//! remember and the subscribers; it is never held while the watcher asks the
+//! store anything, or across an `.await`. (Registering an OS watch is done
+//! under it, and there the debouncer may walk the watched tree for its
+//! file-id cache, as on a Mac.) `Shared::turn` (an async mutex) makes
+//! taking what a watch remembers and applying a batch take turns: a
+//! subscription holds it from registering its watches until what they
+//! remember is stored, and a batch from its first question of the disk until
+//! what it found is applied. A subscription that is dropped takes only the
+//! first.
 
 use futures_util::Stream;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{
-    new_debouncer_opt, DebounceEventResult, Debouncer, RecommendedCache,
+    new_debouncer_opt, DebounceEventResult, DebouncedEvent, Debouncer, RecommendedCache,
 };
 use promise_tracker::contract_path::{ContractPath, DirPath, NameMode};
-use promise_tracker_store::{Asking, Refused, Store, There};
+use promise_tracker_store::{Asking, EntryType, Found, Refused, Store, There};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -35,10 +57,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::mpsc;
 use tracing::warn;
-
-use crate::storage::Storage;
 
 /// How long the debouncer waits for a burst of events (an editor's
 /// temp-file-and-rename save, a `git checkout`) to settle.
@@ -118,10 +138,10 @@ impl ChangeBatch {
 }
 
 /// What the watcher saw happen to one contract path in a batch.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Observed {
     exists: bool,
-    /// Whether the path map had it before this batch.
+    /// Whether a watch that covers it remembered it before this batch.
     was_known: bool,
 }
 
@@ -133,6 +153,12 @@ struct Root {
     counts: Counts,
     /// The mode the OS watch is currently registered with.
     mode: RecursiveMode,
+    /// The contract paths last seen under this watch: those directly in the
+    /// directory while only followed files hold it, and every one under it
+    /// while a followed directory does (`covers`). Taken from the disk after
+    /// the watch was registered, brought up to date by each batch, and
+    /// dropped with the root.
+    seen: BTreeSet<ContractPath>,
 }
 
 /// How many subscribers hold a directory: for a followed directory
@@ -159,18 +185,62 @@ impl Counts {
 }
 
 impl Root {
+    /// Whether a followed directory holds this watch: it then covers the
+    /// whole tree below the directory, and otherwise the one directory.
+    fn is_recursive(&self) -> bool {
+        self.counts.recursive > 0
+    }
+
     fn wanted_mode(&self) -> RecursiveMode {
-        if self.counts.recursive > 0 {
+        if self.is_recursive() {
             RecursiveMode::Recursive
         } else {
             RecursiveMode::NonRecursive
         }
+    }
+
+    /// How far this watch looks into its own directory.
+    fn looks_into(&self) -> LookInto {
+        if self.is_recursive() {
+            LookInto::Tree
+        } else {
+            LookInto::Directory
+        }
+    }
+
+    /// Whether `path` is one this watch remembers when it is there: directly
+    /// in the directory, or anywhere under it for a recursive watch.
+    fn covers(&self, path: &ContractPath) -> bool {
+        if self.is_recursive() {
+            self.name.is_above(path)
+        } else {
+            path.dir() == self.name
+        }
+    }
+
+    /// Forget what a watch that is recursive no more does not cover: all but
+    /// the contracts directly in the directory.
+    fn forget_what_is_not_covered(&mut self) {
+        let Root { name, seen, .. } = self;
+        seen.retain(|path| path.dir() == *name);
     }
 }
 
 /// A watch one subscriber holds: the directory on disk, and whether
 /// recursive.
 type Hold = (PathBuf, bool);
+
+/// What taking a hold left to learn from the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    /// Nothing: the watch was there and covers no more than it did.
+    Shared,
+    /// Everything it covers: the watch is new.
+    New,
+    /// The tree below its directory: the watch covered the one directory,
+    /// and now covers the tree.
+    Widened,
+}
 
 struct Subscriber {
     follow: FollowSet,
@@ -187,11 +257,78 @@ struct Inner {
 }
 
 struct Shared {
-    storage: Arc<RwLock<Storage>>,
-    /// The store the storage is over: asked where a directory is, which
-    /// needs no lock.
+    /// Asked what is on disk. It has no lock and needs none.
     store: Store,
+    /// The watches, what each remembers, and the subscribers. Never held
+    /// while the store is asked anything, or across an `.await`.
     inner: Mutex<Inner>,
+    /// Whose turn it is to bring what the watches remember in line with the
+    /// disk: one subscription, from registering its watches until what they
+    /// remember is taken and stored, or one batch of events, from its first
+    /// question of the disk until what it found is applied. So the two never
+    /// overlap, and what was read from the disk before an event was handled
+    /// is never stored after it. Dropping a subscription does not take it.
+    turn: tokio::sync::Mutex<()>,
+}
+
+/// What one debounced batch from the operating system says.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Heard {
+    /// The paths its events named.
+    paths: Vec<PathBuf>,
+    /// Whether it says events were lost (`notify`'s `Rescan` flag): what was
+    /// heard can no longer be taken for all that happened, under any watch.
+    lost: bool,
+}
+
+impl Heard {
+    /// What a batch of the debouncer's events says: the paths they name,
+    /// and whether one of them says events were lost. Nothing else of an
+    /// event is kept: what happened at a path is asked of the disk.
+    fn from_events(events: Vec<DebouncedEvent>) -> Heard {
+        let mut heard = Heard::default();
+        for event in events {
+            let event = event.event;
+            // The operating system lost events (`Flag::Rescan`). Where is
+            // not kept. FSEvents names a directory and inotify names none,
+            // but the debouncer holds one such event for a batch and gives
+            // only the last: two directories that lose events together come
+            // as one event that names one of them. So it says no more than
+            // that events were lost, and every watch is looked at again.
+            if event.need_rescan() {
+                heard.lost = true;
+                continue;
+            }
+            // Reads (inotify open/close) say nothing about content.
+            if !matches!(event.kind, EventKind::Access(_)) {
+                heard.paths.extend(event.paths);
+            }
+        }
+        heard
+    }
+}
+
+/// How far the watcher looks into a directory it heard of, when one is
+/// there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum LookInto {
+    /// Not at all: a directory in a directory watched for its files.
+    #[default]
+    Nothing,
+    /// The contracts directly in it: the directory of a watch that is not
+    /// recursive.
+    Directory,
+    /// Every contract under it: a directory under a recursive watch.
+    Tree,
+}
+
+/// How one path a batch names is to be looked at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Look {
+    into: LookInto,
+    /// Events were lost: a contract that is still there may have changed
+    /// unseen, and is reported as changed.
+    lost: bool,
 }
 
 /// Shared, reference-counted file watching for every `/events` client.
@@ -201,22 +338,17 @@ pub struct WatchManager {
 }
 
 impl WatchManager {
-    /// Start the (idle) watcher and its dispatch task, over `storage` and
-    /// the store it is over. Must be called inside a Tokio runtime.
-    pub fn new(storage: Arc<RwLock<Storage>>, store: Store) -> anyhow::Result<Self> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
+    /// Start the (idle) watcher and its dispatch task, over `store`. Must be
+    /// called inside a Tokio runtime.
+    pub fn new(store: Store) -> anyhow::Result<Self> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Heard>();
 
         let handler = move |result: DebounceEventResult| {
             match result {
                 Ok(events) => {
-                    let paths: Vec<PathBuf> = events
-                        .into_iter()
-                        // Reads (inotify open/close) say nothing about content.
-                        .filter(|event| !matches!(event.kind, EventKind::Access(_)))
-                        .flat_map(|event| event.event.paths)
-                        .collect();
-                    if !paths.is_empty() {
-                        let _ = tx.send(paths);
+                    let heard = Heard::from_events(events);
+                    if !heard.paths.is_empty() || heard.lost {
+                        let _ = tx.send(heard);
                     }
                 }
                 Err(errors) => {
@@ -239,7 +371,6 @@ impl WatchManager {
         )?;
 
         let shared = Arc::new(Shared {
-            storage,
             store,
             inner: Mutex::new(Inner {
                 debouncer,
@@ -247,17 +378,18 @@ impl WatchManager {
                 subscribers: HashMap::new(),
                 next_id: 0,
             }),
+            turn: tokio::sync::Mutex::new(()),
         });
 
         // The task holds only a weak reference; dropping the last manager
         // drops the debouncer, which closes the channel and ends the task.
         let weak = Arc::downgrade(&shared);
         tokio::spawn(async move {
-            while let Some(paths) = rx.recv().await {
+            while let Some(heard) = rx.recv().await {
                 let Some(shared) = weak.upgrade() else {
                     break;
                 };
-                shared.dispatch(paths).await;
+                shared.hear(heard).await;
             }
         });
 
@@ -274,37 +406,53 @@ impl WatchManager {
     /// directory whose directory is not there, or has a file on the way, is
     /// accepted and not watched; the rest of the set still is.
     ///
-    /// The path map only tracks the disk while a watch covers it, so once the
-    /// watches are in place the followed paths are reconciled with the disk:
-    /// contracts that appeared or vanished while unwatched are picked up or
-    /// dropped, and later events report them against an accurate map.
+    /// Then, in one turn (`Shared::turn`): the watches are registered, and
+    /// after that each new one takes from the disk what it remembers, so that
+    /// nothing falls between the two. A watch that was there already is up
+    /// to date and takes nothing, but for one that covered a directory and
+    /// now covers the tree below it: it takes the rest of the tree. No batch
+    /// of events is applied meanwhile.
     pub async fn subscribe(&self, follow: FollowSet) -> Result<Subscription, Refused> {
         let wanted = self.shared.directories_to_watch(&follow)?;
-        let subscription = self.watch(follow.clone(), wanted);
-        self.shared.reconcile(&follow).await;
+        let _turn = self.shared.turn.lock().await;
+        let (subscription, to_take) = self.watch(follow, wanted);
+        self.shared.take(to_take);
         Ok(subscription)
     }
 
-    fn watch(&self, follow: FollowSet, wanted: Vec<(DirPath, Hold)>) -> Subscription {
+    /// Register the watches and the subscriber. Beside the subscription,
+    /// each watch that has something to take from the disk, by where it is:
+    /// true for a new one, false for one that only came to cover more.
+    fn watch(
+        &self,
+        follow: FollowSet,
+        wanted: Vec<(DirPath, Hold)>,
+    ) -> (Subscription, BTreeMap<PathBuf, bool>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut inner = self.shared.lock();
 
         let mut holds = Vec::new();
+        let mut to_take: BTreeMap<PathBuf, bool> = BTreeMap::new();
         for (name, hold) in wanted {
-            if self.shared.acquire(&mut inner, &name, &hold) {
-                holds.push(hold);
+            let Some(taken) = self.shared.acquire(&mut inner, &name, &hold) else {
+                continue;
+            };
+            if taken != Taken::Shared {
+                *to_take.entry(hold.0.clone()).or_default() |= taken == Taken::New;
             }
+            holds.push(hold);
         }
 
         let id = inner.next_id;
         inner.next_id += 1;
         inner.subscribers.insert(id, Subscriber { follow, holds, tx });
 
-        Subscription {
+        let subscription = Subscription {
             id,
             shared: self.shared.clone(),
             rx,
-        }
+        };
+        (subscription, to_take)
     }
 
     /// Currently watched directories and whether each is recursive.
@@ -324,28 +472,6 @@ impl WatchManager {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Bring the path map in line with the disk for everything `follow`
-    /// names. Nothing is reported; the subscriber fetches what it follows.
-    ///
-    /// The followed files are one run of questions, asked now that the
-    /// watches are in place: however many are followed in one directory, its
-    /// listing is read once.
-    async fn reconcile(&self, follow: &FollowSet) {
-        let mut storage = self.storage.write().await;
-        for dir in &follow.dirs {
-            storage.forget_missing_under(dir);
-            storage.scan_new_under(dir);
-        }
-        let mut asking = self.store.asking();
-        for file in &follow.files {
-            if is_reached(&mut asking, file) {
-                storage.register_contract(file);
-            } else {
-                storage.forget_contract(file);
-            }
-        }
     }
 
     /// The watches `follow` asks for: each directory to watch, by its path
@@ -393,8 +519,14 @@ impl Shared {
     }
 
     /// Take one reference on the watch for the directory `name`, which is
-    /// at `on_disk`: false when no watch could be taken.
-    fn acquire(&self, inner: &mut Inner, name: &DirPath, (on_disk, recursive): &Hold) -> bool {
+    /// at `on_disk`: `None` when no watch could be taken, and otherwise what
+    /// the watch has yet to take from the disk.
+    fn acquire(
+        &self,
+        inner: &mut Inner,
+        name: &DirPath,
+        (on_disk, recursive): &Hold,
+    ) -> Option<Taken> {
         let Inner {
             debouncer, roots, ..
         } = inner;
@@ -403,7 +535,9 @@ impl Shared {
             name: name.clone(),
             counts: Counts::default(),
             mode: RecursiveMode::NonRecursive,
+            seen: BTreeSet::new(),
         });
+        let was_recursive = root.is_recursive();
         *root.counts.of(*recursive) += 1;
 
         let wanted = root.wanted_mode();
@@ -411,10 +545,12 @@ impl Shared {
             if let Err(e) = debouncer.watch(on_disk, wanted) {
                 warn!("Failed to watch {:?}: {}", on_disk, e);
                 roots.remove(on_disk);
-                return false;
+                return None;
             }
             root.mode = wanted;
-        } else if wanted != root.mode {
+            return Some(Taken::New);
+        }
+        if wanted != root.mode {
             // Upgrading a shared watch to recursive. If that fails, give back
             // only this reference and put the existing watch back, so other
             // subscribers keep what they hold.
@@ -429,15 +565,21 @@ impl Shared {
                         warn!("Failed to restore the watch on {:?}: {}", on_disk, e);
                         roots.remove(on_disk);
                     }
-                    return false;
+                    return None;
                 }
             }
         }
 
-        true
+        Some(if root.is_recursive() && !was_recursive {
+            Taken::Widened
+        } else {
+            Taken::Shared
+        })
     }
 
-    /// Give back one reference taken by `acquire`.
+    /// Give back one reference taken by `acquire`. The last one drops the
+    /// watch and what it remembers. The last of a followed directory, with
+    /// followed files still holding it, leaves it the one directory's.
     fn release(&self, inner: &mut Inner, (on_disk, recursive): &Hold) {
         let Inner {
             debouncer, roots, ..
@@ -445,6 +587,7 @@ impl Shared {
         let Some(root) = roots.get_mut(on_disk) else {
             return;
         };
+        let was_recursive = root.is_recursive();
         let count = root.counts.of(*recursive);
         *count = count.saturating_sub(1);
 
@@ -452,6 +595,9 @@ impl Shared {
             roots.remove(on_disk);
             let _ = unwatch(debouncer, on_disk);
             return;
+        }
+        if was_recursive && !root.is_recursive() {
+            root.forget_what_is_not_covered();
         }
 
         let wanted = root.wanted_mode();
@@ -473,7 +619,73 @@ impl Shared {
         }
     }
 
-    /// Route one debounced batch of absolute paths to subscribers.
+    /// Take from the disk what the watches in `to_take` remember, and store
+    /// it: all a new watch covers (true), or the tree below the directory
+    /// for one that covered the directory alone until now (false). Called
+    /// with the turn held, after the watches are registered.
+    ///
+    /// A new watch starts from the disk and from nothing else. One that was
+    /// there keeps what it remembers of its own directory, which the batches
+    /// have kept up to date and a batch still to come may be about.
+    ///
+    /// A walk or a listing the disk fails leaves the watch as it is, with a
+    /// warning.
+    fn take(&self, to_take: BTreeMap<PathBuf, bool>) {
+        // Which directories, and how far: read from the watches as they are
+        // now, with all of this subscription's holds on them.
+        let wanted: Vec<(PathBuf, DirPath, LookInto, bool)> = {
+            let inner = self.lock();
+            let wanted = to_take.into_iter().filter_map(|(on_disk, is_new)| {
+                let root = inner.roots.get(&on_disk)?;
+                Some((on_disk, root.name.clone(), root.looks_into(), is_new))
+            });
+            wanted.collect()
+        };
+
+        // The disk, with no lock on `inner`.
+        let mut asking = self.store.asking();
+        let mut found = Vec::new();
+        for (on_disk, name, into, is_new) in wanted {
+            if let Some(contracts) = contracts_in(&self.store, &mut asking, &name, into) {
+                found.push((on_disk, contracts, is_new));
+            }
+        }
+
+        let mut inner = self.lock();
+        for (on_disk, contracts, is_new) in found {
+            // Still there: this subscription holds it.
+            let Some(root) = inner.roots.get_mut(&on_disk) else {
+                continue;
+            };
+            if is_new {
+                root.seen.clear();
+            }
+            let Root { name, seen, .. } = &mut *root;
+            let is_wanted = |path: &ContractPath| is_new || path.dir() != *name;
+            seen.extend(contracts.into_iter().filter(is_wanted));
+            if !root.is_recursive() {
+                root.forget_what_is_not_covered();
+            }
+        }
+    }
+
+    /// One batch that names `paths`, absolute as the operating system gives
+    /// them: for a test to give the watcher an event it was not given.
+    #[cfg(test)]
+    async fn dispatch(&self, paths: Vec<PathBuf>) {
+        self.hear(Heard { paths, lost: false }).await;
+    }
+
+    /// One batch that says events were lost: every watched directory is
+    /// looked at again. For a test, as `dispatch` is.
+    #[cfg(test)]
+    async fn rescan(&self) {
+        let paths = Vec::new();
+        self.hear(Heard { paths, lost: true }).await;
+    }
+
+    /// Bring what the watches remember in line with the disk for one
+    /// debounced batch, and tell each subscriber what changed for it.
     ///
     /// The batch is one run of questions to the store (`Asking`): what the
     /// disk named is reached as a request reaches a path, so a name the disk
@@ -481,79 +693,43 @@ impl Shared {
     /// its case, where the file system does not tell case apart) is not
     /// there under it. Each directory's listing is read once for the batch,
     /// however many of the paths are in it.
-    async fn dispatch(&self, paths: Vec<PathBuf>) {
+    ///
+    /// In this order, with the turn held throughout: which paths the batch
+    /// names under which watches (`inner` locked); what the disk has at each
+    /// (no lock on `inner`); then what the watches remember is compared with
+    /// that and brought in line (`inner` locked). A subscription dropped
+    /// between the last two takes its watches with it: what was found is
+    /// applied to the watches there are.
+    async fn hear(&self, heard: Heard) {
+        let _turn = self.turn.lock().await;
+        if heard.lost {
+            warn!("File events were lost: looking again");
+        }
+        let named = named(&self.lock().roots, &heard);
+        if named.is_empty() {
+            return;
+        }
+
         let mut asking = self.store.asking();
-        // Snapshot routing state; the lock is not held across the await below,
-        // nor while the disk is asked anything.
-        let (mut candidates, roots_named, subscribers) = {
-            let inner = self.lock();
-            let mut candidates: BTreeMap<String, bool> = BTreeMap::new();
-            let mut roots_named: BTreeSet<DirPath> = BTreeSet::new();
-            for path in &paths {
-                for (on_disk, root) in &inner.roots {
-                    let Ok(rest) = path.strip_prefix(on_disk) else {
-                        continue;
-                    };
-                    let Some(rest) = relative_str(rest) else {
-                        continue;
-                    };
-                    let depth = rest.split('/').filter(|s| !s.is_empty()).count();
-                    // An event on a watched directory itself: looked at
-                    // below.
-                    if depth == 0 {
-                        roots_named.insert(root.name.clone());
-                        continue;
-                    }
-                    let recursive = root.counts.recursive > 0;
-                    if !recursive && depth != 1 {
-                        continue;
-                    }
-                    let relative = if root.name.is_root() {
-                        rest
-                    } else {
-                        format!("{}/{}", root.name, rest)
-                    };
-                    *candidates.entry(relative).or_default() |= recursive;
-                }
+        let mut found = Vec::new();
+        for (relative, look) in &named {
+            if let Some((path, at)) = look_at(&self.store, &mut asking, relative, look.into) {
+                found.push((path, at, look.lost));
+            }
+        }
+
+        let (observed, subscribers) = {
+            let mut inner = self.lock();
+            let mut observed: BTreeMap<ContractPath, Observed> = BTreeMap::new();
+            for (path, at, lost) in &found {
+                note(&mut observed, remember(&mut inner.roots, path, at, *lost));
             }
             let subscribers: Vec<_> = inner
                 .subscribers
                 .values()
                 .map(|sub| (sub.follow.clone(), sub.tx.clone()))
                 .collect();
-            (candidates, roots_named, subscribers)
-        };
-
-        // An event on a watched directory itself matters only when the
-        // directory is gone, is a real directory no more, or is no longer
-        // spelled as it was followed. Removing a tree can arrive as just that
-        // one event (macOS collapses the children into it), so sweep
-        // everything under it, whatever the watch's mode: a followed file's
-        // parent going takes the file with it.
-        for name in roots_named {
-            if !matches!(asking.reach(&name), Ok(There::Directory)) {
-                *candidates.entry(name.to_string()).or_default() = true;
-            }
-        }
-
-        if candidates.is_empty() {
-            return;
-        }
-
-        let observed = {
-            let mut storage = self.storage.write().await;
-            let mut observed: BTreeMap<ContractPath, Observed> = BTreeMap::new();
-            for (relative, recursive) in &candidates {
-                for (path, seen) in observe(&mut storage, &mut asking, relative, *recursive) {
-                    // A path seen twice in one batch (via its directory and
-                    // itself) keeps the first "known before" and the last state.
-                    observed
-                        .entry(path)
-                        .and_modify(|first| first.exists = seen.exists)
-                        .or_insert(seen);
-                }
-            }
-            observed
+            (observed, subscribers)
         };
 
         for (follow, tx) in subscribers {
@@ -562,6 +738,73 @@ impl Shared {
                 let _ = tx.send(batch);
             }
         }
+    }
+}
+
+/// The paths a batch names under the watches there are, each from the base
+/// directory, with how each is to be looked at.
+///
+/// A path under a recursive watch is looked into as a tree. Under a watch
+/// that is not recursive only what is directly in the directory counts, and a
+/// directory there is not looked into. An event on a watched directory itself
+/// names that directory, looked into as far as its watch covers: removing a
+/// tree can arrive as just that one event (macOS collapses the children into
+/// it). Where events were lost, every watched directory is named the same
+/// way.
+fn named(roots: &HashMap<PathBuf, Root>, heard: &Heard) -> BTreeMap<String, Look> {
+    let mut named: BTreeMap<String, Look> = BTreeMap::new();
+    for path in &heard.paths {
+        for (on_disk, root) in roots {
+            let Ok(rest) = path.strip_prefix(on_disk) else {
+                continue;
+            };
+            let Some(rest) = relative_str(rest) else {
+                continue;
+            };
+            let depth = rest.split('/').filter(|s| !s.is_empty()).count();
+            let (relative, into) = if depth == 0 {
+                (root.name.to_string(), root.looks_into())
+            } else if root.is_recursive() {
+                (below(&root.name, &rest), LookInto::Tree)
+            } else if depth == 1 {
+                (below(&root.name, &rest), LookInto::Nothing)
+            } else {
+                continue;
+            };
+            let look = named.entry(relative).or_default();
+            look.into = look.into.max(into);
+        }
+    }
+    if heard.lost {
+        for root in roots.values() {
+            let look = named.entry(root.name.to_string()).or_default();
+            look.into = look.into.max(root.looks_into());
+            look.lost = true;
+        }
+    }
+    named
+}
+
+/// `rest`, which an event named below the watched directory `dir`, as text
+/// from the base directory. It is not a path yet: the rule is asked of it
+/// when it is looked at.
+fn below(dir: &DirPath, rest: &str) -> String {
+    if dir.is_root() {
+        rest.to_string()
+    } else {
+        format!("{}/{}", dir, rest)
+    }
+}
+
+/// Add what one path of a batch came to (`seen`) to what the batch has
+/// observed so far. A path seen twice in one batch (via its directory and
+/// itself) keeps the first "known before" and the last state.
+fn note(observed: &mut BTreeMap<ContractPath, Observed>, seen: Vec<(ContractPath, Observed)>) {
+    for (path, seen) in seen {
+        observed
+            .entry(path)
+            .and_modify(|first| first.exists = seen.exists)
+            .or_insert(seen);
     }
 }
 
@@ -587,17 +830,72 @@ fn relative_str(path: &Path) -> Option<String> {
     parts.map(|parts| parts.join("/"))
 }
 
-/// Whether a file is reached at `file`: every segment of the path spelled as
-/// its directory lists it, and no link at it or on the way. Any refusal is
-/// "not there under that name". Nothing is read, so a contract that is not
-/// text is there.
-fn is_reached(asking: &mut Asking<'_>, file: &ContractPath) -> bool {
-    matches!(asking.reach(&file.as_dir()), Ok(There::File))
+/// The contract paths the disk has in the directory `dir`, as far as `into`
+/// says: directly in it (its listing), or under it at any depth (the store's
+/// walk). None of them when no directory is there, or a link is on the way.
+/// `None`, with a warning, when the disk failed, so what is there is not
+/// known. What a walk passes by is not said here: this runs for every watch
+/// taken and for every directory a batch names.
+///
+/// A walk does not ask how `dir` itself is spelled: its caller has reached
+/// `dir` first.
+fn contracts_in(
+    store: &Store,
+    asking: &mut Asking<'_>,
+    dir: &DirPath,
+    into: LookInto,
+) -> Option<BTreeSet<ContractPath>> {
+    let found = match into {
+        LookInto::Nothing => return Some(BTreeSet::new()),
+        LookInto::Tree => store.walk(dir).map(|walked| walked.contracts),
+        LookInto::Directory => asking.get(dir).map(|found| match found {
+            Found::Directory(entries) => {
+                let contracts = entries.into_iter().filter_map(|entry| {
+                    let is_contract = entry.entry_type == EntryType::Contract;
+                    let child = dir.child(&entry.name, store.name_mode()).ok()?;
+                    child.as_contract().ok().filter(|_| is_contract)
+                });
+                contracts.collect()
+            }
+            Found::Contract(_) | Found::Nothing => Vec::new(),
+        }),
+    };
+    match found {
+        Ok(contracts) => Some(contracts.into_iter().collect()),
+        Err(Refused::Disk(e)) => {
+            warn!("Failed to scan '{}' for contracts: {}", dir, e);
+            None
+        }
+        Err(_) => Some(BTreeSet::new()),
+    }
 }
 
-/// Bring the path map in line with what is on disk at `relative`, and report
-/// the contract paths affected. A directory under a recursive watch is
-/// rescanned when present (new contracts) or swept from the map when gone.
+/// What the disk has at one path the watcher heard of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum At {
+    /// A file, at a contract path. It is not read, so a contract that is not
+    /// text is there.
+    Contract(ContractPath),
+    /// Nothing under that name.
+    Nothing,
+    /// A real directory, and the contracts found in it where it was looked
+    /// into. `None` where it was not, or the disk failed: what is in it is
+    /// not known.
+    Directory(Option<Inside>),
+}
+
+/// What a look into a directory found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Inside {
+    contracts: BTreeSet<ContractPath>,
+    /// Whether these are all the contracts under the directory, and not only
+    /// those directly in it.
+    whole_tree: bool,
+}
+
+/// What the disk has at `relative`, a path the watcher heard of, looked into
+/// as far as `into` says when a directory is there. `None` for a name the
+/// rule refuses: nothing is done with it.
 ///
 /// `relative` is what the watcher saw, so the store is asked first what a
 /// walk would say of it. A link there, or a name the rule refuses, is passed
@@ -607,54 +905,192 @@ fn is_reached(asking: &mut Asking<'_>, file: &ContractPath) -> bool {
 /// What is there is asked of `asking`, the batch's run of questions, as a
 /// request asks: the disk may name a path it no longer lists that way (after
 /// a rename that changed only the case, it names the old spelling). Such a
-/// path is not there: a contract known under it is removed, one not known is
-/// nothing, and a directory is swept. The new spelling is taken when the
-/// disk names it, and not before: nothing is put in a name's place.
-fn observe(
-    storage: &mut Storage,
+/// path is not there, and neither is one the store refuses for anything
+/// else. The new spelling is taken when the disk names it, and not before:
+/// nothing is put in a name's place.
+fn look_at(
+    store: &Store,
     asking: &mut Asking<'_>,
     relative: &str,
-    recursive: bool,
-) -> Vec<(ContractPath, Observed)> {
-    if let Some(passed) = storage.store().passed_by(relative) {
+    into: LookInto,
+) -> Option<(DirPath, At)> {
+    if let Some(passed) = store.passed_by(relative) {
         warn!("Passing by '{}': {}", passed.path, passed.reason);
     }
-    let Ok(dir) = DirPath::parse(relative, storage.name_mode()) else {
-        return Vec::new();
+    let path = DirPath::parse(relative, store.name_mode()).ok()?;
+    let at = match asking.reach(&path) {
+        Ok(There::File) => match path.as_contract() {
+            Ok(contract) => At::Contract(contract),
+            Err(_) => At::Nothing,
+        },
+        Ok(There::Directory) if into == LookInto::Nothing => At::Directory(None),
+        Ok(There::Directory) => {
+            let contracts = contracts_in(store, asking, &path, into);
+            At::Directory(contracts.map(|contracts| Inside {
+                contracts,
+                whole_tree: into == LookInto::Tree,
+            }))
+        }
+        Ok(There::Nothing) | Err(_) => At::Nothing,
     };
+    Some((path, at))
+}
 
-    if let Ok(file) = dir.as_contract() {
-        let was_known = storage.knows_contract(&file);
-        let exists = is_reached(asking, &file);
-        if exists && !was_known {
-            storage.register_contract(&file);
-        } else if !exists && was_known {
-            storage.forget_contract(&file);
+/// What is remembered and what is on disk, compared.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Compared {
+    /// On disk, and not remembered.
+    added: BTreeSet<ContractPath>,
+    /// Remembered, and not on disk.
+    removed: BTreeSet<ContractPath>,
+    /// Both.
+    kept: BTreeSet<ContractPath>,
+}
+
+/// Compare the contract paths a watch remembers in a directory with those
+/// the disk has there now.
+fn compare(remembered: &BTreeSet<ContractPath>, on_disk: &BTreeSet<ContractPath>) -> Compared {
+    Compared {
+        added: on_disk.difference(remembered).cloned().collect(),
+        removed: remembered.difference(on_disk).cloned().collect(),
+        kept: remembered.intersection(on_disk).cloned().collect(),
+    }
+}
+
+/// Take out of `seen` every contract under `dir`, and give them back.
+fn forget_under(seen: &mut BTreeSet<ContractPath>, dir: &DirPath) -> Vec<ContractPath> {
+    let under: Vec<ContractPath> = match dir.as_contract() {
+        // A directory named like a contract. What is under it sorts after
+        // its own name, among the names that start with it.
+        Ok(at) => {
+            let start_as_it = seen
+                .range::<ContractPath, _>(&at..)
+                .take_while(|path| path.as_str().starts_with(at.as_str()));
+            start_as_it.filter(|path| dir.is_above(path)).cloned().collect()
         }
-        if !exists && !was_known {
-            return Vec::new();
+        Err(_) => seen.iter().filter(|path| dir.is_above(path)).cloned().collect(),
+    };
+    for path in &under {
+        seen.remove(path);
+    }
+    under
+}
+
+/// Bring what the watches remember in line with what the disk has at `path`
+/// (`at`), and report the contract paths affected. `lost` says events were
+/// lost, so a contract found in a directory that was remembered already is
+/// reported too: it may have changed unseen.
+///
+/// - A file at a contract path is remembered by every watch that covers it.
+///   It was known if one of them remembered it.
+/// - What cannot be there with what is, is forgotten by every watch, and is
+///   gone: a contract at the path when no file is there, and every contract
+///   under the path when no directory is. So a directory named like a
+///   contract (`x.yaml/`) is swept as any other is.
+/// - A directory that was looked into is compared with what each watch
+///   remembers there, as far as the look went and the watch covers: what is
+///   new is remembered, and what is gone is forgotten.
+///
+/// A path covered by two watches, one inside the other, is brought in line
+/// in both and reported once.
+fn remember(
+    roots: &mut HashMap<PathBuf, Root>,
+    path: &DirPath,
+    at: &At,
+    lost: bool,
+) -> Vec<(ContractPath, Observed)> {
+    let gone = Observed {
+        exists: false,
+        was_known: true,
+    };
+    let mut observed: BTreeMap<ContractPath, Observed> = BTreeMap::new();
+
+    let here = path.as_contract().ok();
+    let is_file = matches!(at, At::Contract(_));
+    let is_directory = matches!(at, At::Directory(_));
+    for root in roots.values_mut() {
+        if let Some(here) = here.as_ref().filter(|_| !is_file) {
+            if root.seen.remove(here) {
+                observed.insert(here.clone(), gone);
+            }
         }
-        return vec![(file, Observed { exists, was_known })];
+        if !is_directory {
+            for under in forget_under(&mut root.seen, path) {
+                observed.insert(under, gone);
+            }
+        }
     }
 
-    if !recursive {
-        return Vec::new();
+    match at {
+        At::Contract(contract) => {
+            let mut covering: Vec<&mut Root> = roots
+                .values_mut()
+                .filter(|root| root.covers(contract))
+                .collect();
+            if !covering.is_empty() {
+                let was_known = covering.iter().any(|root| root.seen.contains(contract));
+                for root in &mut covering {
+                    root.seen.insert(contract.clone());
+                }
+                let exists = true;
+                observed.insert(contract.clone(), Observed { exists, was_known });
+            }
+        }
+        At::Directory(Some(inside)) => {
+            // As far as the look went.
+            let was_looked_at = |contract: &ContractPath| {
+                if inside.whole_tree {
+                    path.is_above(contract)
+                } else {
+                    contract.dir() == *path
+                }
+            };
+            let mut all = Compared::default();
+            for root in roots.values_mut() {
+                let covered = |contract: &&ContractPath| root.covers(contract);
+                let remembered: BTreeSet<ContractPath> = root
+                    .seen
+                    .iter()
+                    .filter(|contract| was_looked_at(contract))
+                    .cloned()
+                    .collect();
+                let on_disk: BTreeSet<ContractPath> =
+                    inside.contracts.iter().filter(covered).cloned().collect();
+                let compared = compare(&remembered, &on_disk);
+                for contract in &compared.removed {
+                    root.seen.remove(contract);
+                }
+                root.seen.extend(compared.added.iter().cloned());
+                all.added.extend(compared.added);
+                all.removed.extend(compared.removed);
+                all.kept.extend(compared.kept);
+            }
+            for contract in all.removed {
+                observed.insert(contract, gone);
+            }
+            for contract in all.added {
+                // Known, if another watch that covers it remembered it.
+                if !all.kept.contains(&contract) {
+                    let seen = Observed {
+                        exists: true,
+                        was_known: false,
+                    };
+                    observed.insert(contract, seen);
+                }
+            }
+            if lost {
+                for contract in all.kept {
+                    let seen = Observed {
+                        exists: true,
+                        was_known: true,
+                    };
+                    observed.insert(contract, seen);
+                }
+            }
+        }
+        At::Nothing | At::Directory(None) => {}
     }
-
-    let is_there = matches!(asking.reach(&dir), Ok(There::Directory));
-    if is_there {
-        storage
-            .scan_new_under(&dir)
-            .into_iter()
-            .map(|path| (path, Observed { exists: true, was_known: false }))
-            .collect()
-    } else {
-        storage
-            .forget_contracts_under(&dir)
-            .into_iter()
-            .map(|path| (path, Observed { exists: false, was_known: true }))
-            .collect()
-    }
+    observed.into_iter().collect()
 }
 
 /// The part of a batch one subscriber follows.
@@ -725,7 +1161,7 @@ mod tests {
 
     struct Fixture {
         dir: tempfile::TempDir,
-        storage: Arc<RwLock<Storage>>,
+        store: Store,
         manager: WatchManager,
     }
 
@@ -740,13 +1176,11 @@ mod tests {
             for file in files {
                 write(&dir.path().join(file), "kind: Agent\nname: a\n");
             }
-            let storage = Storage::new(dir.path(), mode).expect("storage");
-            let store = storage.store().clone();
-            let storage = Arc::new(RwLock::new(storage));
-            let manager = WatchManager::new(storage.clone(), store).expect("manager");
+            let store = Store::open(dir.path(), mode).expect("store");
+            let manager = WatchManager::new(store.clone()).expect("manager");
             Fixture {
                 dir,
-                storage,
+                store,
                 manager,
             }
         }
@@ -757,7 +1191,7 @@ mod tests {
 
         /// Where the store says the base directory is.
         fn base(&self) -> PathBuf {
-            match self.manager.shared.store.directory_on_disk(&DirPath::root()) {
+            match self.store.directory_on_disk(&DirPath::root()) {
                 Ok(Some(base)) => base,
                 other => panic!("the base directory: {:?}", other),
             }
@@ -765,7 +1199,7 @@ mod tests {
 
         /// The follow set `query` asks for, in the mode of the fixture.
         fn follow(&self, query: &str) -> FollowSet {
-            FollowSet::from_query(query, self.manager.shared.store.name_mode()).expect("query")
+            FollowSet::from_query(query, self.store.name_mode()).expect("query")
         }
 
         async fn subscribe(&self, query: &str) -> Subscription {
@@ -778,6 +1212,41 @@ mod tests {
             // and the first test write is.
             tokio::time::sleep(Duration::from_millis(300)).await;
             sub
+        }
+
+        /// What the watch on the directory `watched` remembers, sorted.
+        fn remembered_by(&self, watched: &str) -> Vec<String> {
+            let inner = self.manager.shared.lock();
+            let mut roots = inner.roots.values();
+            let root = roots
+                .find(|root| root.name.as_str() == watched)
+                .unwrap_or_else(|| panic!("no watch on '{}'", watched));
+            root.seen.iter().map(|path| path.to_string()).collect()
+        }
+
+        /// Every contract path a watch remembers, sorted.
+        fn remembered(&self) -> Vec<String> {
+            let inner = self.manager.shared.lock();
+            let all: BTreeSet<&ContractPath> = inner
+                .roots
+                .values()
+                .flat_map(|root| root.seen.iter())
+                .collect();
+            all.into_iter().map(|path| path.to_string()).collect()
+        }
+
+        /// The contract paths the store's walk finds, sorted: what is on
+        /// disk, whatever is watched.
+        fn on_disk(&self) -> Vec<String> {
+            let walked = self.store.walk(&DirPath::root()).expect("walk");
+            let contracts = walked.contracts.iter();
+            contracts.map(|path| path.to_string()).collect()
+        }
+
+        /// Whether the store gives a contract at `path`: what `GET` serves.
+        fn serves(&self, path: &str) -> bool {
+            let path = DirPath::parse(path, self.store.name_mode()).expect("a path");
+            matches!(self.store.get(&path), Ok(Found::Contract(_)))
         }
     }
 
@@ -817,22 +1286,177 @@ mod tests {
         all
     }
 
+    /// The whole of what a subscriber hears: until `done` holds, and then
+    /// whatever follows within QUIET.
+    async fn heard(sub: &mut Subscription, done: impl Fn(&ChangeBatch) -> bool) -> ChangeBatch {
+        let mut all = until(sub, done).await;
+        let rest = drain(sub).await;
+        all.added.extend(rest.added);
+        all.changed.extend(rest.changed);
+        all.removed.extend(rest.removed);
+        all
+    }
+
     fn set(paths: &[&str]) -> BTreeSet<String> {
         paths.iter().map(|p| p.to_string()).collect()
     }
 
-    /// Whether the path map has `path` and its file can be read.
-    fn loads(storage: &Storage, path: &str) -> bool {
-        let path = ContractPath::parse(path, NameMode::AsWritten).expect("a contract path");
-        storage
-            .load_contract(&mut storage.store().asking(), &path)
-            .is_ok()
+    fn contract(path: &str) -> ContractPath {
+        ContractPath::parse(path, NameMode::AsWritten).expect("a contract path")
     }
 
-    /// The path map's contracts, sorted.
-    fn known(storage: &Storage) -> Vec<String> {
-        let contracts = storage.list_contracts();
-        contracts.iter().map(|path| path.to_string()).collect()
+    fn contracts(paths: &[&str]) -> BTreeSet<ContractPath> {
+        paths.iter().map(|path| contract(path)).collect()
+    }
+
+    /// Watches and what they remember, with no operating system: each is
+    /// made as a subscription makes it, with what it remembers taken from
+    /// the disk, and is told of paths as a batch tells it. So a test says
+    /// what the watcher hears, and what it hears of is on disk whether or
+    /// not a watch would have seen it get there.
+    struct Remembering {
+        store: Store,
+        base: PathBuf,
+        roots: HashMap<PathBuf, Root>,
+    }
+
+    /// What one batch came to, by path: gone, new, or there as before.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Came {
+        added: Vec<String>,
+        changed: Vec<String>,
+        removed: Vec<String>,
+    }
+
+    fn came(added: &[&str], changed: &[&str], removed: &[&str]) -> Came {
+        let texts = |paths: &[&str]| paths.iter().map(|path| path.to_string()).collect();
+        Came {
+            added: texts(added),
+            changed: texts(changed),
+            removed: texts(removed),
+        }
+    }
+
+    impl Remembering {
+        /// Over `dir`, in `mode`, with a watch on each of `watches`: the
+        /// directory, and whether a followed directory holds it (recursive)
+        /// or a followed file in it does.
+        fn new(dir: &Path, mode: NameMode, watches: &[(&str, bool)]) -> Self {
+            let store = Store::open(dir, mode).expect("store");
+            let on_disk = |name: &DirPath| match store.directory_on_disk(name) {
+                Ok(Some(on_disk)) => on_disk,
+                other => panic!("the directory '{}': {:?}", name, other),
+            };
+            let base = on_disk(&DirPath::root());
+            let mut roots = HashMap::new();
+            for (name, recursive) in watches {
+                let name = DirPath::parse(name, mode).expect("a directory path");
+                let mut root = Root {
+                    name: name.clone(),
+                    counts: Counts::default(),
+                    mode: RecursiveMode::NonRecursive,
+                    seen: BTreeSet::new(),
+                };
+                *root.counts.of(*recursive) += 1;
+                root.mode = root.wanted_mode();
+                let into = root.looks_into();
+                root.seen = contracts_in(&store, &mut store.asking(), &name, into).expect("disk");
+                roots.insert(on_disk(&name), root);
+            }
+            Remembering { store, base, roots }
+        }
+
+        /// One batch that names `paths`, each from the base directory, as
+        /// one run of questions of its own.
+        fn hear(&mut self, paths: &[&str]) -> Came {
+            let store = self.store.clone();
+            self.hear_in(&mut store.asking(), paths)
+        }
+
+        /// One batch that names `paths`, with the questions asked of
+        /// `asking`.
+        fn hear_in(&mut self, asking: &mut Asking<'_>, paths: &[&str]) -> Came {
+            let paths = paths.iter().map(|path| self.on_disk(path)).collect();
+            self.hear_of(asking, Heard { paths, lost: false })
+        }
+
+        /// One batch that says events were lost and names no path.
+        fn hear_lost(&mut self) -> Came {
+            let store = self.store.clone();
+            let paths = Vec::new();
+            self.hear_of(&mut store.asking(), Heard { paths, lost: true })
+        }
+
+        /// One batch of events as the debouncer gives them.
+        fn hear_events(&mut self, events: Vec<DebouncedEvent>) -> Came {
+            let store = self.store.clone();
+            self.hear_of(&mut store.asking(), Heard::from_events(events))
+        }
+
+        /// What `Shared::hear` does with a batch, with the questions asked
+        /// of `asking`.
+        fn hear_of(&mut self, asking: &mut Asking<'_>, heard: Heard) -> Came {
+            let mut observed = BTreeMap::new();
+            for (relative, look) in named(&self.roots, &heard) {
+                if let Some((path, at)) = look_at(&self.store, asking, &relative, look.into) {
+                    note(&mut observed, remember(&mut self.roots, &path, &at, look.lost));
+                }
+            }
+            let mut came = Came::default();
+            for (path, seen) in observed {
+                match (seen.exists, seen.was_known) {
+                    (true, false) => came.added.push(path.to_string()),
+                    (true, true) => came.changed.push(path.to_string()),
+                    (false, true) => came.removed.push(path.to_string()),
+                    (false, false) => panic!("{} was never there", path),
+                }
+            }
+            came
+        }
+
+        /// Where `relative` is on disk, as an event would name it.
+        fn on_disk(&self, relative: &str) -> PathBuf {
+            if relative.is_empty() {
+                self.base.clone()
+            } else {
+                self.base.join(relative)
+            }
+        }
+
+        /// What the watch on the directory `watched` remembers, sorted.
+        fn remembered_by(&self, watched: &str) -> Vec<String> {
+            let root = &self.roots[&self.on_disk(watched)];
+            root.seen.iter().map(|path| path.to_string()).collect()
+        }
+    }
+
+    /// A directory closed to whoever is not root, and opened again when this
+    /// is dropped: an assertion that fails meanwhile leaves nothing behind
+    /// that cannot be deleted.
+    #[cfg(unix)]
+    struct Closed(PathBuf);
+
+    #[cfg(unix)]
+    impl Closed {
+        /// `None` for whoever may read it all the same (root): the test has
+        /// nothing to show there.
+        fn new(path: PathBuf) -> Option<Closed> {
+            let closed = Closed(path);
+            closed.set(0o000);
+            std::fs::read_dir(&closed.0).is_err().then_some(closed)
+        }
+
+        fn set(&self, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode));
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            self.set(0o755);
+        }
     }
 
     /// The cases are the rule's own (`contract_path.rs`); the refused ones
@@ -867,38 +1491,101 @@ mod tests {
         }
     }
 
-    /// One path seen, as a batch of its own.
-    fn observe_alone(
-        storage: &mut Storage,
-        relative: &str,
-        recursive: bool,
-    ) -> Vec<(ContractPath, Observed)> {
-        let store = storage.store().clone();
-        observe(storage, &mut store.asking(), relative, recursive)
+    /// The comparison alone: what is remembered, with what is on disk.
+    #[test]
+    fn what_is_remembered_is_compared_with_what_is_on_disk() {
+        let compared = |remembered: &[&str], on_disk: &[&str]| {
+            let compared = compare(&contracts(remembered), &contracts(on_disk));
+            let texts = |paths: &BTreeSet<ContractPath>| -> Vec<String> {
+                paths.iter().map(|path| path.to_string()).collect()
+            };
+            Came {
+                added: texts(&compared.added),
+                changed: texts(&compared.kept),
+                removed: texts(&compared.removed),
+            }
+        };
+
+        assert_eq!(compared(&[], &[]), Came::default());
+        assert_eq!(
+            compared(&[], &["b.yaml", "a.yaml"]),
+            came(&["a.yaml", "b.yaml"], &[], &[])
+        );
+        assert_eq!(
+            compared(&["sub/a.yaml", "a.yaml"], &[]),
+            came(&[], &[], &["a.yaml", "sub/a.yaml"])
+        );
+        assert_eq!(
+            compared(&["a.yaml", "b.yaml"], &["a.yaml", "b.yaml"]),
+            came(&[], &["a.yaml", "b.yaml"], &[])
+        );
+        // Some of each. A name in another case is another name.
+        assert_eq!(
+            compared(
+                &["gone.yaml", "kept.yaml", "sub/gone.yaml", "sub/kept.yaml", "x.yaml"],
+                &["X.yaml", "kept.yaml", "new.yaml", "sub/kept.yaml", "sub/new.yml"],
+            ),
+            came(
+                &["X.yaml", "new.yaml", "sub/new.yml"],
+                &["kept.yaml", "sub/kept.yaml"],
+                &["gone.yaml", "sub/gone.yaml", "x.yaml"],
+            )
+        );
+    }
+
+    /// An event of the debouncer's that says events were lost, naming
+    /// `paths`: FSEvents names the directory, and inotify names none.
+    fn events_lost(paths: &[PathBuf]) -> DebouncedEvent {
+        use notify::event::Flag;
+        let event = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        let named = paths.iter().fold(event, |event, path| event.add_path(path.clone()));
+        DebouncedEvent::new(named, Instant::now())
+    }
+
+    /// The handler keeps the paths of a batch and that events were lost.
+    /// Where the operating system says they were lost is not kept: the
+    /// debouncer gives one such event for a batch, the last, so its path
+    /// does not say where.
+    #[test]
+    fn a_batch_that_says_events_were_lost_is_not_dropped() {
+        use notify::event::{AccessKind, CreateKind};
+        use notify::Event;
+
+        let at = |event: Event| DebouncedEvent::new(event, Instant::now());
+        let made = |path: &str| at(Event::new(EventKind::Create(CreateKind::File)).add_path(path.into()));
+        let read = |path: &str| at(Event::new(EventKind::Access(AccessKind::Any)).add_path(path.into()));
+        let paths = |paths: &[&str]| -> Vec<PathBuf> { paths.iter().map(PathBuf::from).collect() };
+        let heard = |paths: Vec<PathBuf>, lost: bool| Heard { paths, lost };
+
+        assert_eq!(
+            Heard::from_events(vec![made("/base/a.yaml"), read("/base/b.yaml")]),
+            heard(paths(&["/base/a.yaml"]), false)
+        );
+        // With a directory named, or none: lost, and the same either way.
+        let sub = paths(&["/base/sub"]);
+        assert_eq!(
+            Heard::from_events(vec![events_lost(&sub), made("/base/a.yaml")]),
+            heard(paths(&["/base/a.yaml"]), true)
+        );
+        assert_eq!(Heard::from_events(vec![events_lost(&[])]), heard(Vec::new(), true));
     }
 
     /// What the watcher saw is asked the rule before anything is done with it.
     #[test]
     fn a_name_the_rule_refuses_is_passed_by_when_it_is_seen() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let mut storage = Storage::new(dir.path(), NameMode::AsWritten).expect("storage");
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &[("", true)]);
         for file in ["a b.yaml", "my docs/in.yaml", ".git/in.yaml", "sub/ok.yaml"] {
             write(&dir.path().join(file), "kind: Agent\nname: a\n");
         }
 
         for seen in ["a b.yaml", "my docs", "my docs/in.yaml", ".git", ".git/in.yaml"] {
-            assert!(
-                observe_alone(&mut storage, seen, true).is_empty(),
-                "{}",
-                seen
-            );
+            assert_eq!(watching.hear(&[seen]), Came::default(), "{}", seen);
         }
-        assert!(known(&storage).is_empty());
+        assert!(watching.remembered_by("").is_empty());
 
-        let observed = observe_alone(&mut storage, "sub", true);
-        let paths: Vec<&str> = observed.iter().map(|(path, _)| path.as_str()).collect();
-        assert_eq!(paths, vec!["sub/ok.yaml"]);
-        assert_eq!(known(&storage), vec!["sub/ok.yaml"]);
+        assert_eq!(watching.hear(&["sub"]), came(&["sub/ok.yaml"], &[], &[]));
+        assert_eq!(watching.remembered_by(""), ["sub/ok.yaml"]);
     }
 
     #[cfg(unix)]
@@ -915,35 +1602,336 @@ mod tests {
         for file in ["real/in.yaml", "a.yaml", "sub/b.yaml"] {
             write(&dir.path().join(file), "kind: Agent\nname: a\n");
         }
-        let mut storage = Storage::new(dir.path(), NameMode::AsWritten).expect("storage");
-        let removed = |observed: Vec<(ContractPath, Observed)>| -> Vec<String> {
-            let gone = |seen: &Observed| !seen.exists && seen.was_known;
-            assert!(observed.iter().all(|(_, seen)| gone(seen)), "{:?}", observed);
-            observed.iter().map(|(path, _)| path.to_string()).collect()
-        };
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &[("", true)]);
 
         // New links, to a file and to a directory: nothing is taken.
         symlink("real/in.yaml", dir.path().join("new.yaml"));
         symlink("real", dir.path().join("linked"));
         for seen in ["new.yaml", "linked", "linked/in.yaml"] {
-            assert!(
-                observe_alone(&mut storage, seen, true).is_empty(),
-                "{}",
-                seen
-            );
+            assert_eq!(watching.hear(&[seen]), Came::default(), "{}", seen);
         }
 
-        // A known contract, and a known directory, that a link took the
-        // place of: what was there is gone.
+        // A remembered contract, and a directory with one, that a link took
+        // the place of: what was there is gone.
         std::fs::remove_file(dir.path().join("a.yaml")).unwrap();
         symlink("real/in.yaml", dir.path().join("a.yaml"));
         std::fs::remove_dir_all(dir.path().join("sub")).unwrap();
         symlink("real", dir.path().join("sub"));
-        let seen = observe_alone(&mut storage, "a.yaml", false);
-        assert_eq!(removed(seen), ["a.yaml"]);
-        let seen = observe_alone(&mut storage, "sub", true);
-        assert_eq!(removed(seen), ["sub/b.yaml"]);
-        assert_eq!(known(&storage), vec!["real/in.yaml"]);
+        assert_eq!(watching.hear(&["a.yaml"]), came(&[], &[], &["a.yaml"]));
+        assert_eq!(watching.hear(&["sub"]), came(&[], &[], &["sub/b.yaml"]));
+        assert_eq!(watching.remembered_by(""), ["real/in.yaml"]);
+    }
+
+    /// A watch remembers what it covers and no more: the contracts directly
+    /// in the directory for a followed file's, every one under it for a
+    /// followed directory's. Each hears of what it covers.
+    #[test]
+    fn a_watch_remembers_the_one_directory_or_the_tree() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for file in ["a.yaml", "sub/b.yaml", "sub/deep/c.yaml", "tree/d.yaml", "tree/deep/e.yaml"] {
+            write(&dir.path().join(file), "kind: Agent\nname: a\n");
+        }
+        write(&dir.path().join("sub/notes.txt"), "x");
+        let watches = [("", false), ("sub", false), ("tree", true)];
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &watches);
+        assert_eq!(watching.remembered_by(""), ["a.yaml"]);
+        assert_eq!(watching.remembered_by("sub"), ["sub/b.yaml"]);
+        assert_eq!(watching.remembered_by("tree"), ["tree/d.yaml", "tree/deep/e.yaml"]);
+
+        // Deeper than a watch that is not recursive covers: not heard of.
+        write(&dir.path().join("sub/deep/new.yaml"), EDITED);
+        std::fs::remove_file(dir.path().join("sub/deep/c.yaml")).unwrap();
+        let deeper = ["sub/deep/new.yaml", "sub/deep/c.yaml", "sub/deep"];
+        assert_eq!(watching.hear(&deeper), Came::default());
+        assert_eq!(watching.remembered_by("sub"), ["sub/b.yaml"]);
+
+        // Under the tree, at any depth.
+        write(&dir.path().join("tree/deep/er/new.yaml"), EDITED);
+        std::fs::remove_file(dir.path().join("tree/deep/e.yaml")).unwrap();
+        assert_eq!(
+            watching.hear(&["tree/deep/er/new.yaml", "tree/deep/e.yaml", "tree/d.yaml"]),
+            came(&["tree/deep/er/new.yaml"], &["tree/d.yaml"], &["tree/deep/e.yaml"])
+        );
+        assert_eq!(
+            watching.remembered_by("tree"),
+            ["tree/d.yaml", "tree/deep/er/new.yaml"]
+        );
+    }
+
+    /// An event that names a directory still there says what is gone from it
+    /// as well as what came: the directory is walked and compared with what
+    /// is remembered under it. The files here went and came where no watch
+    /// saw them.
+    #[test]
+    fn a_directory_an_event_names_is_compared_both_ways() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for file in ["sub/a.yaml", "sub/deep/b.yaml", "sub/deep/c.yaml", "flat/x.yaml", "flat/y.yaml"] {
+            write(&dir.path().join(file), "kind: Agent\nname: a\n");
+        }
+        write(&dir.path().join("flat/deep/z.yaml"), EDITED);
+        let watches = [("sub", true), ("flat", false)];
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &watches);
+
+        std::fs::remove_file(dir.path().join("sub/a.yaml")).unwrap();
+        std::fs::remove_file(dir.path().join("sub/deep/b.yaml")).unwrap();
+        write(&dir.path().join("sub/n.yaml"), EDITED);
+        write(&dir.path().join("sub/deep/new.yaml"), EDITED);
+        write(&dir.path().join("sub/deep/er/new.yaml"), EDITED);
+
+        // A directory under a recursive watch: what is under it, and no
+        // more. What is there as before is not reported.
+        assert_eq!(
+            watching.hear(&["sub/deep"]),
+            came(
+                &["sub/deep/er/new.yaml", "sub/deep/new.yaml"],
+                &[],
+                &["sub/deep/b.yaml"]
+            )
+        );
+        assert_eq!(
+            watching.remembered_by("sub"),
+            ["sub/a.yaml", "sub/deep/c.yaml", "sub/deep/er/new.yaml", "sub/deep/new.yaml"]
+        );
+        // The watched directory itself.
+        assert_eq!(
+            watching.hear(&["sub"]),
+            came(&["sub/n.yaml"], &[], &["sub/a.yaml"])
+        );
+        assert_eq!(watching.hear(&["sub"]), Came::default());
+
+        // The directory of a watch that is not recursive is listed: what is
+        // directly in it, and nothing below.
+        std::fs::remove_file(dir.path().join("flat/x.yaml")).unwrap();
+        std::fs::remove_file(dir.path().join("flat/deep/z.yaml")).unwrap();
+        write(&dir.path().join("flat/w.yaml"), EDITED);
+        write(&dir.path().join("flat/deep/q.yaml"), EDITED);
+        assert_eq!(watching.hear(&["flat/deep"]), Came::default());
+        assert_eq!(
+            watching.hear(&["flat"]),
+            came(&["flat/w.yaml"], &[], &["flat/x.yaml"])
+        );
+        assert_eq!(watching.remembered_by("flat"), ["flat/w.yaml", "flat/y.yaml"]);
+    }
+
+    /// A directory may be named like a contract. When it goes, what was
+    /// under it is swept as under any other; and a contract and a directory
+    /// that take each other's place take what was there with them.
+    #[test]
+    fn a_directory_named_like_a_contract_is_swept_when_it_goes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for file in [
+            "x.yaml/in.yaml",
+            "x.yaml/deep/two.yaml",
+            // Names that start as the directory's does, and are not in it.
+            "x.yaml-other.yaml",
+            "x.yaml.bak.yaml",
+            "x.yamlx/in.yaml",
+        ] {
+            write(&dir.path().join(file), "kind: Agent\nname: a\n");
+        }
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &[("", true)]);
+        let beside = ["x.yaml-other.yaml", "x.yaml.bak.yaml", "x.yamlx/in.yaml"];
+
+        std::fs::remove_dir_all(dir.path().join("x.yaml")).unwrap();
+        assert_eq!(
+            watching.hear(&["x.yaml"]),
+            came(&[], &[], &["x.yaml/deep/two.yaml", "x.yaml/in.yaml"])
+        );
+        assert_eq!(watching.remembered_by(""), beside);
+
+        // A contract there now.
+        write(&dir.path().join("x.yaml"), EDITED);
+        assert_eq!(watching.hear(&["x.yaml"]), came(&["x.yaml"], &[], &[]));
+        // A directory in its place: the contract is gone, and what is in the
+        // directory is new.
+        std::fs::remove_file(dir.path().join("x.yaml")).unwrap();
+        write(&dir.path().join("x.yaml/in.yaml"), EDITED);
+        assert_eq!(
+            watching.hear(&["x.yaml"]),
+            came(&["x.yaml/in.yaml"], &[], &["x.yaml"])
+        );
+        // And a contract in the directory's place, in one batch.
+        std::fs::remove_dir_all(dir.path().join("x.yaml")).unwrap();
+        write(&dir.path().join("x.yaml"), EDITED);
+        assert_eq!(
+            watching.hear(&["x.yaml"]),
+            came(&["x.yaml"], &[], &["x.yaml/in.yaml"])
+        );
+        let mut with_it = vec!["x.yaml"];
+        with_it.extend(beside);
+        assert_eq!(watching.remembered_by(""), with_it);
+
+        // Under a watch that is not recursive, a directory that takes a
+        // remembered contract's place takes it away, and is not looked into.
+        let mut flat = Remembering::new(dir.path(), NameMode::AsWritten, &[("", false)]);
+        assert_eq!(
+            flat.remembered_by(""),
+            ["x.yaml", "x.yaml-other.yaml", "x.yaml.bak.yaml"]
+        );
+        std::fs::remove_file(dir.path().join("x.yaml")).unwrap();
+        write(&dir.path().join("x.yaml/in.yaml"), EDITED);
+        assert_eq!(flat.hear(&["x.yaml"]), came(&[], &[], &["x.yaml"]));
+        assert_eq!(flat.remembered_by(""), ["x.yaml-other.yaml", "x.yaml.bak.yaml"]);
+    }
+
+    /// A path covered by two watches, one inside the other, is brought in
+    /// line in both and reported once. It was known if either remembered it.
+    #[test]
+    fn a_path_under_two_watches_is_remembered_by_both_and_reported_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for file in ["sub/a.yaml", "sub/deep/b.yaml", "top.yaml"] {
+            write(&dir.path().join(file), "kind: Agent\nname: a\n");
+        }
+        let watches = [("", true), ("sub", false), ("sub/deep", true)];
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &watches);
+
+        write(&dir.path().join("sub/new.yaml"), EDITED);
+        write(&dir.path().join("sub/deep/new.yaml"), EDITED);
+        assert_eq!(
+            watching.hear(&["sub/new.yaml", "sub/deep/new.yaml"]),
+            came(&["sub/deep/new.yaml", "sub/new.yaml"], &[], &[])
+        );
+        assert_eq!(watching.remembered_by("sub"), ["sub/a.yaml", "sub/new.yaml"]);
+        assert_eq!(
+            watching.remembered_by("sub/deep"),
+            ["sub/deep/b.yaml", "sub/deep/new.yaml"]
+        );
+        assert_eq!(watching.remembered_by("").len(), 5);
+        // Heard of again, each is there as before.
+        assert_eq!(
+            watching.hear(&["sub/new.yaml", "sub/deep/new.yaml"]),
+            came(&[], &["sub/deep/new.yaml", "sub/new.yaml"], &[])
+        );
+
+        // One watch that does not remember it (its walk failed, say): the
+        // other does, so it was known, and now both do.
+        let base = watching.on_disk("");
+        watching.roots.get_mut(&base).unwrap().seen.clear();
+        assert_eq!(watching.hear(&["sub/a.yaml"]), came(&[], &["sub/a.yaml"], &[]));
+        assert_eq!(watching.remembered_by(""), ["sub/a.yaml"]);
+        // A directory compared: what the outer watch lacks comes in without
+        // a word where the inner one remembered it.
+        assert_eq!(watching.hear(&["sub/deep"]), Came::default());
+        assert_eq!(
+            watching.remembered_by(""),
+            ["sub/a.yaml", "sub/deep/b.yaml", "sub/deep/new.yaml"]
+        );
+
+        // A directory that goes is gone from every watch, the one on it too.
+        std::fs::remove_dir_all(dir.path().join("sub")).unwrap();
+        assert_eq!(
+            watching.hear(&["sub"]),
+            came(
+                &[],
+                &[],
+                &["sub/a.yaml", "sub/deep/b.yaml", "sub/deep/new.yaml", "sub/new.yaml"]
+            )
+        );
+        assert!(watching.remembered_by("sub").is_empty());
+        assert!(watching.remembered_by("sub/deep").is_empty());
+        assert!(watching.remembered_by("").is_empty());
+    }
+
+    /// The operating system says events were lost: every watched directory
+    /// is compared with the disk, whatever directory it names, and every
+    /// contract still there is reported as changed, since its text may have
+    /// changed unseen.
+    #[test]
+    fn where_events_were_lost_the_disk_is_compared_and_the_rest_is_changed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for file in [
+            "sub/a.yaml",
+            "sub/b.yaml",
+            "sub/deep/c.yaml",
+            "other/x.yaml",
+            "other/y.yaml",
+            "lone.yaml",
+        ] {
+            write(&dir.path().join(file), "kind: Agent\nname: a\n");
+        }
+        let watches = [("sub", true), ("other", false), ("", false)];
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &watches);
+        // Where no watch saw it.
+        std::fs::remove_file(dir.path().join("sub/a.yaml")).unwrap();
+        write(&dir.path().join("sub/deep/new.yaml"), EDITED);
+        write(&dir.path().join("top.yaml"), EDITED);
+        std::fs::remove_file(dir.path().join("other/x.yaml")).unwrap();
+
+        // The event names `sub`, and events were lost under `other` too: the
+        // debouncer gives one such event, with the last directory's path.
+        // So the watch on `other` is looked at as well, and the one on the
+        // base directory.
+        let named = [watching.on_disk("sub")];
+        assert_eq!(
+            watching.hear_events(vec![events_lost(&named)]),
+            came(
+                &["sub/deep/new.yaml", "top.yaml"],
+                &["lone.yaml", "other/y.yaml", "sub/b.yaml", "sub/deep/c.yaml"],
+                &["other/x.yaml", "sub/a.yaml"]
+            )
+        );
+        assert_eq!(watching.remembered_by("other"), ["other/y.yaml"]);
+        assert_eq!(
+            watching.remembered_by("sub"),
+            ["sub/b.yaml", "sub/deep/c.yaml", "sub/deep/new.yaml"]
+        );
+        assert_eq!(watching.remembered_by(""), ["lone.yaml", "top.yaml"]);
+
+        // With no directory named, the same: every watch. A watched
+        // directory that is gone takes what it remembered.
+        std::fs::remove_dir_all(dir.path().join("other")).unwrap();
+        assert_eq!(
+            watching.hear_events(vec![events_lost(&[])]),
+            came(
+                &[],
+                &["lone.yaml", "sub/b.yaml", "sub/deep/c.yaml", "sub/deep/new.yaml", "top.yaml"],
+                &["other/y.yaml"]
+            )
+        );
+        assert!(watching.remembered_by("other").is_empty());
+
+        // A batch with no such word reports nothing of what is as it was.
+        assert_eq!(watching.hear(&["sub", ""]), Came::default());
+    }
+
+    /// A walk or a listing the disk fails says nothing of what is there: the
+    /// watch is left as it was, and catches up when it can be read.
+    #[test]
+    #[cfg(unix)]
+    fn a_directory_that_cannot_be_read_changes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for file in ["sub/a.yaml", "sub/closed/b.yaml", "flat/c.yaml"] {
+            write(&dir.path().join(file), "kind: Agent\nname: a\n");
+        }
+        let watches = [("sub", true), ("flat", false)];
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &watches);
+
+        write(&dir.path().join("sub/new.yaml"), EDITED);
+        std::fs::remove_file(dir.path().join("sub/a.yaml")).unwrap();
+        write(&dir.path().join("flat/new.yaml"), EDITED);
+        let Some(closed) = Closed::new(dir.path().join("sub/closed")) else {
+            return;
+        };
+        let Some(flat) = Closed::new(dir.path().join("flat")) else {
+            return;
+        };
+
+        // The walk fails whole, and the listing fails: nothing is taken and
+        // nothing forgotten, with or without events lost.
+        for seen in ["sub", "sub/closed", "flat"] {
+            assert_eq!(watching.hear(&[seen]), Came::default(), "{}", seen);
+        }
+        assert_eq!(watching.hear_lost(), Came::default());
+        assert_eq!(watching.remembered_by("sub"), ["sub/a.yaml", "sub/closed/b.yaml"]);
+        assert_eq!(watching.remembered_by("flat"), ["flat/c.yaml"]);
+
+        // Once they can be read, the next look catches up.
+        drop(closed);
+        drop(flat);
+        assert_eq!(
+            watching.hear(&["sub", "flat"]),
+            came(&["flat/new.yaml", "sub/new.yaml"], &[], &["sub/a.yaml"])
+        );
     }
 
     #[tokio::test]
@@ -970,18 +1958,21 @@ mod tests {
     async fn followed_dir_reports_adds_changes_and_removes() {
         let fx = Fixture::new(&["sub/one.yaml", "other.yaml"]);
         let mut sub = fx.subscribe("dir=sub").await;
+        assert_eq!(fx.remembered_by("sub"), ["sub/one.yaml"]);
 
         write(&fx.path("sub/two.yaml"), "kind: Agent\nname: two\n");
         write(&fx.path("sub/deep/three.yml"), "kind: Agent\nname: three\n");
         let got = until(&mut sub, |b| b.added.len() == 2).await;
         assert_eq!(got.added, set(&["sub/deep/three.yml", "sub/two.yaml"]));
 
-        // New files are in the path map, so GET would serve them.
-        {
-            let storage = fx.storage.read().await;
-            assert!(loads(&storage, "sub/two.yaml"));
-            assert!(loads(&storage, "sub/deep/three.yml"));
-        }
+        // New files are served, as any file on disk is, and the watch
+        // remembers them.
+        assert!(fx.serves("sub/two.yaml"));
+        assert!(fx.serves("sub/deep/three.yml"));
+        assert_eq!(
+            fx.remembered_by("sub"),
+            ["sub/deep/three.yml", "sub/one.yaml", "sub/two.yaml"]
+        );
         drain(&mut sub).await;
 
         write(&fx.path("sub/one.yaml"), "kind: Agent\nname: one-b\n");
@@ -991,7 +1982,8 @@ mod tests {
         std::fs::remove_file(fx.path("sub/one.yaml")).unwrap();
         let got = until(&mut sub, |b| b.removed.contains("sub/one.yaml")).await;
         assert!(got.added.is_empty(), "{:?}", got);
-        assert!(!loads(&*fx.storage.read().await, "sub/one.yaml"));
+        assert!(!fx.serves("sub/one.yaml"));
+        assert_eq!(fx.remembered_by("sub"), ["sub/deep/three.yml", "sub/two.yaml"]);
         drain(&mut sub).await;
 
         // Removing a whole directory removes everything under it.
@@ -1003,6 +1995,7 @@ mod tests {
         write(&fx.path("sub/notes.txt"), "x");
         write(&fx.path("other.yaml"), "kind: Agent\nname: other-b\n");
         assert_eq!(drain(&mut sub).await, ChangeBatch::default());
+        assert_eq!(fx.remembered_by("sub"), ["sub/two.yaml"]);
     }
 
     #[tokio::test]
@@ -1013,11 +2006,13 @@ mod tests {
         std::fs::remove_file(fx.path("kube.yaml")).unwrap();
         until(&mut sub, |b| b.removed.contains("kube.yaml")).await;
         drain(&mut sub).await;
+        assert!(fx.remembered().is_empty());
 
         write(&fx.path("kube.yaml"), "kind: Agent\nname: back\n");
         let got = until(&mut sub, |b| b.changed.contains("kube.yaml")).await;
         assert!(got.added.is_empty(), "{:?}", got);
-        assert!(loads(&*fx.storage.read().await, "kube.yaml"));
+        assert!(fx.serves("kube.yaml"));
+        assert_eq!(fx.remembered(), ["kube.yaml"]);
     }
 
     #[tokio::test]
@@ -1069,6 +2064,188 @@ mod tests {
         assert!(fx.manager.shared.lock().subscribers.is_empty());
     }
 
+    /// What a watch remembers goes with the watch, and a later one starts
+    /// from the disk: what was made while nothing watched is there as
+    /// before when it is edited, and what was removed is new when it comes
+    /// back.
+    #[tokio::test]
+    async fn a_later_watch_starts_from_the_disk() {
+        let fx = Fixture::new(&["sub/old.yaml", "sub/stays.yaml", "gone.yaml"]);
+        let first = fx.subscribe("dir=sub&file=gone.yaml").await;
+        assert_eq!(fx.remembered_by("sub"), ["sub/old.yaml", "sub/stays.yaml"]);
+        assert_eq!(fx.remembered_by(""), ["gone.yaml"]);
+        drop(first);
+        assert!(fx.manager.watched().is_empty());
+        assert!(fx.remembered().is_empty());
+
+        // Nobody watches.
+        write(&fx.path("sub/new.yaml"), "kind: Agent\nname: new\n");
+        write(&fx.path("lone.yaml"), "kind: Agent\nname: lone\n");
+        std::fs::remove_file(fx.path("sub/old.yaml")).unwrap();
+        std::fs::remove_file(fx.path("gone.yaml")).unwrap();
+        // Served all the same: every read looks at the disk.
+        assert!(fx.serves("sub/new.yaml") && !fx.serves("sub/old.yaml"));
+        // Let the disk's word of that pass before anything watches again.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let mut sub = fx.subscribe("dir=sub&file=lone.yaml&file=gone.yaml").await;
+        assert_eq!(fx.remembered_by("sub"), ["sub/new.yaml", "sub/stays.yaml"]);
+        assert_eq!(fx.remembered_by(""), ["lone.yaml"]);
+
+        // The one made is there as before, and the one removed is new.
+        write(&fx.path("sub/new.yaml"), EDITED);
+        write(&fx.path("sub/old.yaml"), EDITED);
+        let got = heard(&mut sub, |b| {
+            b.changed.contains("sub/new.yaml") && b.added.contains("sub/old.yaml")
+        })
+        .await;
+        assert_eq!(got.added, set(&["sub/old.yaml"]));
+        assert!(got.removed.is_empty(), "{:?}", got);
+
+        // Their later removal is reported, since the watches remember them.
+        std::fs::remove_file(fx.path("sub/new.yaml")).unwrap();
+        std::fs::remove_file(fx.path("lone.yaml")).unwrap();
+        let got = until(&mut sub, |b| b.removed.len() == 2).await;
+        assert_eq!(got.removed, set(&["lone.yaml", "sub/new.yaml"]));
+    }
+
+    /// A watch that goes from one directory to the tree below it takes the
+    /// rest of the tree then, and one that goes back keeps only the one
+    /// directory's.
+    #[tokio::test]
+    async fn a_watch_that_comes_to_cover_the_tree_takes_the_rest_of_it() {
+        let fx = Fixture::new(&["sub/a.yaml", "sub/b.yaml", "sub/deep/c.yaml"]);
+        let file = fx.subscribe("file=sub/a.yaml").await;
+        assert_eq!(fx.manager.watched(), vec![(fx.base().join("sub"), false)]);
+        assert_eq!(fx.remembered_by("sub"), ["sub/a.yaml", "sub/b.yaml"]);
+        // Made where the watch does not look.
+        write(&fx.path("sub/deep/er/d.yaml"), EDITED);
+
+        let mut whole = fx.subscribe("dir=sub").await;
+        assert_eq!(fx.manager.watched(), vec![(fx.base().join("sub"), true)]);
+        let deep = ["sub/deep/c.yaml", "sub/deep/er/d.yaml"];
+        assert_eq!(
+            fx.remembered_by("sub"),
+            ["sub/a.yaml", "sub/b.yaml", deep[0], deep[1]]
+        );
+
+        // So each contract under a directory that goes is reported.
+        std::fs::remove_dir_all(fx.path("sub/deep")).unwrap();
+        let got = heard(&mut whole, |b| b.removed.len() == 2).await;
+        assert_eq!(got.removed, set(&deep));
+        // Nothing is new. (The disk may speak late of a file made before
+        // the watch covered it: it is remembered by then, so that is a
+        // change, and nothing is asked of `changed` here.)
+        assert!(got.added.is_empty(), "{:?}", got);
+
+        // Back to the one directory.
+        write(&fx.path("sub/deep/again.yaml"), EDITED);
+        until(&mut whole, |b| b.added.contains("sub/deep/again.yaml")).await;
+        drop(whole);
+        assert_eq!(fx.manager.watched(), vec![(fx.base().join("sub"), false)]);
+        assert_eq!(fx.remembered_by("sub"), ["sub/a.yaml", "sub/b.yaml"]);
+        drop(file);
+        assert!(fx.remembered().is_empty());
+    }
+
+    /// Where events were lost, given to the watcher directly: under every
+    /// watch, what came and what went is reported, and every other contract
+    /// remembered is changed. Real events arrive as well, and the disk may
+    /// still speak of the files the fixture made, so only what cannot come
+    /// of those is asked exactly.
+    #[tokio::test]
+    async fn a_rescan_reports_what_came_what_went_and_the_rest_as_changed() {
+        let files = ["sub/a.yaml", "sub/b.yaml", "sub/deep/c.yaml", "other/x.yaml"];
+        let fx = Fixture::new(&files);
+        let mut whole = fx.subscribe("dir=sub").await;
+        let mut other = fx.subscribe("dir=other").await;
+        // Under `other`, what no event of the operating system's can say:
+        // forgotten on disk, remembered here.
+        let ghost = contract("other/ghost.yaml");
+        for root in fx.manager.shared.lock().roots.values_mut() {
+            if root.name.as_str() == "other" {
+                root.seen.insert(ghost.clone());
+            }
+        }
+
+        std::fs::remove_file(fx.path("sub/a.yaml")).unwrap();
+        write(&fx.path("sub/new.yaml"), EDITED);
+        fx.manager.shared.rescan().await;
+
+        let rest = set(&["sub/b.yaml", "sub/deep/c.yaml"]);
+        let got = heard(&mut whole, |b| {
+            b.changed.is_superset(&rest)
+                && b.removed.contains("sub/a.yaml")
+                && b.added.contains("sub/new.yaml")
+        })
+        .await;
+        assert_eq!(got.removed, set(&["sub/a.yaml"]));
+        assert_eq!(got.added, set(&["sub/new.yaml"]));
+        assert!(got.changed.is_superset(&rest), "{:?}", got);
+        assert_eq!(
+            fx.remembered_by("sub"),
+            ["sub/b.yaml", "sub/deep/c.yaml", "sub/new.yaml"]
+        );
+
+        // Every watch was looked at: the one on `other` too, where nothing
+        // happened that an event told of.
+        let got = heard(&mut other, |b| {
+            b.removed.contains("other/ghost.yaml") && b.changed.contains("other/x.yaml")
+        })
+        .await;
+        assert_eq!(got.removed, set(&["other/ghost.yaml"]));
+        assert_eq!(got.changed, set(&["other/x.yaml"]));
+        assert!(got.added.is_empty(), "{:?}", got);
+        assert_eq!(fx.remembered_by("other"), ["other/x.yaml"]);
+    }
+
+    /// An event the operating system did not give, given to `dispatch`
+    /// directly: a watched directory an event names is compared with what
+    /// is remembered, so what went from it unheard is reported. (That what
+    /// is there as before is not reported is asked without the operating
+    /// system, in `a_directory_an_event_names_is_compared_both_ways`: here
+    /// the disk may still speak of the files the fixture made.)
+    #[tokio::test]
+    async fn dispatch_compares_a_watched_directory_an_event_names() {
+        let fx = Fixture::new(&["sub/a.yaml", "sub/b.yaml"]);
+        let mut whole = fx.subscribe("dir=sub").await;
+        // As if the watch had missed it: forgotten on disk, remembered here.
+        let ghost = contract("sub/ghost.yaml");
+        for root in fx.manager.shared.lock().roots.values_mut() {
+            root.seen.insert(ghost.clone());
+        }
+
+        fx.manager.shared.dispatch(vec![fx.base().join("sub")]).await;
+        let got = heard(&mut whole, |b| !b.removed.is_empty()).await;
+        assert_eq!(got.removed, set(&["sub/ghost.yaml"]));
+        assert!(got.added.is_empty(), "{:?}", got);
+        assert_eq!(fx.remembered_by("sub"), ["sub/a.yaml", "sub/b.yaml"]);
+    }
+
+    /// A watch whose directory could not be walked when it was taken is
+    /// taken all the same, and remembers nothing until it hears.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_watch_is_taken_when_its_tree_cannot_be_walked() {
+        let fx = Fixture::new(&["sub/a.yaml", "sub/closed/b.yaml"]);
+        let Some(closed) = Closed::new(fx.path("sub/closed")) else {
+            return;
+        };
+        let taken = fx.manager.subscribe(fx.follow("dir=sub")).await;
+        let mut sub = taken.expect("a subscription");
+        // Asked before this test waits for anything, so before a batch can
+        // be applied: the disk may still speak of the files the fixture
+        // made, and a contract it names is remembered from then on.
+        assert_eq!(fx.manager.watched(), vec![(fx.base().join("sub"), true)]);
+        assert!(fx.remembered_by("sub").is_empty());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        drop(closed);
+        write(&fx.path("sub/a.yaml"), EDITED);
+        let got = until(&mut sub, |b| b.added.contains("sub/a.yaml")).await;
+        assert!(got.removed.is_empty(), "{:?}", got);
+    }
+
     /// Whether the file system `dir` is on tells `probe` from `PROBE`: found
     /// out by making one and looking for the other, following nothing.
     fn tells_case_apart(dir: &Path) -> bool {
@@ -1091,6 +2268,7 @@ mod tests {
             println!("this file system tells case apart: the test does not apply");
             return;
         }
+        println!("this file system does not tell case apart: the test applies");
         for (query, sentence) in [
             ("dir=SUB", "'SUB' is spelled 'sub' on disk"),
             ("dir=sub/Deep", "'sub/Deep' is spelled 'sub/deep' on disk"),
@@ -1123,17 +2301,15 @@ mod tests {
             assert!(fx.manager.watched().is_empty(), "{}", query);
             assert!(fx.manager.shared.lock().subscribers.is_empty());
         }
-        // Nothing was adopted under another spelling.
-        assert_eq!(
-            known(&*fx.storage.read().await),
-            vec!["b.yaml", "sub/deep/two.yaml", "sub/one.yaml"]
-        );
+        // Nothing is remembered under any spelling: no watch was taken.
+        assert!(fx.remembered().is_empty());
 
         // As the disk spells it, the directory is followed, under its one
         // name.
         let mut whole = fx.subscribe("dir=sub").await;
         let mut file = fx.subscribe("file=sub/one.yaml").await;
         assert_eq!(fx.manager.watched(), vec![(fx.base().join("sub"), true)]);
+        assert_eq!(fx.remembered(), ["sub/deep/two.yaml", "sub/one.yaml"]);
         write(&fx.path("sub/one.yaml"), EDITED);
         write(&fx.path("sub/deep/two.yaml"), EDITED);
         let got = until(&mut whole, |b| b.changed.len() == 2).await;
@@ -1149,7 +2325,7 @@ mod tests {
     async fn in_lowercase_mode_a_capital_on_disk_is_not_followed() {
         let files = ["Caps/a.yaml", "Upper.yaml", "low/b.yaml", "low/Deep/c.yaml"];
         let fx = Fixture::in_mode(&files, NameMode::Lowercase);
-        assert_eq!(known(&*fx.storage.read().await), vec!["low/b.yaml"]);
+        assert_eq!(fx.on_disk(), ["low/b.yaml"]);
 
         let capital = "has a capital letter, and this server takes lowercase names";
         for (query, path) in [
@@ -1163,6 +2339,7 @@ mod tests {
         }
 
         let mut sub = fx.subscribe("dir=").await;
+        assert_eq!(fx.remembered(), ["low/b.yaml"]);
         write(&fx.path("Caps/a.yaml"), EDITED);
         write(&fx.path("Caps/new.yaml"), EDITED);
         write(&fx.path("Upper.yaml"), EDITED);
@@ -1175,7 +2352,7 @@ mod tests {
         let got = heard(&mut sub, |b| b.changed.contains("low/b.yaml")).await;
         assert_eq!(got.changed, set(&["low/b.yaml"]));
         assert!(got.added.is_empty() && got.removed.is_empty(), "{:?}", got);
-        assert_eq!(known(&*fx.storage.read().await), vec!["low/b.yaml"]);
+        assert_eq!(fx.remembered(), ["low/b.yaml"]);
 
         // A directory with a capital that goes away takes nothing with it.
         std::fs::remove_dir_all(fx.path("Caps")).unwrap();
@@ -1186,27 +2363,16 @@ mod tests {
         assert!(got.changed.is_subset(&set(&["low/b.yaml"])), "{:?}", got);
     }
 
-    /// The whole of what a subscriber hears: until `done` holds, and then
-    /// whatever follows within QUIET.
-    async fn heard(sub: &mut Subscription, done: impl Fn(&ChangeBatch) -> bool) -> ChangeBatch {
-        let mut all = until(sub, done).await;
-        let rest = drain(sub).await;
-        all.added.extend(rest.added);
-        all.changed.extend(rest.changed);
-        all.removed.extend(rest.removed);
-        all
-    }
-
-    /// The path map holds no spelling the disk does not have: every contract
-    /// in it is one a request reaches.
-    async fn assert_the_map_is_spelled_as_the_disk(fx: &Fixture) {
-        let storage = fx.storage.read().await;
-        for contract in storage.list_contracts() {
-            let reached = storage.store().reach(&contract.as_dir());
+    /// The watches remember no spelling the disk does not have: every
+    /// contract one remembers is one a request reaches.
+    fn assert_what_is_remembered_is_spelled_as_the_disk(fx: &Fixture) {
+        for remembered in fx.remembered() {
+            let path = DirPath::parse(&remembered, fx.store.name_mode()).expect("a path");
+            let reached = fx.store.reach(&path);
             assert!(
                 matches!(reached, Ok(There::File)),
                 "{}: {:?}",
-                contract,
+                remembered,
                 reached
             );
         }
@@ -1230,6 +2396,7 @@ mod tests {
             println!("this file system tells case apart: the test does not apply");
             return;
         }
+        println!("this file system does not tell case apart: the test applies");
         let mut whole = fx.subscribe("dir=").await;
         let mut file = fx.subscribe("file=ok.yaml").await;
 
@@ -1258,11 +2425,13 @@ mod tests {
             to_whole.added
         );
 
+        // What is remembered is what was heard: the old spelling is
+        // forgotten, and the new one is there only if the disk named it.
         let mut expected: Vec<String> = to_whole.added.iter().cloned().collect();
         expected.push("other.yaml".to_string());
-        assert_eq!(known(&*fx.storage.read().await), expected);
-        assert_the_map_is_spelled_as_the_disk(&fx).await;
-        assert!(!loads(&*fx.storage.read().await, "ok.yaml"));
+        assert_eq!(fx.remembered(), expected);
+        assert_what_is_remembered_is_spelled_as_the_disk(&fx);
+        assert!(!fx.serves("ok.yaml"));
 
         // A later write to it is not heard under the old spelling either.
         write(&fx.path("OK.yaml"), EDITED);
@@ -1272,7 +2441,7 @@ mod tests {
             assert_nothing_new_under(&got, "ok.yaml");
             assert!(got.removed.is_empty(), "{:?}", got);
         }
-        assert_the_map_is_spelled_as_the_disk(&fx).await;
+        assert_what_is_remembered_is_spelled_as_the_disk(&fx);
     }
 
     #[tokio::test]
@@ -1285,7 +2454,7 @@ mod tests {
         a_file_renamed_in_case_alone_is_removed(NameMode::Lowercase).await;
     }
 
-    /// `mv low Low`: every contract known under `low/` is removed, for
+    /// `mv low Low`: every contract remembered under `low/` is removed, for
     /// whoever follows the directory above it, the directory itself, or a
     /// file in it.
     #[tokio::test]
@@ -1295,6 +2464,7 @@ mod tests {
             println!("this file system tells case apart: the test does not apply");
             return;
         }
+        println!("this file system does not tell case apart: the test applies");
         let both = set(&["low/b.yaml", "low/c.yaml"]);
         let mut whole = fx.subscribe("dir=").await;
         let mut under = fx.subscribe("dir=low").await;
@@ -1322,13 +2492,14 @@ mod tests {
             to_whole
         );
         println!("after the rename, added: {:?}", to_whole.added);
-        assert_the_map_is_spelled_as_the_disk(&fx).await;
-        let known = known(&*fx.storage.read().await);
+        assert_what_is_remembered_is_spelled_as_the_disk(&fx);
+        let remembered = fx.remembered();
         assert!(
-            !known.iter().any(|path| path.starts_with("low/")),
+            !remembered.iter().any(|path| path.starts_with("low/")),
             "{:?}",
-            known
+            remembered
         );
+        assert!(fx.remembered_by("low").is_empty());
     }
 
     /// The same with nobody following the directory above: the watch is on
@@ -1340,12 +2511,14 @@ mod tests {
             println!("this file system tells case apart: the test does not apply");
             return;
         }
+        println!("this file system does not tell case apart: the test applies");
         let mut file = fx.subscribe("file=low/b.yaml").await;
+        assert_eq!(fx.remembered(), ["low/b.yaml", "low/c.yaml"]);
         std::fs::rename(fx.path("low"), fx.path("Low")).unwrap();
         let got = heard(&mut file, |b| b.removed.contains("low/b.yaml")).await;
         assert_eq!(got.removed, set(&["low/b.yaml"]));
         assert!(got.added.is_empty() && got.changed.is_empty(), "{:?}", got);
-        assert_the_map_is_spelled_as_the_disk(&fx).await;
+        assert!(fx.remembered().is_empty());
     }
 
     /// A file made in a directory after it was renamed in case alone is
@@ -1357,6 +2530,7 @@ mod tests {
             println!("this file system tells case apart: the test does not apply");
             return;
         }
+        println!("this file system does not tell case apart: the test applies");
         let mut whole = fx.subscribe("dir=").await;
         let mut under = fx.subscribe("dir=sub").await;
 
@@ -1376,19 +2550,23 @@ mod tests {
         assert_eq!(to_under, ChangeBatch::default());
         println!("after the new file, added: {:?}", to_whole.added);
 
-        assert_the_map_is_spelled_as_the_disk(&fx).await;
-        let known = known(&*fx.storage.read().await);
+        assert_what_is_remembered_is_spelled_as_the_disk(&fx);
+        let remembered = fx.remembered();
         assert!(
-            !known.iter().any(|path| path.starts_with("sub/")),
+            !remembered.iter().any(|path| path.starts_with("sub/")),
             "{:?}",
-            known
+            remembered
         );
-        assert!(known.contains(&"beside.yaml".to_string()), "{:?}", known);
+        assert!(
+            remembered.contains(&"beside.yaml".to_string()),
+            "{:?}",
+            remembered
+        );
     }
 
-    /// What `dispatch` does with a batch, without the operating system: the
-    /// paths a rename in case alone may name, old spelling and new, asked of
-    /// one run of questions.
+    /// What a batch comes to, without the operating system: the paths a
+    /// rename in case alone may name, old spelling and new, asked of one run
+    /// of questions.
     #[test]
     fn a_path_seen_under_a_spelling_the_disk_no_longer_lists_is_not_there() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1399,49 +2577,35 @@ mod tests {
             println!("this file system tells case apart: the test does not apply");
             return;
         }
-        let paths = |observed: &[(ContractPath, Observed)], exists: bool, was_known: bool| {
-            let is_so = |seen: &Observed| seen.exists == exists && seen.was_known == was_known;
-            assert!(
-                observed.iter().all(|(_, seen)| is_so(seen)),
-                "{:?}",
-                observed
-            );
-            let paths: Vec<String> = observed.iter().map(|(path, _)| path.to_string()).collect();
-            paths
-        };
+        println!("this file system does not tell case apart: the test applies");
         for mode in [NameMode::AsWritten, NameMode::Lowercase] {
-            let mut storage = Storage::new(dir.path(), mode).expect("storage");
+            let mut watching = Remembering::new(dir.path(), mode, &[("", true)]);
             for (from, to) in [("ok.yaml", "OK.yaml"), ("low", "Low"), ("sub", "Sub")] {
                 std::fs::rename(dir.path().join(from), dir.path().join(to)).unwrap();
             }
             write(&dir.path().join("Sub/new.yaml"), EDITED);
 
-            let store = storage.store().clone();
+            let store = watching.store.clone();
             let mut asking = store.asking();
-            let mut see = |relative: &str, recursive: bool| {
-                observe(&mut storage, &mut asking, relative, recursive)
-            };
-            // The old spellings: what was known is removed, and what was not
-            // is nothing.
-            assert_eq!(paths(&see("ok.yaml", false), false, true), ["ok.yaml"]);
-            assert_eq!(
-                paths(&see("low", true), false, true),
-                ["low/b.yaml", "low/c.yaml"]
-            );
-            assert!(see("sub/new.yaml", true).is_empty());
-            assert_eq!(paths(&see("sub/a.yaml", true), false, true), ["sub/a.yaml"]);
-            assert!(see("sub", true).is_empty());
+            let mut see = |relative: &str| watching.hear_in(&mut asking, &[relative]);
+            // The old spellings: what was remembered is removed, and what
+            // was not is nothing.
+            assert_eq!(see("ok.yaml"), came(&[], &[], &["ok.yaml"]));
+            assert_eq!(see("low"), came(&[], &[], &["low/b.yaml", "low/c.yaml"]));
+            assert_eq!(see("sub/new.yaml"), Came::default());
+            assert_eq!(see("sub/a.yaml"), came(&[], &[], &["sub/a.yaml"]));
+            assert_eq!(see("sub"), Came::default());
             // The new ones: taken as written, passed by in lowercase mode.
-            let renamed = paths(&see("OK.yaml", true), true, false);
-            let moved = paths(&see("Sub", true), true, false);
+            let renamed = see("OK.yaml");
+            let moved = see("Sub");
             match mode {
                 NameMode::AsWritten => {
-                    assert_eq!(renamed, ["OK.yaml"]);
-                    assert_eq!(moved, ["Sub/a.yaml", "Sub/new.yaml"]);
+                    assert_eq!(renamed, came(&["OK.yaml"], &[], &[]));
+                    assert_eq!(moved, came(&["Sub/a.yaml", "Sub/new.yaml"], &[], &[]));
                 }
                 NameMode::Lowercase => {
-                    assert!(renamed.is_empty() && moved.is_empty());
-                    assert!(known(&storage).is_empty());
+                    assert_eq!((renamed, moved), (Came::default(), Came::default()));
+                    assert!(watching.remembered_by("").is_empty());
                 }
             }
 
@@ -1462,29 +2626,27 @@ mod tests {
         for name in &names {
             write(&dir.path().join(name), "kind: Agent\nname: a\n");
         }
-        let mut storage = Storage::new(dir.path(), NameMode::AsWritten).expect("storage");
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &[("", true)]);
         for name in &names[100..] {
             std::fs::remove_file(dir.path().join(name)).unwrap();
         }
         write(&dir.path().join("d/new.yaml"), EDITED);
         write(&dir.path().join("d/deep/in.yaml"), EDITED);
 
-        let store = storage.store().clone();
+        let store = watching.store.clone();
         let mut asking = store.asking();
-        let mut seen = 0;
-        for name in names
-            .iter()
-            .map(String::as_str)
-            .chain(["d/new.yaml", "d/deep"])
-        {
-            seen += observe(&mut storage, &mut asking, name, true).len();
-        }
-        assert_eq!(seen, 202);
+        let mut seen: Vec<&str> = names.iter().map(String::as_str).collect();
+        seen.extend(["d/new.yaml", "d/deep"]);
+        let came = watching.hear_in(&mut asking, &seen);
+        assert_eq!(
+            (came.added.len(), came.changed.len(), came.removed.len()),
+            (2, 100, 100)
+        );
         // The base directory's, for `d`, and `d`'s, for all that is in it.
-        // (A scan of `d/deep` lists it for itself: that is the walk, not the
+        // (A walk of `d/deep` lists it for itself: that is the walk, not the
         // guard.)
         assert_eq!(asking.listings_read(), 2);
-        assert_eq!(known(&storage).len(), 102);
+        assert_eq!(watching.remembered_by("").len(), 102);
     }
 
     #[tokio::test]
@@ -1538,32 +2700,31 @@ mod tests {
         assert_eq!(got.added, set(&["sub/two.yaml"]));
         assert!(got.changed.is_empty() && got.removed.is_empty(), "{:?}", got);
         assert!(rest.added.is_empty() && rest.removed.is_empty(), "{:?}", rest);
-        assert_eq!(
-            known(&*fx.storage.read().await),
-            vec!["elsewhere/in.yaml", "sub/one.yaml", "sub/two.yaml", "target.yaml"]
-        );
+        assert_eq!(fx.remembered_by("sub"), ["sub/one.yaml", "sub/two.yaml"]);
 
         // A link that takes a contract's place: the contract is gone.
         std::fs::remove_file(fx.path("sub/one.yaml")).unwrap();
         symlink("../target.yaml", fx.path("sub/one.yaml"));
         let got = until(&mut sub, |b| b.removed.contains("sub/one.yaml")).await;
         assert!(got.added.is_empty(), "{:?}", got);
-        assert!(!loads(&*fx.storage.read().await, "sub/one.yaml"));
+        assert!(!fx.serves("sub/one.yaml"));
+        assert_eq!(fx.remembered_by("sub"), ["sub/two.yaml"]);
     }
 
+    /// A directory with contracts is removed while followed, and each is
+    /// reported: the watch remembers them, for the disk no longer can say.
     #[tokio::test]
     async fn removing_a_followed_directory_removes_its_contracts() {
         let fx = Fixture::new(&["sub/one.yaml", "sub/deep/two.yaml", "other.yaml"]);
         let mut sub = fx.subscribe("dir=sub").await;
+        assert_eq!(fx.remembered(), ["sub/deep/two.yaml", "sub/one.yaml"]);
 
         std::fs::remove_dir_all(fx.path("sub")).unwrap();
         let got = until(&mut sub, |b| b.removed.len() == 2).await;
         assert_eq!(got.removed, set(&["sub/deep/two.yaml", "sub/one.yaml"]));
         assert!(got.added.is_empty() && got.changed.is_empty(), "{:?}", got);
-        assert_eq!(
-            known(&*fx.storage.read().await),
-            vec!["other.yaml".to_string()]
-        );
+        assert!(fx.remembered().is_empty());
+        assert_eq!(fx.on_disk(), ["other.yaml"]);
     }
 
     #[tokio::test]
@@ -1576,30 +2737,22 @@ mod tests {
         let rest = drain(&mut sub).await;
         assert_eq!(got.removed, set(&["sub/one.yaml"]));
         assert_eq!(rest, ChangeBatch::default());
-        assert!(fx.storage.read().await.list_contracts().is_empty());
+        assert!(fx.remembered().is_empty());
     }
 
+    /// A directory named like a contract, removed while followed: each
+    /// contract under it is reported.
     #[tokio::test]
-    async fn subscribing_picks_up_what_changed_while_unwatched() {
-        let fx = Fixture::new(&["sub/old.yaml", "gone.yaml"]);
+    async fn removing_a_directory_named_like_a_contract_removes_its_contracts() {
+        let fx = Fixture::new(&["x.yaml/in.yaml", "x.yaml/deep/two.yaml", "other.yaml"]);
+        let mut sub = fx.subscribe("dir=").await;
 
-        // Nobody watches yet, so the path map does not see these.
-        write(&fx.path("sub/new.yaml"), "kind: Agent\nname: new\n");
-        write(&fx.path("lone.yaml"), "kind: Agent\nname: lone\n");
-        std::fs::remove_file(fx.path("sub/old.yaml")).unwrap();
-        std::fs::remove_file(fx.path("gone.yaml")).unwrap();
-        assert!(!loads(&*fx.storage.read().await, "sub/new.yaml"));
-
-        let mut sub = fx.subscribe("dir=sub&file=lone.yaml&file=gone.yaml").await;
-        assert_eq!(
-            known(&*fx.storage.read().await),
-            vec!["lone.yaml".to_string(), "sub/new.yaml".to_string()]
-        );
-
-        // Their later removal is reported, since the map now knows them.
-        std::fs::remove_file(fx.path("sub/new.yaml")).unwrap();
-        std::fs::remove_file(fx.path("lone.yaml")).unwrap();
-        let got = until(&mut sub, |b| b.removed.len() == 2).await;
-        assert_eq!(got.removed, set(&["lone.yaml", "sub/new.yaml"]));
+        std::fs::remove_dir_all(fx.path("x.yaml")).unwrap();
+        let got = heard(&mut sub, |b| b.removed.len() == 2).await;
+        assert_eq!(got.removed, set(&["x.yaml/deep/two.yaml", "x.yaml/in.yaml"]));
+        // Nothing is new. The disk may still speak of a file the fixture
+        // made, which is a change, so nothing is asked of `changed`.
+        assert!(got.added.is_empty(), "{:?}", got);
+        assert_eq!(fx.remembered(), ["other.yaml"]);
     }
 }

@@ -135,9 +135,11 @@ pub struct EventPlan {
 /// Plan the response to an event. Paths nobody follows are ignored, so a
 /// stale event racing a follow-set change does no harm.
 ///
-/// A file saved through `PUT` reaches other browsers as `changed`, not
-/// `added`, so a `changed` path with no card under a followed directory is
-/// treated as new too.
+/// A new file under a followed directory is `added`, however it got there: a
+/// file saved through `PUT` reaches other browsers as `added` too, for the
+/// server's watcher hears of it from the disk. A `changed` path with no card
+/// under a followed directory is still treated as new: an older server says
+/// `changed` for a file saved through `PUT`, and an event may race the card.
 ///
 /// A path has a card when one answers to it, by its filename or its server
 /// path (`contract_set::answers_to`): a local card of a new file's name is

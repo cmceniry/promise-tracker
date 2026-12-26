@@ -217,21 +217,21 @@ just test-page        # Test what the page draws, in headless Chrome
   lowercase. No switch the other way.
 - Use following via http://localhost:8080 with `just run-dev`; the API serves
   `/events` itself (Trunk's :3000 proxy for it is best-effort only).
-- The contract store (#70) is decided in `docs/design/contract-store.md`
-  and built in parts. Built: the name rule and mode, and the crate
-  `store/` (`promise_tracker_store`), whose `Store` alone finds, reads and
-  writes the server's contract files: `get`, `write`, `walk` (`list` until
-  #75), `reach`, and for the watcher `passed_by` and `directory_on_disk`.
+- The contract store (#70) is decided in `docs/design/contract-store.md`.
+  Built: the name rule and mode, and the crate `store/`, whose `Store`
+  alone finds, reads and writes the server's contract files: `get`,
+  `write`, `walk`, `reach`, and for the watcher `passed_by` and
+  `directory_on_disk`.
   It follows no link, and asks the rule of every name on disk: a link or a
   refused name is not scanned, listed, served or followed, and the startup
-  log and the watcher say `Passing by 'PATH': REASON`. The guard, in both
-  modes: a request or the watcher (`reach`, under `get`, `list`, `write`)
-  reaches a path only as its directories list it, else
-  `'a.yaml' is spelled 'A.yaml' on disk`. A run of questions shares its
-  listings (`asking`), never past the run. `api`'s `Storage` is the path
-  map over it until #75. Left: #75, #76, #77. Read the
-  doc before changing `store/`, `storage.rs` or `watch.rs`; the endpoints
-  above are as the code is now.
+  log and the watcher say `Passing by 'PATH': REASON`. The guard: a request
+  or the watcher (`reach`, under `get` and `write`) reaches a path only as
+  its directories list it, else `'a.yaml' is spelled 'A.yaml' on disk`. A
+  run of questions shares its listings (`asking`), never past the run. No
+  path map: the handlers ask the `Store`, and the server's one lock is for
+  a contract's text. The watcher remembers each watch's contracts and
+  compares the disk with them for each batch, and where events were lost.
+  Left: #76, #77. Read the doc before changing `store/` or `watch.rs`.
 - Static file serving for frontend
 - Dev mode proxies to Trunk server (port 3000)
 

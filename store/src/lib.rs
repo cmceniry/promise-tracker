@@ -19,9 +19,9 @@
 //! not tell case apart, a name answers under every spelling, so
 //! [`Store::reach`] asks, of every segment that is there, whether its
 //! directory's listing holds it as it was asked for, and refuses the path
-//! when it does not ([`Refused::Spelling`]). [`Store::get`], [`Store::list`]
-//! and [`Store::directory_on_disk`] are built on it, and [`Store::write`]
-//! asks the same. That costs a listing a segment. A caller with many paths
+//! when it does not ([`Refused::Spelling`]). [`Store::get`] and
+//! [`Store::directory_on_disk`] are built on it, and [`Store::write`] asks
+//! the same. That costs a listing a segment. A caller with many paths
 //! to ask about in one go (a subscription, a batch of events, the contracts
 //! read at start) asks them of one [`Asking`] ([`Store::asking`]), which
 //! reads each directory's listing once and is dropped when the run is over.
@@ -36,9 +36,9 @@
 //! One function says what a name in a directory is (`Store::entry`), and one
 //! reads a directory through it (`Store::entries`). The walk goes down
 //! through that, and the listing [`Store::get`] gives is the same, one level
-//! deep ([`Store::list`] gives that listing alone). One function goes down to
-//! a path (`Store::way_there`), under [`Store::reach`] and so under
-//! [`Store::get`], and under the look a walk starts with.
+//! deep. One function goes down to a path (`Store::way_there`), under
+//! [`Store::reach`] and so under [`Store::get`], and under the look a walk
+//! starts with.
 //!
 //! A failure of the disk names the path from the base directory, never where
 //! the base directory is: its sentence may reach a client.
@@ -722,17 +722,6 @@ impl Store {
     /// [`Asking::get`].
     pub fn get(&self, path: &DirPath) -> Result<Found, Refused> {
         self.asking().get(path)
-    }
-
-    /// The listing of `dir` when a directory is there, and `None` when
-    /// anything else is: the path is reached as [`Store::get`] reaches it,
-    /// and no file is read. For a caller that asks only for a directory,
-    /// where [`Store::get`] would read a contract's text to have it dropped.
-    pub fn list(&self, dir: &DirPath) -> Result<Option<Vec<DirectoryEntry>>, Refused> {
-        match self.reach(dir)? {
-            There::Directory => self.listed(dir).map(Some),
-            There::Nothing | There::File => Ok(None),
-        }
     }
 
     /// What a listing of `dir` shows: the directories and the contracts.
@@ -1485,7 +1474,6 @@ mod tests {
         assert_eq!(disk_sentence(&fx, fx.store.reach(&deep)), sentence);
         assert_eq!(disk_sentence(&fx, fx.store.get(&file)), sentence);
         assert_eq!(disk_sentence(&fx, fx.store.get(&deep)), sentence);
-        assert_eq!(disk_sentence(&fx, fx.store.list(&deep)), sentence);
         assert_eq!(
             disk_sentence(&fx, fx.store.directory_on_disk(&deep)),
             sentence
@@ -1677,39 +1665,6 @@ mod tests {
             "sub/notes.txt/deeper/c.yaml",
         ] {
             assert_eq!(look(nothing), There::Nothing, "{}", nothing);
-        }
-    }
-
-    #[test]
-    fn a_listing_alone_reads_no_file() {
-        let fx = Fixture::new(&["base/sub/deep/a.yaml", "base/sub/notes.txt"]);
-        std::fs::write(fx.path("base/sub/b.yml"), [0xff, 0xfe]).unwrap();
-        let list = |path: &str| fx.store.list(&directory(path));
-
-        // A directory's entries are what `get` gives.
-        let entries = list("sub").unwrap().expect("a directory");
-        let got = fx.store.get(&directory("sub")).unwrap();
-        assert_eq!(got, Found::Directory(entries));
-        assert_eq!(fx.listed("sub"), ["b.yml", "deep/"]);
-
-        // A contract is not a directory, and is not read to find that out:
-        // one that does not read is refused by `get` alone.
-        assert_eq!(list("sub/deep/a.yaml").unwrap(), None);
-        assert_eq!(list("sub/b.yml").unwrap(), None);
-        let read = fx.store.get(&directory("sub/b.yml"));
-        assert!(matches!(read, Err(Refused::Disk(_))), "{:?}", read);
-        for nothing in ["nope", "sub/notes.txt", "sub/b.yml/deeper"] {
-            assert_eq!(list(nothing).unwrap(), None, "{}", nothing);
-        }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_listing_alone_refuses_a_link_as_a_look_does() {
-        let fx = Fixture::new(&["base/real/in.yaml"]);
-        fx.link("real", "base/linked");
-        for (path, link) in [("linked", "linked"), ("linked/deeper", "linked")] {
-            assert_eq!(link_of(fx.store.list(&directory(path))), link, "{}", path);
         }
     }
 
@@ -1951,7 +1906,6 @@ mod tests {
             let path = directory(path);
             assert_eq!(fx.store.reach(&path).unwrap(), There::Nothing, "{}", path);
             assert_eq!(fx.store.get(&path).unwrap(), Found::Nothing, "{}", path);
-            assert_eq!(fx.store.list(&path).unwrap(), None, "{}", path);
             assert_eq!(fx.store.directory_on_disk(&path).unwrap(), None, "{}", path);
         };
         for path in [
@@ -2062,7 +2016,6 @@ mod tests {
             let path = directory(asked);
             assert_eq!(spelling_of(fx.store.reach(&path)), sentence);
             assert_eq!(spelling_of(fx.store.get(&path)), sentence);
-            assert_eq!(spelling_of(fx.store.list(&path)), sentence);
             assert_eq!(spelling_of(fx.store.directory_on_disk(&path)), sentence);
             if let Ok(contract) = path.as_contract() {
                 assert_eq!(spelling_of(fx.store.write(&contract, "new")), sentence);

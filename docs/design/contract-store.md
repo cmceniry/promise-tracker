@@ -1,6 +1,6 @@
 # The contract store
 
-**Status**: Decided (issue #71). #72, #73, #74 and #80 are built; #75 to #77
+**Status**: Decided (issue #71). #72 to #75 and #80 are built; #76 and #77
 build the rest
 **Date**: 2026-12-25 (the owner's decisions are of 2026-12-05)
 
@@ -22,7 +22,7 @@ small interface, not only the fixes.
 ## Why
 
 This is the code as it stood when the decisions were made (5713ba8). Each
-part below changes its share of it; #72, #73, #74 and #80 have landed.
+part below changes its share of it; #72 to #75 and #80 have landed.
 
 What counted as a contract path, and how a directory was walked, was decided
 where each caller stood. Nine ways in (the startup scan, the listing's
@@ -299,7 +299,7 @@ logs the mode with why:
   for a directory that never held still is
   `the base directory kept changing while it was looked at`
 
-`Storage::new` is given the mode and does not find it, so a test says which
+`Store::open` is given the mode and does not find it, so a test says which
 mode it runs in and does not depend on the machine's file system.
 
 ### The guard
@@ -328,7 +328,7 @@ lists.
 **Where it runs (#80).** On every request, and on everything the watcher is
 told:
 
-- `Store::reach` is a look at each segment and the guard. `get`, `list` and
+- `Store::reach` is a look at each segment and the guard. `get` and
   `directory_on_disk` are built on it, and `write` asks the same of every
   segment of the way that is there, the file included, before it makes
   anything. So `GET`, `PUT` and the follow query, when it subscribes, are
@@ -351,12 +351,13 @@ told:
 many paths to ask about at once does not pay that for each: `Store::asking()`
 gives an `Asking`, one run of questions, which holds the listing of each
 directory it has had to read, as a set of names, for as long as it lives.
-There is one for each request (`reach`, `get`, `list` and
-`directory_on_disk` on the `Store` are each a run of one question), one for
-a subscription's whole follow set and one more to bring the path map in line
-once its watches are taken, one for each batch of events, and one for
-reading every contract at start. So a directory's listing is read once per
-request, per batch and at start, and twice per subscribe, however many names
+There is one for each request (`reach`, `get` and `directory_on_disk` on the
+`Store` are each a run of one question), one for a subscription's whole
+follow set and one more for what its new watches take from the disk once
+they are registered, one for each batch of events, and one for reading every
+contract at start. So a directory's listing is read once per request, per
+batch and at start, and twice per subscribe that takes a new watch on it
+(once for the guard, once for what the watch remembers), however many names
 in it are asked about.
 
 An `Asking` is never kept across requests, subscriptions or batches. A
@@ -371,6 +372,13 @@ a burst that rewrites all 3000 is reported in 0.6 s, and one `GET` takes
 3.8 ms, of which the listing of 3000 names is 2.4 ms. Before there was a
 guard a `GET` took 0.25 ms; that is its price. As #80 was first built, with
 a listing read for every question, the start took 8 s and the subscribe 9 s.
+Measured again with #75 built, on the same machine with other work running
+on it (six runs): the start 0.11 to 0.15 s, the subscribe 0.03 s (0.01 s
+for `dir=` of the directory, which now walks it), the burst 0.4 to 0.7 s,
+and a `GET` 1.5 to 2 ms. The build before #75, measured the same day under a
+heavier load, gave 0.2 to 0.4 s, 0.06 to 0.11 s and 1.8 to 6.9 ms, so the
+two say no more than that #75 made none of these slower. What it changed is
+a burst of removals: `follow-server-files.md`, "Watching".
 
 **What a follower hears of a rename in case alone**, where the file system
 does not tell case apart:
@@ -381,21 +389,31 @@ does not tell case apart:
   the new spelling in an event, which a Mac does; nothing is put in a name's
   place when it does not. In lowercase mode `OK.yaml` is passed by, with the
   warning.
-- `mv low Low`: `removed` for every contract known under `low/`, to whoever
-  follows the base directory, `low` or a file in it. A file made in `Low/`
-  afterwards is never reported under `low/`.
+- `mv low Low`: `removed` for every contract remembered under `low/`, to
+  whoever follows the base directory, `low` or a file in it. A file made in
+  `Low/` afterwards is never reported under `low/`.
 
-So the path map holds no spelling the watcher has been told the disk no
-longer has. It is told of a rename only where a watch covers the directory
-renamed, and that was so before the guard for any rename (`mv low tmp`):
+So no watch remembers a spelling the watcher has been told the disk no
+longer has: what it is told is gone is forgotten by every watch that
+remembered it. It is told of a rename only where a watch covers the
+directory renamed, and that was so before the guard for any rename
+(`mv low tmp`):
 
-- Whoever follows only something deeper (`dir=low/deep`, or a file there)
-  hears nothing of `mv low Low`. A `GET` then answers with the guard's
-  sentence, and the map keeps the old spelling until a subscribe or an
-  event covers it.
-- Whoever follows only `low`, or a file in it, hears nothing of the rename
-  back (`mv Low low`): the contracts stay removed for that follower until
-  each is touched, or it subscribes again.
+- Where the only watch is on something deeper (`dir=low/deep`, or a file
+  there, and nobody follows `low` or above), nothing is heard of
+  `mv low Low`. A `GET` then answers with the guard's sentence. That watch
+  goes on remembering the contracts under the old spelling until an event
+  names one of them under it, the operating system says events were lost,
+  or its last subscriber lets go; a new subscription under the old spelling
+  is refused.
+- Whoever follows `low`, or a file in it, hears of the rename back
+  (`mv Low low`) when the disk names the directory in an event, which a Mac
+  does: the watched directory is there again, so it is compared with what
+  its watch remembers, which is nothing. Each contract in it is `added`
+  (`changed` to whoever follows that file itself). Where the disk does not
+  name it, the contracts stay removed for that follower until each is
+  touched, or it subscribes again. Before #75 nothing was heard of the
+  rename back.
 
 **A path that is not a contract path reaches no file, and nothing is said
 of one there.** The store passes by a file that is not at a contract path
@@ -455,8 +473,8 @@ browser's storage, and is in lowercase mode until it has heard one (#76;
 ## The interface
 
 `Store` is opened on a base directory with a name mode, and answers three
-calls. It keeps no path map and reads the disk each time. Opening it is the
-one place a link is resolved: the base directory's own.
+calls. It keeps no path map, holds no lock, and reads the disk each time.
+Opening it is the one place a link is resolved: the base directory's own.
 
 - **`get(&DirPath)`** reaches a path once (below) and gives one of three
   things:
@@ -474,10 +492,9 @@ one place a link is resolved: the base directory's own.
   and beside them what it passed by and why (below). The startup scan, the
   watcher and the CLI call it; a listing is the same code, one level deep.
 
-Until #75 there is a fourth, `list(&DirPath)`: the directory half of `get`
-alone. It gives the entries when a directory is there, and reads no file
-when one is not. `api`'s `Storage` lists with it, so that a contract asked
-for as a directory is not read only to be dropped.
+#74 built a fourth, `list(&DirPath)`, the directory half of `get` alone,
+for `api`'s `Storage`. It went with `Storage` (#75): `get` gives a
+directory's listing, and nothing asks for the listing alone.
 
 Under those is **`reach(&DirPath)`** (#80): a look at each segment on the
 way that does not follow, and the guard. It says what is at a path:
@@ -486,14 +503,14 @@ it reads) or `There::Directory`. It refuses a link, and it refuses the path
 when a segment of it that is there is not in the listing of the directory
 above it under the spelling asked (`Refused::Spelling`). It reads no file,
 and one listing for each segment that is there. `get` reaches its path
-once, and `GET` asks `get` once: the contract it is given goes into the path
-map from that one answer, so no other spelling of a name enters the map.
+once, and `GET` asks `get` once and keeps nothing of the answer.
 
 **`asking()`** gives an `Asking`, a run of questions that shares its
 listings ("What it costs", above), with `reach`, `get` and
 `directory_on_disk` as the `Store` has them. The watcher asks one for each
-batch and each subscription, and the start asks one for every contract it
-reads. `listings_read()` counts, for a test.
+batch and two for a subscription (its follow set, then what its new watches
+take from the disk), and the start asks one for every contract it reads.
+`listings_read()` counts, for a test.
 
 `look` is private to the store (#80): what is at a path by a look at each
 segment, with no listing read and so no guard. A walk starts with it, of a
@@ -523,8 +540,14 @@ operating system and not from a walk (#74):
 `get` adopts nothing. A file made while nothing watched it is served because
 every read looks at the disk.
 
-Whether `Store` needs a lock at all is #75's to settle; by reading, it does
-not.
+**The store has no lock, and the server has one, for a contract's text**
+(#75; the owner decided this on 2026-12-25). `PUT` holds it alone around
+`write`, and `GET` of a path shares it around its one `get`: what the lock on
+`Storage` gave. So a `GET` is never given text that a `PUT` to the same
+server has half written, and two `PUT`s do not write at once. It is between
+the server's own requests and nothing else: another program that writes a
+file is not held back by it. Nothing but those two handlers takes it: not
+`GET /contracts`, not the watcher, not the start.
 
 ## Who remembers what was there
 
@@ -533,25 +556,101 @@ contracts were under a directory that has just gone, and that is only ever
 asked about a directory something is watching. The map was right only there
 anyway; elsewhere it was what the startup scan saw.
 
-- The watcher keeps, for each directory it watches, the contract paths last
-  seen there, for as long as it watches. It takes them with the store's walk
-  when the watch is first taken, after the watch is registered, so that
-  nothing falls between the two. It brings them up to date with each batch
-  and drops them when the last subscriber lets the watch go.
-- A removed directory reports `removed` for every contract the watcher
-  remembers under it.
-- A new subscription reconciles nothing in the store: a watch that exists is
-  already up to date, and a new one starts from the disk.
+As built (#75, `api/src/watch.rs`):
+
+- **What a watch remembers.** Each watched directory (`Root`) holds the
+  contract paths last seen under its watch, for as long as it watches.
+  - A watch for followed files (not recursive) remembers the contracts
+    directly in that one directory, taken from its listing (`get`).
+  - A watch for a followed directory (recursive) remembers every contract
+    under it, taken with the store's walk.
+  - It is taken after the watch is registered, so that nothing falls between
+    the two.
+  - A watch that goes from the one directory to the tree below it takes the
+    rest of the tree then, and keeps what it remembers of the directory
+    itself. One that goes back keeps only the one directory's.
+  - It goes with the watch, when the last subscriber lets go. A later watch
+    starts from the disk and from nothing else.
+  - A walk or a listing the disk fails changes nothing, with a warning: the
+    watch is taken all the same, and remembers what it had. For a new watch
+    that is nothing, and the walk fails whole: if one directory under a
+    followed tree cannot be read when the watch is taken, the watch
+    remembers no contract of the tree. Each is then `added` when it is
+    first heard of, and one removed before that is not reported. This is
+    new with #75: the map had them from the startup scan.
+- **Taking it and applying a batch never overlap**, so what was read from
+  the disk before an event was handled is never stored after it. One lock in
+  the watcher gives this: a subscription holds it from registering its
+  watches until what they remember is stored, and a batch from its first
+  question of the disk until what it found is applied. (The write lock on
+  `Storage` did this until #75.) Dropping a subscription does not wait for
+  it.
+- **A batch compares the disk with what is remembered**, for each path it
+  names. What is at a path is asked of the batch's one `Asking`:
+  - a file at a contract path: remembered already, it is `changed`; not
+    remembered, it is remembered and is `added` (`changed` to whoever
+    follows that file itself);
+  - nothing there: what was remembered at that path, and everything
+    remembered under it, is forgotten and is `removed`. So a removed
+    directory reports `removed` for every contract remembered under it, and
+    a directory named like a contract (`x.yaml/`) is swept as any other is.
+    A contract and a directory that take each other's place take what was
+    remembered there with them;
+  - a directory that is there, under a recursive watch, or the watched
+    directory itself when an event names it: it is walked (listed, for a
+    watch that is not recursive) and compared with what is remembered under
+    it. What is new is `added`, and what is gone is `removed`. Before #75
+    only what was new was looked for. The comparison is one function of the
+    two sets (`compare`), with its own test.
+  - A path covered by two watches, one inside the other, is brought in line
+    in both and reported once. It counts as remembered when either
+    remembered it.
+- **Where the operating system says it lost events** (`notify`'s `Rescan`
+  flag), every watched directory is compared with the disk as above,
+  whatever directory the event names, and every other contract remembered,
+  under every watch, is reported `changed`: its text may have changed
+  unseen, and a walk gives names, not times. Before #75 the flag was
+  dropped, and a burst that removed 3000 files was heard for 700 to 1000 of
+  them.
+  - Why every watch: FSEvents names the directory and inotify names none,
+    but the debouncer keeps one such event for a batch and gives only the
+    last. With two directories that lose events together, the path names
+    one of them. With the path trusted, and followers of two directories of
+    3000 contracts each, all removed at once, one follower heard 376 to 464
+    of its 3000; with every watch looked at, both hear all 3000.
+  - What it costs, measured (`follow-server-files.md`, "Watching"): a rescan
+    reports every remembered contract of every watch. A burst that removes
+    3000 contracts from one followed directory gives the follower of
+    another followed directory of 3000, where nothing happened, 3000
+    `changed` for each rescan: 3000 or 6000 paths, to fetch again.
+- A new subscription reconciles nothing in the store: a new watch starts
+  from the disk, and one that exists is kept up to date by its batches.
+  Known limits of that, each as it was before #75:
+  - On a Mac, when a subscription or its end changes the set of watched
+    directories, `notify` stops its one FSEvents stream and starts it again
+    from now. Events still pending, for every watch there is, are dropped,
+    and nothing says events were lost. A follower of a directory heard 117
+    to 132 of 3000 removals when other clients subscribed elsewhere during
+    the burst. What heals it now: the next event that names the directory,
+    or the next word that events were lost, compares it with the disk.
+  - A directory above a lone watch that is removed or renamed (`rm -r sub`
+    with only `dir=sub/deep` followed) is heard by nobody.
+  - A watched directory that is absent when another subscriber's coming or
+    going registers its watch again (to cover the tree, or the one
+    directory once more) loses the watch, and whoever still follows it
+    hears nothing after.
 - A new file saved with `PUT` under a followed directory is reported as
-  `added`. Before, it was in the map before the watcher saw it, and so was
-  `changed`. The editor treats the two alike (`frontend/src/follow.rs`,
-  `plan_event`). A directly followed file that comes back is still
-  `changed`.
-- The methods that keep the map (`knows_contract`, `register_contract`,
+  `added`: `PUT` tells the watcher nothing, and the watcher hears of the
+  file from the disk. Before, it was in the map before the watcher saw it,
+  and so was `changed`. The editor treats the two alike
+  (`frontend/src/follow.rs`, `plan_event`). A directly followed file that
+  comes back is still `changed`.
+- The methods that kept the map (`knows_contract`, `register_contract`,
   `forget_contract`, `forget_contracts_under`, `forget_missing_under`,
-  `scan_new_under`) and `list_contracts` go (#75). Three more went with #80,
-  when `GET` and the watcher came to ask the store what is at a path:
-  `contract_exists`, `is_scannable_contract` and `adopt_contract`.
+  `scan_new_under`) and `list_contracts` went with `api`'s `Storage` (#75).
+  Three more went with #80, when `GET` and the watcher came to ask the
+  store what is at a path: `contract_exists`, `is_scannable_contract` and
+  `adopt_contract`.
 
 ## Refusals
 
@@ -652,7 +751,9 @@ for a link, and `it is nested deeper than 64 directories`.
 - The startup log stays (`Contract ID is invalid: …`,
   `Serving N contract(s), M valid`; `contract-reading.md` §8), built from
   the store's walk and `get`.
-- What `/events` reports per subscriber, but for `added` above.
+- What `/events` reports per subscriber, but for what "Who remembers what
+  was there" says: `added` for a new file saved with `PUT`, what went from a
+  directory an event names, and `changed` where events were lost.
 - `PUT` reads the text with `contract::read` before anything is saved.
 
 ## The order of the parts
@@ -664,7 +765,7 @@ for a link, and `it is nested deeper than 64 directories`.
 | #73 | the rule in the core, with the table as its test; every way in asks it; names on disk are asked too (built, with one mode) |
 | #74 | the crate and the one walk; no link is followed; the CLI uses it (built) |
 | #80 | the name mode, the guard, `--lowercase-names`, `GET /store` (built) |
-| #75 | the map goes; the watcher remembers what it watches; `added` for a new file |
+| #75 | the map goes; the watcher remembers what it watches; `added` for a new file (built) |
 | #76 | the editor asks the rule, in the server's mode |
 | #77 | one refusal type and one place for statuses; the docs and AGENTS.md describe the store |
 
@@ -674,34 +775,37 @@ far, and the one function that gives a refusal its status
 (`api/src/server.rs`); #77 finishes both.
 
 #74 is built. The crate is `store/`, and `Refused` lives there. `Store` has
-the three calls, `list`, and those for the watcher. Nothing that reads or
-writes follows a link: the startup walk, a listing, `GET`, `PUT`, the follow query,
-the watcher and the CLI's walk all go through it. The startup log, the
+the three calls and those for the watcher (and had `list`, until #75).
+Nothing that reads or writes follows a link: the startup walk, a listing,
+`GET`, `PUT`, the follow query, the watcher and the CLI's walk all go
+through it. The startup log, the
 watcher and the CLI say what is passed by. A watch is taken only where the
 store says a real directory is, at the path the store gives for it.
 
 #80 is built. The rule has its second mode, and the server is in one from
 its start: `--lowercase-names`, or what `find_name_mode` finds in the base
 directory. `GET /store` says which. The guard is `Store::reach`, under
-`get`, `list`, `directory_on_disk` and `write`, with `Refused::Spelling` for
-what it refuses, and the watcher asks it of what an event names. A run of
-questions shares its listings (`Asking`). `PUT`, `GET` and the follow query
-answer the two refusals about case as the table has them. A watched
-directory has one name: the watcher's `Root` holds it with one pair of
-counts, and `Storage::forget_missing_under` forgets what the walk does not
-give. `look` is private to the store.
+`get`, `directory_on_disk` and `write`, with `Refused::Spelling` for what it
+refuses, and the watcher asks it of what an event names. A run of questions
+shares its listings (`Asking`). `PUT`, `GET` and the follow query answer the
+two refusals about case as the table has them. A watched directory has one
+name: the watcher's `Root` holds it with one pair of counts. `look` is
+private to the store.
+
+#75 is built. `api`'s `Storage` is gone, with `api/src/storage.rs`, the path
+map and every method that kept it, and `Store::list` with them. The handlers
+and the start ask the `Store`: `GET` makes one call and keeps nothing, the
+startup log is the walk and one `Asking`, and the one lock is the server's,
+for a contract's text. The watcher remembers what it watches, compares the
+disk with that for every batch, and answers the operating system's word
+that events were lost ("Who remembers what was there").
 
 What is left:
 
-- #75: `api`'s `Storage` still keeps the path map over the store, with the
-  six methods. `GET` serves what the store's `get` gives and puts the
-  contract in the map; the watcher reports against the map, and has no
-  memory of its own yet.
 - #76: the editor. It does not read `GET /store` yet, and asks the rule as
   written.
 - #77: `GET`'s statuses by the table. Until then `GET` answers the plain
   `404` for everything it does not serve but the two refusals about case,
   a contract that cannot be read included.
 
-Until a part lands, the code is as the part's issue describes it, and
-`follow-server-files.md` says which of its lines still describe the old way.
+Until a part lands, the code is as the part's issue describes it.

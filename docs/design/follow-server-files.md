@@ -76,32 +76,95 @@ This is a base API server capability, not a server mode. There is no flag.
   - A rename that changes only the case of a name, on such a file system:
     `mv ok.yaml OK.yaml` is `removed` for `ok.yaml`, to whoever follows the
     file or a directory above it, and `mv low Low` is `removed` for every
-    contract known under `low/`. Whoever follows a directory above hears
-    `added` for the new spelling when the disk names it in an event, as a
-    Mac does, unless the server is in lowercase mode, where a name with a
-    capital is passed by. Nothing is reported under the old spelling
+    contract remembered under `low/`. Whoever follows a directory above
+    hears `added` for the new spelling when the disk names it in an event,
+    as a Mac does, unless the server is in lowercase mode, where a name with
+    a capital is passed by. Nothing is reported under the old spelling
     afterwards. As with any rename of a directory, it is heard only where
-    a watch covers the directory renamed: a follower of something deeper
-    alone (`dir=low/deep`) hears nothing of `mv low Low`, and a follower of
-    `low` alone hears nothing of the rename back.
+    a watch covers the directory renamed: where the only watch is on
+    something deeper (`dir=low/deep`), nothing is heard of `mv low Low`. A
+    follower of `low` hears of the rename back (`mv Low low`) when the disk
+    names the directory in an event, as a Mac does: each contract in it is
+    `added` (`changed` to whoever follows that file itself). Before #75
+    nothing was heard of it.
 - Watches are **shared and reference-counted** across connected clients and
   dropped when the last subscriber disconnects.
 - The store keeps no path map, and every read looks at the disk
   (`contract-store.md`, "Who remembers what was there"). So a file created
   while nothing watched it is served, with nothing adopted and nothing
   reconciled when a client subscribes. The watcher remembers the contract
-  paths under each directory it watches, for as long as it watches.
-  - Removing a watched directory itself (often a single event for the whole
-    tree) reports `removed` for every contract the watcher remembers under
-    it, so a followed directory or a followed file's parent going away is
-    not silent.
-  - A new file saved with `PUT` under a followed directory is `added`.
-  - *Until #75 lands*, the server keeps a path map instead: it is updated
-    for anything the watcher observes, `GET` puts in it a contract it
-    serves, each new subscription reconciles its followed
-    files and directories with the disk, a removed directory reports the
-    contracts the map knew under it, and a file saved with `PUT` is
-    `changed`.
+  paths last seen under each directory it watches, for as long as it
+  watches, and each batch compares the disk with that (#75).
+  - A watch for followed files remembers the contracts directly in its one
+    directory; a watch for a followed directory, every contract under it.
+    It is taken from the disk after the watch is registered, and goes with
+    the watch. Taking it and applying a batch never overlap.
+  - A file at a contract path that is not remembered is `added` (`changed`
+    to whoever follows the file itself), and one that is, `changed`. A new
+    file saved with `PUT` under a followed directory is `added` too: the
+    watcher hears of it from the disk, as of any other file.
+  - Where nothing is at a path any more, what was remembered at it and
+    under it is `removed`. So removing a watched directory itself (often a
+    single event for the whole tree) reports `removed` for every contract
+    remembered under it, and a followed directory or a followed file's
+    parent going away is not silent.
+  - A directory an event names, under a recursive watch, or the watched
+    directory itself, is compared with what is remembered under it: what is
+    new is `added` and what is gone is `removed`.
+  - Where the operating system says it lost events (`notify`'s `Rescan`
+    flag), the log says `File events were lost: looking again` and every
+    watched directory is compared with the disk, whatever directory the
+    event names. What came is `added`, what went is `removed`, and every
+    other contract remembered, under every watch, is `changed`, since its
+    text may have changed unseen. A follower fetches those again.
+  - Why every watch: the debouncer keeps one such event for each batch and
+    gives only its last path, so where two directories lose events
+    together the path names one of them. With the path trusted, and
+    followers of `a` and `b` with 3000 contracts each, all 6000 removed at
+    once, the follower of `a` heard 376 to 464 of its 3000. With every
+    watch looked at, both heard all 3000 in each of five runs.
+  - What a rescan costs (measured on a Mac, release build): it reports
+    every remembered contract of every watch.
+    - 3000 contracts removed from one followed directory: 3000 `removed`
+      and no `changed`, for nothing is left.
+    - The same, with a second followed directory of 3000 where nothing
+      happened: its follower hears all 3000 as `changed` once for each
+      rescan, so 3000 paths (one run of five) or 6000 (four of five).
+    - A mixed burst of 3000 in one directory (1000 removed, 1000 rewritten,
+      1000 created): 1800 to 3900 `changed` paths for the 2000 contracts
+      there afterwards, over one or two rescans.
+    - A mixed burst of 21,000: about 50,000 to 68,000 `changed` paths for
+      14,000 contracts there afterwards, over four or five rescans.
+  - What a large burst does (measured on a Mac, release build, 3000
+    contracts in one followed directory): rewriting all 3000 is reported
+    in full in 0.4 to 0.7 s. Removing all 3000 at once is reported in full
+    too, in 0.4 to 0.8 s over 3 to 10 events. Before #75 only 700 to 1000
+    of the 3000 removals were heard, and making the files again then gave
+    `changed` for the rest. The cause: FSEvents names only some of the
+    removed files (700 to 900 here) and, for the rest, says for the
+    directory, once or twice in a burst, that events were dropped and its
+    subtree must be scanned (`MUST_SCAN_SUBDIRS`, `USER_DROPPED`). `notify`
+    passes that on as an event for the directory with the `Rescan` flag,
+    and the watcher kept only its path: a watched directory that was still
+    there, of which it then asked nothing. Removals are dropped and rewrites
+    are not because the callback FSEvents waits on is slower for them: in a
+    build that timed it, 0.9 ms for each removal against 0.06 ms for each
+    rewrite. For a removal the debouncer searches its queues and its
+    file-id cache whole.
+  - Known limits, each as it was before #75:
+    - Events can be lost with nothing said. On a Mac, when a subscription
+      or its end changes the set of watched directories, `notify` stops its
+      one FSEvents stream and starts it again from now, and the events
+      still pending for every watch there is are dropped. A follower of
+      `dir=d` heard 117 to 132 of 3000 removals when other clients
+      subscribed elsewhere during the burst. What heals it now: the next
+      event that names the directory, or the next rescan, compares it with
+      the disk. A client that connects again fetches everything it follows.
+    - A directory above a lone watch that is removed or renamed (`rm -r sub`
+      with only `dir=sub/deep` followed) is heard by nobody.
+    - A watched directory that is absent when another subscriber's coming
+      or going registers its watch again loses the watch, and whoever still
+      follows it hears nothing after.
 - `PUT /contracts/*path`, `GET` and the follow query ask one name rule, and
   none goes over or through a link: the rule, the two name modes and what
   each refusal answers are in `contract-store.md`. All three ask the rule
@@ -279,7 +342,8 @@ nodes placed incrementally; vanished nodes dropped.
 Branch `follow-server-files`, commits:
 
 0. This design doc.
-1. Server: watcher, `/events` SSE, path-map maintenance.
+1. Server: watcher, `/events` SSE, path-map maintenance (the path map went
+   with #75: `contract-store.md`).
 2. Frontend: single-file follow (field, card states, read-only modal, differs
    confirm, keep-last-good, SSE client).
 3. Directory follow + exclusions (`followed_dirs` chips, exclusions, browser

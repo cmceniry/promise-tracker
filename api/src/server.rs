@@ -11,39 +11,50 @@ use axum::{
 };
 use futures_util::StreamExt;
 use promise_tracker::contract_path::{ContractPath, DirPath, NameMode, NotAPath};
-use promise_tracker_store::{DirectoryEntry, EntryType, Found, Refused};
+use promise_tracker_store::{DirectoryEntry, EntryType, Found, Refused, Store};
 use std::convert::Infallible;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 
 use crate::static_files::serve_static_or_proxy;
-use crate::storage::Storage;
 use crate::validation::{validate_contract, ReportedProblem};
 use crate::watch::{BadQuery, FollowSet, WatchManager};
 
-/// Application state containing the storage
+/// Application state: the contract store, and what the handlers share
+/// around it.
 #[derive(Clone)]
 pub struct AppState {
-    storage: Arc<tokio::sync::RwLock<Storage>>,
-    /// The storage's name mode, fixed at start: what every path a client
+    /// The contracts on disk. It keeps nothing and has no lock: every
+    /// request asks it, and it reads the disk each time.
+    store: Store,
+    /// The store's name mode, fixed at start: what every path a client
     /// sends is parsed in.
     names: NameMode,
     watcher: WatchManager,
+    /// The one lock, for a contract's text. `PUT` holds it alone while the
+    /// store writes, and `GET` of a path shares it while the store reads. So
+    /// a `GET` is never given text a `PUT` to this server has half written,
+    /// and two `PUT`s do not write at once.
+    ///
+    /// It is between this server's own requests and nothing else: another
+    /// program that writes a file (an editor, `git checkout`) is not held
+    /// back by it. Nothing but those two handlers takes it: not a listing of
+    /// the base directory, not the watcher, not the start.
+    contract_text: Arc<tokio::sync::RwLock<()>>,
     dev_mode: bool,
     dev_server_url: Arc<String>,
 }
 
 impl AppState {
     /// Must be called inside a Tokio runtime (the watcher spawns a task).
-    pub fn new(storage: Storage, dev_mode: bool, dev_server_url: String) -> anyhow::Result<Self> {
-        let store = storage.store().clone();
-        let names = storage.name_mode();
-        let storage = Arc::new(tokio::sync::RwLock::new(storage));
-        let watcher = WatchManager::new(storage.clone(), store)?;
+    pub fn new(store: Store, dev_mode: bool, dev_server_url: String) -> anyhow::Result<Self> {
+        let names = store.name_mode();
+        let watcher = WatchManager::new(store.clone())?;
         Ok(Self {
-            storage,
+            store,
             names,
             watcher,
+            contract_text: Arc::new(tokio::sync::RwLock::new(())),
             dev_mode,
             dev_server_url: Arc::new(dev_server_url),
         })
@@ -428,7 +439,7 @@ pub fn create_router(state: AppState) -> Router {
 
     Router::new()
         // API routes - checked first
-        .route("/contracts", get(list_contracts))
+        .route("/contracts", get(get_base_directory))
         .route(
             "/contracts/*contract_id",
             get(get_contract).put(put_contract),
@@ -491,11 +502,20 @@ async fn follow_events(State(state): State<AppState>, RawQuery(query): RawQuery)
 }
 
 /// GET /contracts - List contents of root directory (contracts and subdirectories)
-async fn list_contracts(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let storage = state.storage.read().await;
+///
+/// One question of the store: what the base directory holds.
+async fn get_base_directory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let wants_html = prefers_html(&headers);
 
-    match storage.list_directory(&DirPath::root()) {
+    let listed = match state.store.get(&DirPath::root()) {
+        Ok(Found::Directory(entries)) => Ok(entries),
+        Ok(_) => Err("Path is not a directory: ''".to_string()),
+        Err(refused) => Err(refused.to_string()),
+    };
+    match listed {
         Ok(entries) => {
             if wants_html {
                 let html = render_directory_html(&entries, None);
@@ -541,10 +561,13 @@ async fn list_contracts(State(state): State<AppState>, headers: HeaderMap) -> im
 ///
 /// The store is then asked once what the path holds (`Store::get`): it
 /// reaches the path on disk, reading the listing of each directory on the way
-/// once, and gives the listing or the text, or why it is refused. Only a
-/// capital in lowercase mode and another spelling on disk are answered with
-/// their reason; every other refusal, a failure of the disk among them, is
-/// the plain not-found until #77.
+/// once, and gives the listing or the text, or why it is refused. That one
+/// question is all: every `GET` looks at the disk, so a contract made at any
+/// time is served, and nothing is remembered of it. The lock for a
+/// contract's text is shared while the store is asked. Only a capital in
+/// lowercase mode and another spelling on disk are answered with their
+/// reason; every other refusal, a failure of the disk among them, is the
+/// plain not-found until #77.
 async fn get_contract(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
@@ -560,12 +583,9 @@ async fn get_contract(
     };
     let contract = dir.as_contract().ok();
 
-    let (found, is_known) = {
-        let storage = state.storage.read().await;
-        let is_known = contract
-            .as_ref()
-            .is_some_and(|contract| storage.knows_contract(contract));
-        (storage.store().get(&dir), is_known)
+    let found = {
+        let _reading = state.contract_text.read().await;
+        state.store.get(&dir)
     };
     let found = match found {
         Ok(found) => found,
@@ -592,13 +612,6 @@ async fn get_contract(
             }
         }
         (Found::Contract(content), Some(contract)) => {
-            // The path map follows the disk only while a watch covers the
-            // file, so a contract made at any other time is not yet in it.
-            // It goes in from this one answer: the path was reached, so no
-            // other spelling of a contract's name enters the map.
-            if !is_known {
-                state.storage.write().await.register_contract(&contract);
-            }
             if wants_html {
                 let html = render_contract_html(contract.as_str(), &content);
                 Response::builder()
@@ -648,10 +661,15 @@ async fn put_contract(
                 Err(reason) => return put_refused(form, &Refused::NotAPath(reason)),
             };
 
-            // Save the contract. The store refuses a link in the way, and a
-            // path that is on disk under another spelling.
-            let mut storage = state.storage.write().await;
-            match storage.save_contract(&contract, &content) {
+            // Save the contract, with the lock for a contract's text held
+            // alone. The store refuses a link in the way, and a path that is
+            // on disk under another spelling. Nothing is told of the new
+            // file: the watcher hears of it from the disk, as of any other.
+            let saved = {
+                let _writing = state.contract_text.write().await;
+                state.store.write(&contract, &content)
+            };
+            match saved {
                 Ok(_) => {
                     // A success is plain text unless HTML is asked for,
                     // whatever else Accept names.
@@ -889,7 +907,7 @@ mod tests {
     /// A server over `dir` that takes names in `mode`, as the switch or the
     /// file system would have it.
     fn state_in(dir: &BaseDir, mode: NameMode) -> AppState {
-        AppState::new(Storage::new(&dir.0, mode).unwrap(), false, String::new()).unwrap()
+        AppState::new(Store::open(&dir.0, mode).unwrap(), false, String::new()).unwrap()
     }
 
     /// The same, from a server already running.
@@ -993,10 +1011,10 @@ mod tests {
 
     const READABLE: &[u8] = b"kind: Agent\nname: a\n";
 
-    /// `PUT` refuses `path` for `reason`, in all three forms, and the server
-    /// knows no more contracts than before.
+    /// `PUT` refuses `path` for `reason`, in all three forms, and no more
+    /// contracts are on disk than before: `GET` serves nothing at the path.
     async fn assert_refused(state: &AppState, path: &str, reason: &str) {
-        let known = state.storage.read().await.list_contracts();
+        let before = on_disk(state);
         let sentence = format!("Cannot save contract: {}", reason);
 
         let (status, content_type, body) = put_to(state, path, HeaderMap::new(), READABLE).await;
@@ -1016,7 +1034,9 @@ mod tests {
         assert_eq!(content_type, "text/html; charset=utf-8");
         assert_eq!(body, render_error_html(StatusCode::BAD_REQUEST, &sentence));
 
-        assert_eq!(state.storage.read().await.list_contracts(), known);
+        assert_eq!(on_disk(state), before);
+        let (status, _, body) = get_from(state, path, HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{}: {}", path, body);
     }
 
     /// The cases are the rule's own (`contract_path.rs`); this one shows that
@@ -1082,10 +1102,21 @@ mod tests {
         assert!(state.watcher.watched().is_empty(), "{}", query);
     }
 
-    /// The paths the server knows, sorted.
-    async fn known(state: &AppState) -> Vec<String> {
-        let known = state.storage.read().await.list_contracts();
-        known.iter().map(|path| path.to_string()).collect()
+    /// The contract paths the store's walk finds, sorted. The server keeps
+    /// no record of its own: this is all there is to serve.
+    fn on_disk(state: &AppState) -> Vec<String> {
+        let walked = state.store.walk(&DirPath::root()).expect("walk");
+        let contracts = walked.contracts.iter();
+        contracts.map(|path| path.to_string()).collect()
+    }
+
+    /// What `GET /contracts` answers, as JSON.
+    async fn base_listing(state: &AppState) -> String {
+        let listing = get_base_directory(State(state.clone()), HeaderMap::new()).await;
+        let (status, content_type, body) = parts(listing.into_response()).await;
+        assert_eq!(status, StatusCode::OK, "{}", body);
+        assert_eq!(content_type, "application/json");
+        body
     }
 
     /// Whether the file system `dir` is on tells `probe` from `PROBE`: found
@@ -1194,13 +1225,10 @@ mod tests {
             std::fs::write(target, READABLE).unwrap();
         }
         let state = state_in(&dir, NameMode::Lowercase);
-        assert_eq!(known(&state).await, ["low/b.yaml", "ok.yaml"]);
+        assert_eq!(on_disk(&state), ["low/b.yaml", "ok.yaml"]);
 
-        let listing = list_contracts(State(state.clone()), HeaderMap::new()).await;
-        let (status, _, body) = parts(listing.into_response()).await;
-        assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            body,
+            base_listing(&state).await,
             r#"[{"name":"low","type":"directory"},{"name":"ok.yaml","type":"contract"}]"#
         );
         let (status, _, body) = get_from(&state, "low", HeaderMap::new()).await;
@@ -1235,14 +1263,16 @@ mod tests {
                 assert_not_followed(&state, &format!("dir={}", path), &reason).await;
             }
         }
-        assert_eq!(known(&state).await, ["low/b.yaml", "ok.yaml"]);
+        assert_eq!(
+            base_listing(&state).await,
+            r#"[{"name":"low","type":"directory"},{"name":"ok.yaml","type":"contract"}]"#
+        );
     }
 
     /// The guard, through the whole request, as written: where the file
     /// system does not tell case apart, another spelling of a file, or of a
     /// directory on the way, is refused by `GET`, `PUT` and the follow query,
-    /// each naming the spelling on disk. Nothing is written, adopted or
-    /// watched.
+    /// each naming the spelling on disk. Nothing is written or watched.
     #[tokio::test]
     async fn another_spelling_of_a_name_on_disk_is_refused() {
         let dir = BaseDir::new("spelling");
@@ -1250,13 +1280,16 @@ mod tests {
         std::fs::write(dir.0.join("Sub/a.yaml"), "kept").unwrap();
         std::fs::write(dir.0.join("Sub/deep/B.yaml"), "kept").unwrap();
         let state = state(&dir);
-        // Made while nothing watched: not in the path map yet.
+        // Made after the start, while nothing watched.
         std::fs::write(dir.0.join("Sub/late.yaml"), READABLE).unwrap();
         if tells_case_apart(&dir.0) {
             println!("this file system tells case apart: the test does not apply");
             assert_nothing_there(&state, "sub/a.yaml").await;
             return;
         }
+        println!("this file system does not tell case apart: the test applies");
+        let there = ["Sub/a.yaml", "Sub/deep/B.yaml", "Sub/late.yaml"];
+        assert_eq!(on_disk(&state), there);
 
         for (path, on_disk) in [
             // A file, a directory on the way, and both.
@@ -1286,7 +1319,7 @@ mod tests {
             assert_not_followed(&state, &format!("dir={}", path), &reason).await;
         }
 
-        // Nothing was written, made or adopted.
+        // Nothing was written or made, and nothing is watched.
         let read = |path: &str| std::fs::read_to_string(dir.0.join(path)).unwrap();
         assert_eq!(read("Sub/a.yaml"), "kept");
         assert_eq!(read("Sub/deep/B.yaml"), "kept");
@@ -1300,7 +1333,8 @@ mod tests {
             std::fs::read_dir(dir.0.join("Sub/deep")).unwrap().count(),
             1
         );
-        assert_eq!(known(&state).await, ["Sub/a.yaml", "Sub/deep/B.yaml"]);
+        assert_eq!(on_disk(&state), there);
+        assert!(state.watcher.watched().is_empty());
 
         // As the disk spells it, each is served, saved and followed.
         let (status, _, body) = get_from(&state, "Sub/late.yaml", HeaderMap::new()).await;
@@ -1309,10 +1343,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{}", body);
         let (status, _, _) = follow(&state, "file=Sub/a.yaml&dir=Sub/deep").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            known(&state).await,
-            ["Sub/a.yaml", "Sub/deep/B.yaml", "Sub/late.yaml"]
-        );
+        assert_eq!(on_disk(&state), there);
     }
 
     /// A file that is not a contract is passed by without a word, so nothing
@@ -1333,6 +1364,7 @@ mod tests {
         if tells_case_apart(&dir.0) {
             println!("this file system tells case apart: other spellings do not apply");
         } else {
+            println!("this file system does not tell case apart: other spellings apply");
             paths.extend([
                 "notes.txt",
                 "NOTES.TXT",
@@ -1456,15 +1488,117 @@ mod tests {
         assert_eq!(content_type, "application/json");
         assert_eq!(body, r#"[{"name":"a.yaml","type":"contract"}]"#);
 
-        // Made while nothing watched: served all the same.
-        std::fs::write(dir.0.join("late.yaml"), READABLE).unwrap();
-        let (status, _, body) = get_from(&state, "late.yaml", HeaderMap::new()).await;
-        assert_eq!(status, StatusCode::OK, "{}", body);
-
         // A contract path with nothing there, and a file that is not a
         // contract, get the plain not-found.
         assert_nothing_there(&state, "sub/b.yaml").await;
         assert_nothing_there(&state, "sub/notes.txt").await;
+    }
+
+    /// Every `GET` looks at the disk: a contract made after the server
+    /// started, with nothing watching, is served and listed, one changed is
+    /// served as it is now, and one removed is not found. Nothing is kept of
+    /// any of it, and no watch is taken.
+    #[tokio::test]
+    async fn get_serves_a_contract_made_after_the_start() {
+        let dir = BaseDir::new("get-late");
+        std::fs::write(dir.0.join("old.yaml"), READABLE).unwrap();
+        let state = state(&dir);
+
+        std::fs::create_dir_all(dir.0.join("new/deep")).unwrap();
+        std::fs::write(dir.0.join("late.yaml"), "kind: Agent\nname: late\n").unwrap();
+        std::fs::write(dir.0.join("new/deep/b.yml"), "kind: Agent\nname: b\n").unwrap();
+        for (path, text) in [
+            ("late.yaml", "kind: Agent\nname: late\n"),
+            ("new/deep/b.yml", "kind: Agent\nname: b\n"),
+        ] {
+            let (status, content_type, body) = get_from(&state, path, HeaderMap::new()).await;
+            assert_eq!(status, StatusCode::OK, "{}: {}", path, body);
+            assert_eq!(content_type, "application/x-yaml");
+            assert_eq!(body, text);
+        }
+        assert_eq!(
+            base_listing(&state).await,
+            concat!(
+                r#"[{"name":"late.yaml","type":"contract"},{"name":"new","type":"directory"},"#,
+                r#"{"name":"old.yaml","type":"contract"}]"#
+            )
+        );
+        let (status, _, body) = get_from(&state, "new/deep", HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, r#"[{"name":"b.yml","type":"contract"}]"#);
+
+        // Changed, and then gone.
+        std::fs::write(dir.0.join("late.yaml"), "kind: Agent\nname: later\n").unwrap();
+        let (status, _, body) = get_from(&state, "late.yaml", HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "kind: Agent\nname: later\n");
+        std::fs::remove_file(dir.0.join("late.yaml")).unwrap();
+        std::fs::remove_file(dir.0.join("old.yaml")).unwrap();
+        assert_nothing_there(&state, "late.yaml").await;
+        assert_nothing_there(&state, "old.yaml").await;
+        assert!(state.watcher.watched().is_empty());
+    }
+
+    /// The watcher is told nothing by `PUT`: it hears of the file from the
+    /// disk, and compares it with what it remembers. So a new file saved
+    /// under a followed directory is `added`, and one saved over is
+    /// `changed`.
+    #[tokio::test]
+    async fn a_new_file_saved_with_put_is_added_and_one_saved_over_is_changed() {
+        use crate::watch::ChangeBatch;
+        use std::time::Duration;
+
+        let dir = BaseDir::new("put-added");
+        std::fs::create_dir(dir.0.join("sub")).unwrap();
+        std::fs::write(dir.0.join("sub/old.yaml"), READABLE).unwrap();
+        let state = state(&dir);
+        let follow = FollowSet::from_query("dir=sub", state.names).unwrap();
+        let mut events = state.watcher.subscribe(follow).await.expect("taken");
+        // Let the native watcher settle, so that what was made above is not
+        // heard of.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Everything heard until `done` holds for it, and for a while after.
+        async fn heard(
+            events: &mut crate::watch::Subscription,
+            done: impl Fn(&ChangeBatch) -> bool,
+        ) -> ChangeBatch {
+            let mut all = ChangeBatch::default();
+            loop {
+                let wait = if done(&all) { 1500 } else { 10_000 };
+                match tokio::time::timeout(Duration::from_millis(wait), events.next()).await {
+                    Ok(Some(batch)) => {
+                        all.added.extend(batch.added);
+                        all.changed.extend(batch.changed);
+                        all.removed.extend(batch.removed);
+                    }
+                    _ if done(&all) => return all,
+                    _ => panic!("timed out waiting; got so far: {:?}", all),
+                }
+            }
+        }
+        let only = |path: &str| [path.to_string()].into_iter().collect();
+
+        // A new file, in a new directory too.
+        for path in ["sub/new.yaml", "sub/deep/new.yaml"] {
+            let (status, _, body) = put_to(&state, path, HeaderMap::new(), READABLE).await;
+            assert_eq!(status, StatusCode::OK, "{}", body);
+            let got = heard(&mut events, |b| b.added.contains(path)).await;
+            assert_eq!(got.added, only(path), "{:?}", got);
+            assert!(got.removed.is_empty(), "{:?}", got);
+            // Written once more by its own event at most, and nothing else.
+            assert!(got.changed.is_subset(&got.added), "{:?}", got);
+        }
+
+        // Saved over: the new one, and the one that was there at the start.
+        for path in ["sub/new.yaml", "sub/old.yaml"] {
+            let text = b"kind: Agent\nname: over\n";
+            let (status, _, body) = put_to(&state, path, HeaderMap::new(), text).await;
+            assert_eq!(status, StatusCode::OK, "{}", body);
+            let got = heard(&mut events, |b| b.changed.contains(path)).await;
+            assert_eq!(got.changed, only(path), "{:?}", got);
+            assert!(got.added.is_empty() && got.removed.is_empty(), "{:?}", got);
+        }
     }
 
     #[tokio::test]
@@ -1499,10 +1633,7 @@ mod tests {
         for path in ["a b.yaml", "my docs", "my docs/a.yaml"] {
             assert_nothing_there(&state, path).await;
         }
-        let listing = list_contracts(State(state.clone()), HeaderMap::new()).await;
-        let (status, _, body) = parts(listing.into_response()).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, "[]");
+        assert_eq!(base_listing(&state).await, "[]");
     }
 
     #[tokio::test]
@@ -1513,8 +1644,7 @@ mod tests {
         std::fs::write(dir.0.join("gone/b.yaml"), READABLE).unwrap();
         let state = state(&dir);
 
-        // Both are in the map. One is not text, and the other's directory
-        // has become a file.
+        // One is not text, and the other's directory has become a file.
         std::fs::remove_dir_all(dir.0.join("gone")).unwrap();
         std::fs::write(dir.0.join("gone"), "a file").unwrap();
         for path in ["a.yaml", "gone/b.yaml"] {
@@ -1625,9 +1755,7 @@ mod tests {
         symlink("nowhere.yaml", dir.0.join("broken.yaml")).unwrap();
         let state = state(&dir);
 
-        let known = state.storage.read().await.list_contracts();
-        let known: Vec<&str> = known.iter().map(|path| path.as_str()).collect();
-        assert_eq!(known, ["plain.yaml", "real/inside.yaml"]);
+        assert_eq!(on_disk(&state), ["plain.yaml", "real/inside.yaml"]);
 
         let links = [
             ("linkfile.yaml", "linkfile.yaml"),
@@ -1659,11 +1787,8 @@ mod tests {
         }
 
         // No listing shows one.
-        let listing = list_contracts(State(state.clone()), HeaderMap::new()).await;
-        let (status, _, body) = parts(listing.into_response()).await;
-        assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            body,
+            base_listing(&state).await,
             r#"[{"name":"plain.yaml","type":"contract"},{"name":"real","type":"directory"}]"#
         );
         let (status, _, body) = get_from(&state, "real", HeaderMap::new()).await;
@@ -1821,10 +1946,12 @@ mod tests {
             let (status, _, body) = put_to(&state, path, HeaderMap::new(), READABLE).await;
             assert_eq!(status, StatusCode::OK, "{}: {}", path, body);
             assert_eq!(std::fs::read(dir.0.join(path)).unwrap(), READABLE);
+            // And is served under the same name.
+            let (status, _, body) = get_from(&state, path, HeaderMap::new()).await;
+            assert_eq!(status, StatusCode::OK, "{}: {}", path, body);
+            assert_eq!(body.as_bytes(), READABLE);
         }
-        let known = state.storage.read().await.list_contracts();
-        let known: Vec<&str> = known.iter().map(|path| path.as_str()).collect();
-        assert_eq!(known, names);
+        assert_eq!(on_disk(&state), names);
     }
 
     #[tokio::test]
@@ -1839,6 +1966,6 @@ mod tests {
         let error = value["error"].as_str().unwrap();
         assert!(error.starts_with("Failed to save contract: "), "{}", error);
         assert!(value.get("problems").is_none(), "{}", body);
-        assert!(state.storage.read().await.list_contracts().is_empty());
+        assert!(on_disk(&state).is_empty());
     }
 }
