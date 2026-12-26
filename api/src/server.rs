@@ -1528,46 +1528,99 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{}", body);
     }
 
-    /// A base directory that is gone is a failure of the disk, which the
-    /// store says: `500` from `GET /contracts`, from a follow of the base
-    /// directory or of a file directly in it, and from `PUT`. A path below
-    /// it is as it is anywhere nothing is.
+    /// A base directory that is gone, or has a file or a link in its place,
+    /// is a failure of the disk, which the store says: `500` for every path,
+    /// from `GET`, `PUT` and the follow query. Nothing is read or written
+    /// through the link, and once the directory is back it is served again,
+    /// with no restart.
     #[tokio::test]
     async fn a_base_directory_that_is_gone_is_a_disk_failure_on_each_way_in() {
         use axum::http::Request;
         use tower::ServiceExt;
 
+        async fn assert_all_gone(state: &AppState, bases: &[std::path::PathBuf]) {
+            let gone = disk_sentence(state, "", bases);
+            let failed = StatusCode::INTERNAL_SERVER_ERROR;
+
+            // `GET` of each path, and `GET /contracts` through the router.
+            for path in ["", "a.yaml", "sub", "sub/b.yaml", "no.yaml", "no/way.yaml"] {
+                assert_get_says(state, path, failed, &gone).await;
+            }
+            let request = Request::builder().uri("/contracts");
+            let request = request.body(Body::empty()).unwrap();
+            let routed = parts(create_router(state.clone()).oneshot(request).await.unwrap()).await;
+            assert_eq!(routed, (failed, "text/plain".to_string(), gone.clone()));
+
+            for query in [
+                "dir=",
+                "file=a.yaml",
+                "dir=sub",
+                "file=sub/b.yaml",
+                "file=no/way.yaml",
+                "dir=sub&dir=",
+            ] {
+                assert_not_followed(state, query, failed, &gone).await;
+            }
+
+            // `PUT` has its own words before the sentence.
+            for path in ["a.yaml", "sub/b.yaml", "no.yaml", "no/way.yaml"] {
+                let (status, _, body) = put_to(state, path, HeaderMap::new(), READABLE).await;
+                assert_eq!(status, failed, "{}: {}", path, body);
+                assert_eq!(body, format!("Failed to save contract: {}", gone));
+            }
+        }
+        async fn assert_serves(state: &AppState) {
+            assert_eq!(on_disk(state), ["a.yaml", "sub/b.yaml"]);
+            for path in ["a.yaml", "sub/b.yaml"] {
+                let (status, _, body) = get_from(state, path, HeaderMap::new()).await;
+                assert_eq!(status, StatusCode::OK, "{}: {}", path, body);
+                assert_eq!(body, OLD);
+            }
+            let (status, _, body) = put_to(state, "a.yaml", HeaderMap::new(), OLD.as_bytes()).await;
+            assert_eq!(status, StatusCode::OK, "{}", body);
+            assert_followed(state, "file=sub/b.yaml&dir=sub", 1).await;
+        }
+        // Not what `PUT` is given, so a write through the link would show.
+        const OLD: &str = "kind: Agent\nname: old\n";
+
+        // The base directory is one inside `dir`, so that what takes its
+        // place goes with `dir`.
         let dir = BaseDir::new("base-gone");
-        std::fs::write(dir.0.join("a.yaml"), READABLE).unwrap();
-        let state = state(&dir);
-        let bases = [dir.0.clone(), dir.0.canonicalize().unwrap()];
-        std::fs::remove_dir_all(&dir.0).unwrap();
-        let gone = disk_sentence(&state, "", &bases);
-        let failed = StatusCode::INTERNAL_SERVER_ERROR;
+        let base = dir.0.join("base");
+        let real = dir.0.join("real");
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a.yaml"), OLD).unwrap();
+        std::fs::write(base.join("sub/b.yaml"), OLD).unwrap();
+        let store = Store::open(&base, NameMode::AsWritten).unwrap();
+        let state = AppState::new(store, false, String::new()).unwrap();
+        let bases = [base.clone(), base.canonicalize().unwrap()];
+        let away = || std::fs::rename(&base, &real).unwrap();
+        let back = || std::fs::rename(&real, &base).unwrap();
+        assert_serves(&state).await;
 
-        // `GET` of the empty path, and `GET /contracts` through the router.
-        assert_get_says(&state, "", failed, &gone).await;
-        let request = Request::builder().uri("/contracts");
-        let request = request.body(Body::empty()).unwrap();
-        let routed = parts(create_router(state.clone()).oneshot(request).await.unwrap()).await;
-        assert_eq!(routed, (failed, "text/plain".to_string(), gone.clone()));
+        away();
+        assert_all_gone(&state, &bases).await;
+        assert!(!base.exists(), "made again");
+        back();
+        assert_serves(&state).await;
 
-        // A watch would be on the base directory for each of these.
-        for query in ["dir=", "file=a.yaml", "dir=sub&dir="] {
-            assert_not_followed(&state, query, failed, &gone).await;
+        away();
+        std::fs::write(&base, "a file").unwrap();
+        assert_all_gone(&state, &bases).await;
+        std::fs::remove_file(&base).unwrap();
+        back();
+        assert_serves(&state).await;
+
+        #[cfg(unix)]
+        {
+            away();
+            std::os::unix::fs::symlink("real", &base).unwrap();
+            assert_all_gone(&state, &bases).await;
+            assert_eq!(tree(&real), ["a.yaml", "sub", "sub/b.yaml"]);
+            std::fs::remove_file(&base).unwrap();
+            back();
+            assert_serves(&state).await;
         }
-
-        // `PUT` has its own words before what the disk said of the write.
-        let (status, _, body) = put_to(&state, "a.yaml", HeaderMap::new(), READABLE).await;
-        assert_eq!(status, failed, "{}", body);
-        assert!(body.starts_with("Failed to save contract: "), "{}", body);
-        for base in &bases {
-            assert!(!body.contains(base.to_str().unwrap()), "{}", body);
-        }
-
-        // Below it nothing is there, and a follow there is taken.
-        assert_nothing_there(&state, "a.yaml").await;
-        assert_followed(&state, "file=sub/b.yaml&dir=sub", 0).await;
     }
 
     /// Lowercase mode refuses a capital and nothing else the rule takes: a

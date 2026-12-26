@@ -29,9 +29,9 @@ This is a base API server capability, not a server mode. There is no flag.
   under another spelling, where the file system does not tell case apart:
   `400`, with `'SUB' is spelled 'sub' on disk`. If the disk fails at a path
   it names, the query is `500`, and no watch is taken; a directory on the
-  way that cannot be listed is such a failure, and so is a base directory
-  that is gone, for `dir=` and for a file directly in it. A path with
-  nothing there is taken, and not watched.
+  way that cannot be listed is such a failure, and so, for any path, is a
+  base directory that is gone or has a file or a link in its place. A path
+  with nothing there is taken, and not watched.
 - The browser opens one shared stream and **reconnects whenever its follow
   set changes**. On every connect/reconnect the browser refetches everything
   it follows (via the existing `GET /contracts/*path`), so the stream never
@@ -275,10 +275,13 @@ the server's name mode, of everything it follows (#76; `contract-set.md`,
 - A file under a followed **directory** that disappears: its card is removed.
 - A file the server cannot give is not a file that is gone. Where the disk
   fails (a contract that is not text, a directory on the way that cannot be
-  listed), `GET` answers `500` (`contract-store.md`, "Refusals"), and the
-  card is kept with its last content, following: it reads "stale", with the
-  tooltip "following `<path>` · stale: Failed to fetch contract: 500 Internal
-  Server Error". The next fetch that succeeds clears it. Until #77 the
+  listed, a base directory that is gone), `GET` answers `500`
+  (`contract-store.md`, "Refusals"), and the card is kept with its last
+  content, following: it reads "stale", with the tooltip "following `<path>`
+  · stale: Failed to fetch contract: 500 Internal Server Error". The next
+  fetch that succeeds clears it. (A directly followed file the watcher has
+  reported `removed`, as it does when the base directory goes, reads
+  "missing", which outranks "stale".) Until #77 the
   server answered `404` there, so a directly followed card read "missing"
   and a directory's card was removed.
 

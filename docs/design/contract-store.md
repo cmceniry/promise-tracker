@@ -1,6 +1,6 @@
 # The contract store
 
-**Status**: Decided (issue #71) and built: #72 to #77 and #80
+**Status**: Decided (issue #71) and built: #72 to #77, #80 and #97
 **Date**: 2026-12-26 (the owner's decisions are of 2026-12-05)
 
 ## Goal
@@ -182,16 +182,17 @@ write over or through one is an error. Support may come back much later
 - A path that passes through a linked directory is refused by `GET`, `PUT`
   and the follow query, not only left out of listings.
 - The base directory may itself be a link. It is resolved once at start, as
-  before. After that the store looks at each segment below the base
-  directory and never at the way to it, so it does not defend against the
-  base directory's own place being taken by a link while the server runs: a
-  path below it is then reached through that link. (Asked for itself, the
-  base directory is then not there: "Refusals", below.)
+  before. After that the store looks at the base directory itself, without
+  following, before anything below it, for every question (#97). Where a
+  link has taken its place while the server runs, the base directory is not
+  there, whatever path is asked for ("Refusals", below), and nothing is read
+  or written through that link. The store does not look at the way *to* the
+  base directory: a link put in place of a directory above it is followed.
 - A write looks at each directory on the way without following it, makes
   only real directories, and opens the file so that the last step does not
   follow a link (`O_NOFOLLOW` on Unix). No more than that: the store does
-  not defend against a directory being swapped for a link between the look
-  and the write. #72 built this.
+  not defend against a directory, the base directory included, being
+  swapped for a link between the look and the write. #72 built this.
 - A read is the same. Each segment on the way is looked at without
   following, and a contract is opened so that the last step does not follow
   a link. The store does not defend against a directory swapped for a link
@@ -364,6 +365,12 @@ batch and at start, and twice per subscribe that takes a new watch on it
 (once for the guard, once for what the watch remembers), however many names
 in it are asked about.
 
+Beside the listings, each question makes one look at the base directory, an
+`lstat` that reads no listing (#97; `write` makes it twice: first of all, and
+again under the guard). An `Asking` does not hold what it said. A run can be
+long, and a held answer would be stale for the rest of it, to save one small
+call a question.
+
 An `Asking` is never kept across requests, subscriptions or batches. A
 listing it holds may be stale for the length of one run and no longer.
 Within a run, a name the disk finds that a held listing does not have (as
@@ -512,6 +519,10 @@ Opening it is the one place a link is resolved: the base directory's own.
 for `api`'s `Storage`. It went with `Storage` (#75): `get` gives a
 directory's listing, and nothing asks for the listing alone.
 
+Each call, of any path, looks first at the base directory itself, and is
+refused as a failure of the disk when no real directory is there (#97;
+"Refusals", below).
+
 Under those is **`reach(&DirPath)`** (#80): a look at each segment on the
 way that does not follow, and the guard. It says what is at a path:
 `There::Nothing`, `There::File` (a file at a contract path, whether or not
@@ -530,11 +541,11 @@ take from the disk), and the start asks one for every contract it reads.
 
 `look` is private to the store (#80): what is at a path by a look at each
 segment, with no listing read and so no guard. A walk starts with it, of a
-directory its caller has reached, and it is what `reach` says of the base
-directory: a directory, or a failure of the disk when it has gone
-("Refusals", below). The store's test `a_look_reads_no_listing` pins that it
-reads none. Until the watcher asked the guard it was the third of the
-watcher's calls; nothing outside the store asks it now.
+directory its caller has reached. It goes down the same way `reach` does
+(`way_there`), which starts with the look at the base directory. The store's
+test `a_look_reads_no_listing` pins that it reads none. Until the watcher
+asked the guard it was the third of the watcher's calls; nothing outside the
+store asks it now.
 
 Two smaller calls are for the watcher, which hears of paths from the
 operating system and not from a walk (#74):
@@ -552,7 +563,8 @@ operating system and not from a walk (#74):
   spells it: the first thing on the way to it, or at it, that is a link or
   has a name the rule refuses, if a walk says so (below). An event may name
   a path the rule refuses, which no other call takes. So what the watcher
-  says is decided where the walk decides it.
+  says is decided where the walk decides it. When the base directory is not
+  there it says nothing, and does not look through a link in its place.
 
 `get` adopts nothing. A file made while nothing watched it is served because
 every read looks at the disk.
@@ -723,21 +735,28 @@ takes such a path, and `PUT` writes to it.
   store says: `The base directory is not there` (the owner decided this on
   2026-12-26; until then it was a path with nothing there). The base
   directory was a directory when the store was opened. Where it has since
-  been removed, or a file or a link is in its place, each call that looks at
-  the base directory itself is refused with that sentence: `reach`, `get`,
-  `walk` and `directory_on_disk` of the empty path. So:
-  - `GET /contracts` is `500`.
-  - A follow of `dir=`, or of a file directly in the base directory
-    (`file=a.yaml`), whose watch would be on it, is `500`.
-  - A path below it is as it is anywhere nothing is: the plain `404` from
-    `GET`, and a follow there (`file=sub/a.yaml`, `dir=sub`) is taken and
-    watches nothing.
-  - `PUT` is `500` with what the disk said of the write
-    (`Failed to save contract: Failed to write 'a.yaml': No such file or
-    directory (os error 2)`), and does not make the base directory again.
-  - The watcher, told of the base directory by an event, finds no directory
-    there, and what its watches remembered is `removed`, as for any
-    directory that goes.
+  been removed, or a file or a link is in its place, every call is refused
+  with that sentence, whatever path is asked for: `reach`, `get`, `write`,
+  `walk` and `directory_on_disk`. As #77 built it, only the base directory
+  itself was refused, and a path below it was "nothing there": a `404` from
+  `GET`, and a follow taken and not watched. The owner decided the `500` for
+  the paths below on 2026-12-26, with #97. So:
+  - `GET` is `500`, of `/contracts` and of every path the rule takes (one
+    it refuses is `404` as ever: the disk is not asked). The editor keeps
+    the card of a file in a followed directory, and shows the error, where a
+    `404` removed it (`follow-server-files.md`, "Missing files"). A directly
+    followed card is kept either way, and reads "missing" once the watcher
+    has reported the file `removed`.
+  - A follow of any path is `500`, and no watch is taken. The editor tries
+    again until the directory is back.
+  - `PUT` is `500`
+    (`Failed to save contract: The base directory is not there`). It does
+    not make the base directory again, and writes nothing through a link.
+  - The watcher, told by an event of the base directory or of a path below
+    it, finds nothing there, and what its watches remembered there is
+    `removed`, as for any directory that goes.
+  - Nothing of this is held, so when the directory is back the server serves
+    it again with no restart.
   - A server does not start on one: opening the store resolves it. One that
     goes between that and the startup walk stops the start, with the
     sentence.
@@ -782,7 +801,9 @@ out:
   disk says**, in the store (`store/src/lib.rs`): each kind of link and
   each place one can be, what a walk takes and passes by, each spelling the
   guard refuses, what is passed by in lowercase mode, the directory that
-  cannot be listed, the base directory that is gone, and which refusals are
+  cannot be listed, the base directory that is gone (nothing, a file or a
+  link in its place, for each call and each kind of path:
+  `a_base_directory_that_is_gone_is_a_disk_failure`), and which refusals are
   about case.
 
 A caller's tests do not assert these again. They hold one case for each
@@ -807,8 +828,9 @@ with what it was told:
 - **The watcher** (`api/src/watch.rs`): one refused path for each question
   it asks (the rule of a `file` and of a `dir` in the query, `reach` of a
   followed file and `directory_on_disk` of a followed directory at
-  subscribe, the rule and `reach` of what an event names), and in full what
-  is its own: what a watch remembers and what a follower hears.
+  subscribe, the rule and `reach` of what an event names), the base
+  directory gone and a link in its place, and in full what is its own: what
+  a watch remembers and what a follower hears.
 - **The CLI** (`cli/src/lib.rs`): one walk with one name of each kind
   (`a_directory_walk_takes_only_contract_files`), one link
   (`a_directory_walk_follows_no_link`), and its own: that what is named is
@@ -947,6 +969,7 @@ for a link, and `it is nested deeper than 64 directories`.
 | #75 | the map goes; the watcher remembers what it watches; `added` for a new file (built) |
 | #76 | the editor asks the rule, in the server's mode (built) |
 | #77 | one refusal type and one place for statuses; the docs and AGENTS.md describe the store (built) |
+| #97 | the base directory is looked at for every path, so a link in its place is not followed (built after the rest) |
 
 #73 was built with one mode, as written; #80 added lowercase and its
 refusal. #73 also gave the server `Refused`, with the cases there are so
@@ -996,7 +1019,8 @@ other way of `as_str`.
 of itself whether it is about case (`is_about_case`), so `api/src/server.rs`
 names no case of the rule, and neither it nor `api/src/watch.rs` holds a
 check of a name: each asks the rule or the store. A base directory that is
-gone is the store's to say (`The base directory is not there`). The HTML
+gone is the store's to say (`The base directory is not there`), since #97 for
+every path and not only its own. The HTML
 pages build their links from the parsed path (`DirPath::segments`), with no
 encoding, since the rule's characters need none in a URL, and are byte for
 byte what they were. The callers' tests were cut to one case for

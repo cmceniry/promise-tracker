@@ -1900,9 +1900,9 @@ mod tests {
     }
 
     /// A base directory that is gone is a failure of the disk, which the
-    /// store says of the base directory alone. An event that names it finds
-    /// no directory there, as for any other that goes: what the watches
-    /// remembered is removed.
+    /// store says of every path. An event that names it finds no directory
+    /// there, as for any other that goes: what the watches remembered is
+    /// removed.
     #[test]
     fn a_base_directory_that_goes_takes_what_was_remembered() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1921,6 +1921,33 @@ mod tests {
             watching.hear(&[""]),
             came(&[], &[], &["a.yaml", "flat/c.yaml", "sub/b.yaml"])
         );
+        assert!(watching.remembered_by("").is_empty());
+        assert!(watching.remembered_by("flat").is_empty());
+    }
+
+    /// The same with a link in the base directory's place, to the same tree:
+    /// nothing is looked at through it. So a contract an event names is
+    /// removed, though a file answers there, and not changed.
+    #[test]
+    #[cfg(unix)]
+    fn a_link_in_the_base_directorys_place_takes_what_was_remembered() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let base = dir.path().join("base");
+        for file in ["a.yaml", "sub/b.yaml", "flat/c.yaml"] {
+            write(&base.join(file), "kind: Agent\nname: a\n");
+        }
+        let watches = [("", true), ("flat", false)];
+        let mut watching = Remembering::new(&base, NameMode::AsWritten, &watches);
+
+        std::fs::rename(&base, dir.path().join("real")).unwrap();
+        std::os::unix::fs::symlink("real", &base).unwrap();
+        assert!(base.join("sub/b.yaml").is_file());
+        assert_eq!(
+            watching.hear(&["sub/b.yaml", "flat/c.yaml"]),
+            came(&[], &[], &["flat/c.yaml", "sub/b.yaml"])
+        );
+        assert_eq!(watching.remembered_by(""), ["a.yaml"]);
+        assert_eq!(watching.hear(&[""]), came(&[], &[], &["a.yaml"]));
         assert!(watching.remembered_by("").is_empty());
         assert!(watching.remembered_by("flat").is_empty());
     }

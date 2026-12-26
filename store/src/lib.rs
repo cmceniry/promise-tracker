@@ -33,6 +33,12 @@
 //! not follow. A link is passed by when reading, and a write over or through
 //! one is refused.
 //!
+//! **The base directory is looked at for every question**
+//! (`Store::base_directory`), whatever path it is about. One that has gone
+//! since the store was opened, or has a file or a link in its place, is a
+//! failure of the disk: `The base directory is not there`. Nothing is read
+//! or written through that link.
+//!
 //! One function says what a name in a directory is (`Store::entry`), and one
 //! reads a directory through it (`Store::entries`). The walk goes down
 //! through that, and the listing [`Store::get`] gives is the same, one level
@@ -237,7 +243,8 @@ fn disk(doing: &str, relative: &str, e: std::io::Error) -> Refused {
 
 /// The base directory is no longer a real directory: it has gone, or a file
 /// or a link is in its place. A failure of the disk, since the store was
-/// opened on one. The sentence says no more than that, and not where it was.
+/// opened on one, whatever path was asked for. The sentence says no more than
+/// that, and not where it was.
 fn base_directory_gone() -> Refused {
     Refused::Disk(anyhow::anyhow!("The base directory is not there"))
 }
@@ -658,12 +665,29 @@ impl Store {
         }
     }
 
+    /// A look at the base directory itself that does not follow: a real
+    /// directory, or a failure of the disk ([`base_directory_gone`]).
+    ///
+    /// It is one `lstat`, made for each question and never held, by an
+    /// [`Asking`] either: a run can be long, and the answer would be stale
+    /// for the rest of it.
+    fn base_directory(&self) -> Result<(), Refused> {
+        match self.lstat("")? {
+            Some(found) if found.is_dir() => Ok(()),
+            _ => Err(base_directory_gone()),
+        }
+    }
+
     /// What is at each segment of `path` that is there, from the first down,
     /// with a look at each that does not follow. It ends at the first
     /// segment with nothing there, and after one that is not a directory, so
     /// it is as long as the path only when something is at the path. A
     /// link, on the way or at the path itself, is refused.
+    ///
+    /// The base directory is looked at first, and is none of the segments:
+    /// one that is not there is refused, whatever the path.
     fn way_there(&self, path: &DirPath) -> Result<Vec<Metadata>, Refused> {
+        self.base_directory()?;
         let mut found: Vec<Metadata> = Vec::new();
         for segment in path.way_down() {
             if found.last().is_some_and(|above| !above.is_dir()) {
@@ -680,10 +704,16 @@ impl Store {
         Ok(found)
     }
 
-    /// What a look that found `found` at `path` says is there: a directory,
-    /// a file when the path is a contract path too, and otherwise nothing.
-    fn there(path: &DirPath, found: Option<&Metadata>) -> There {
-        match found {
+    /// What is at `path`, where `found` is what `Store::way_there` gave for
+    /// it: a directory, a file when the path is a contract path too, and
+    /// otherwise nothing. The base directory has no segments, and is a
+    /// directory: the way there is refused when it is not.
+    fn there(path: &DirPath, found: &[Metadata]) -> There {
+        if path.is_root() {
+            return There::Directory;
+        }
+        let is_there = found.len() == path.way_down().count();
+        match found.last().filter(|_| is_there) {
             Some(found) if found.is_dir() => There::Directory,
             Some(found) if found.is_file() && path.as_contract().is_ok() => There::File,
             _ => There::Nothing,
@@ -702,20 +732,11 @@ impl Store {
     /// way to it, is refused ([`Refused::Link`], holding the path of the
     /// link).
     ///
-    /// The base directory is a directory, or the disk has failed: one that
-    /// has gone, or has a file or a link in its place, is refused
-    /// ([`Refused::Disk`]: `The base directory is not there`). A path below
-    /// it is then as it would be anywhere nothing is: not there.
+    /// The base directory is a directory, or the disk has failed: where it
+    /// has gone, or has a file or a link in its place, every path is refused
+    /// ([`Refused::Disk`]: `The base directory is not there`).
     fn look(&self, path: &DirPath) -> Result<There, Refused> {
-        if path.is_root() {
-            return match self.lstat("")? {
-                Some(found) if found.is_dir() => Ok(There::Directory),
-                _ => Err(base_directory_gone()),
-            };
-        }
-        let found = self.way_there(path)?;
-        let is_there = found.len() == path.way_down().count();
-        Ok(Store::there(path, found.last().filter(|_| is_there)))
+        Ok(Store::there(path, &self.way_there(path)?))
     }
 
     /// A run of questions, with each directory's listing read once for all
@@ -738,11 +759,14 @@ impl Store {
 
     /// The names the directory `dir` lists, as the disk spells them. `None`
     /// when nothing is there. `dir` is a real directory its caller has
-    /// looked at.
+    /// looked at. The base directory, gone since, is said to be gone.
     fn listing(&self, dir: &str) -> Result<Option<Listing>, Refused> {
         let failed = |e: std::io::Error| disk("list", dir, e);
         let listing = match std::fs::read_dir(self.on_disk(dir)) {
             Ok(listing) => listing,
+            Err(e) if e.kind() == ErrorKind::NotFound && dir.is_empty() => {
+                return Err(base_directory_gone());
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(failed(e)),
         };
@@ -782,11 +806,17 @@ impl Store {
     /// the file included, is asked as [`Store::reach`] asks it; one that is
     /// not there under any spelling may be made). A link, and a file on the
     /// way, are said before a spelling is. A refusal leaves nothing behind.
+    ///
+    /// A base directory that is not there is said before any of them
+    /// ([`Refused::Disk`]). It is not made again, and nothing is written
+    /// through a link in its place.
     pub fn write(&self, contract: &ContractPath, text: &str) -> Result<(), Refused> {
-        // Look at each directory on the way, then the file, then how each is
-        // spelled, before making anything: a refusal leaves nothing behind.
-        // One at a time, so a way too long for the disk stops at the first
-        // name it will not take.
+        // Look at the base directory, each directory on the way, then the
+        // file, then how each is spelled, before making anything: a refusal
+        // leaves nothing behind. One at a time, so a way too long for the
+        // disk stops at the first name it will not take. The guard's way
+        // there looks at the base directory again.
+        self.base_directory()?;
         let way = contract.dir();
         let mut missing_dirs = Vec::new();
         for dir in way.way_down() {
@@ -824,8 +854,8 @@ impl Store {
     ///
     /// A directory that is not there, or where a file is, gives nothing. One
     /// with a link on the way to it is refused as a link. One that is there
-    /// and cannot be read, at any depth, is an error, and so is the base
-    /// directory when it is not there.
+    /// and cannot be read, at any depth, is an error, and so is any `dir`
+    /// when the base directory is not there.
     pub fn walk(&self, dir: &DirPath) -> Result<Walked, Refused> {
         let mut walked = Walked::default();
         if self.look(dir)? == There::Directory {
@@ -864,11 +894,14 @@ impl Store {
     /// What a walk says of `seen`, a path below the base directory as the
     /// disk spells it: the first thing on the way to it, or at it, that is
     /// there and is a link or has a name the rule refuses, when a walk would
-    /// say so. `None` when a walk would take it or pass it by without a word.
+    /// say so. `None` when a walk would take it or pass it by without a word,
+    /// and when the base directory is not there: nothing is looked at through
+    /// a link in its place.
     ///
     /// For a caller that hears of a name from the disk and not from a walk:
     /// such a name may be one the rule refuses, which no other call takes.
     pub fn passed_by(&self, seen: &str) -> Option<PassedBy> {
+        self.base_directory().ok()?;
         let mut dir = DirPath::root();
         for name in seen.split('/') {
             if name.is_empty() {
@@ -975,8 +1008,8 @@ impl Store {
 /// held listing does not have has that listing read once more before
 /// anything is said of its spelling.
 ///
-/// Only the listings are held. Each question still looks at each segment of
-/// its path, and reads what it gives.
+/// Only the listings are held. Each question still looks at the base
+/// directory and at each segment of its path, and reads what it gives.
 #[derive(Debug)]
 pub struct Asking<'a> {
     store: &'a Store,
@@ -1009,19 +1042,16 @@ impl Asking<'_> {
     /// without a word, so nothing is said of its spelling either: whatever
     /// it is called, nothing is there.
     ///
-    /// The base directory itself is a directory, or the disk has failed: one
-    /// that is no longer a real directory is refused ([`Refused::Disk`]),
-    /// and so [`Asking::get`] and [`Asking::directory_on_disk`] of it are.
+    /// Before all of these, the base directory is a directory, or the disk
+    /// has failed: where it is no longer a real directory every path is
+    /// refused ([`Refused::Disk`]), and so [`Asking::get`] and
+    /// [`Asking::directory_on_disk`] of every path are.
     pub fn reach(&mut self, path: &DirPath) -> Result<There, Refused> {
-        if path.is_root() {
-            return self.store.look(path);
-        }
         let found = self.store.way_there(path)?;
         if !self.guard(path, &found)? {
             return Ok(There::Nothing);
         }
-        let is_there = found.len() == path.way_down().count();
-        Ok(Store::there(path, found.last().filter(|_| is_there)))
+        Ok(Store::there(path, &found))
     }
 
     /// The guard: refuses `path` when a segment of it that is there is not
@@ -1130,7 +1160,8 @@ impl Asking<'_> {
     /// Where the directory `dir` is on disk, when a real directory is there
     /// with no link on the way to it. `None` when nothing is there, or what
     /// is there or on the way is not a directory. A link, on the way or at
-    /// the path itself, is refused.
+    /// the path itself, is refused, and so is every path when the base
+    /// directory is not there.
     ///
     /// For taking a watch: the watcher must hand the operating system a
     /// path, and is told of changes under the disk's spelling of it. So the
@@ -1829,66 +1860,102 @@ mod tests {
         );
     }
 
-    /// The base directory was a directory when the store was opened. One
-    /// that is no longer is a failure of the disk, from each call that looks
-    /// at it, in one sentence that does not say where it was.
+    /// The base directory was a directory when the store was opened. Where it
+    /// is no longer, with nothing, a file or a link in its place, each call
+    /// is refused for every path as a failure of the disk, in one sentence
+    /// that does not say where it was. Nothing is read, made or written
+    /// through the link, and once the directory is back the same store
+    /// serves and writes again.
     #[test]
     fn a_base_directory_that_is_gone_is_a_disk_failure() {
-        let fx = Fixture::new(&["base/a.yaml", "base/sub/b.yaml", "outside/c.yaml"]);
-        let root = DirPath::root();
-        let assert_gone = |what: &str| {
-            let said = [
-                ("reach", fx.store.reach(&root).map(|_| ())),
-                ("get", fx.store.get(&root).map(|_| ())),
-                ("walk", fx.store.walk(&root).map(|_| ())),
-                (
-                    "directory_on_disk",
-                    fx.store.directory_on_disk(&root).map(|_| ()),
-                ),
-            ];
-            for (call, answer) in said {
-                match answer {
-                    Err(refused @ Refused::Disk(_)) => assert_eq!(
-                        refused.to_string(),
-                        "The base directory is not there",
-                        "{}: {}",
-                        what,
-                        call
-                    ),
-                    other => panic!("{}: {}: not a disk failure: {:?}", what, call, other),
+        fn assert_gone<T: fmt::Debug>(what: &str, answer: Result<T, Refused>) {
+            match answer {
+                Err(refused @ Refused::Disk(_)) => {
+                    let said = refused.to_string();
+                    assert_eq!(said, "The base directory is not there", "{}", what)
+                }
+                other => panic!("{}: not a disk failure: {:?}", what, other),
+            }
+        }
+        // The base directory, a file, a directory, a file in a directory, and
+        // paths that were never there.
+        const PATHS: [&str; 6] = ["", "a.yaml", "sub", "sub/b.yaml", "no.yaml", "no/way.yaml"];
+        let assert_all_gone = |fx: &Fixture, place: &str| {
+            let store = &fx.store;
+            // One run of questions says it of each, as a question alone does.
+            let mut asking = store.asking();
+            for path in PATHS {
+                let what = |call: &str| format!("{}: {} of '{}'", place, call, path);
+                let asked = directory(path);
+                assert_gone(&what("reach"), store.reach(&asked));
+                assert_gone(&what("reach in a run"), asking.reach(&asked));
+                assert_gone(&what("get"), store.get(&asked));
+                assert_gone(&what("walk"), store.walk(&asked));
+                let on_disk = store.directory_on_disk(&asked);
+                assert_gone(&what("directory_on_disk"), on_disk);
+                if let Ok(contract) = asked.as_contract() {
+                    assert_gone(&what("write"), store.write(&contract, "new"));
                 }
             }
         };
-        assert_eq!(fx.store.reach(&root).unwrap(), There::Directory);
-        assert_eq!(fx.listed(""), ["a.yaml", "sub/"]);
+        let assert_serves = |fx: &Fixture| {
+            assert_eq!(fx.store.reach(&DirPath::root()).unwrap(), There::Directory);
+            assert_eq!(fx.listed(""), ["a.yaml", "sub/"]);
+            assert_eq!(fx.walked(""), ["a.yaml", "sub/b.yaml"]);
+            let b = directory("sub/b.yaml");
+            assert_eq!(fx.store.get(&b).unwrap(), Found::Contract(TEXT.to_string()));
+            fx.store.write(&contract("sub/b.yaml"), "again").unwrap();
+            assert_eq!(fx.read("base/sub/b.yaml"), "again");
+            fx.store.write(&contract("sub/b.yaml"), TEXT).unwrap();
+        };
 
-        std::fs::remove_dir_all(fx.path("base")).unwrap();
-        assert_gone("gone");
-        // Its listing says the same, should it go after it was looked at.
-        let listed = fx.store.entries(&root).map(|_| ());
-        match listed {
-            Err(refused @ Refused::Disk(_)) => {
-                assert_eq!(refused.to_string(), "The base directory is not there")
-            }
-            other => panic!("not a disk failure: {:?}", other),
-        }
-        // A path below it is as it is anywhere nothing is: not there.
-        for below in ["a.yaml", "sub", "sub/b.yaml"] {
-            let below = directory(below);
-            assert_eq!(fx.store.reach(&below).unwrap(), There::Nothing);
-            assert_eq!(fx.store.get(&below).unwrap(), Found::Nothing);
-            assert_eq!(fx.store.walk(&below).unwrap(), Walked::default());
-            assert_eq!(fx.store.directory_on_disk(&below).unwrap(), None);
-        }
+        let fx = Fixture::new(&["base/a.yaml", "base/sub/b.yaml"]);
+        assert_serves(&fx);
+        let away = || std::fs::rename(fx.path("base"), fx.path("real")).unwrap();
+        let back = || std::fs::rename(fx.path("real"), fx.path("base")).unwrap();
 
+        away();
+        assert_all_gone(&fx, "nothing");
+        // Its listings say the same, should it go after it was looked at.
+        assert_gone("entries", fx.store.entries(&DirPath::root()).map(|_| ()));
+        assert_gone("listing", fx.store.listing(""));
+        // It was not made again.
+        assert!(!fx.path("base").exists());
+        back();
+        assert_serves(&fx);
+
+        away();
         std::fs::write(fx.path("base"), "a file").unwrap();
-        assert_gone("a file in its place");
+        assert_all_gone(&fx, "a file");
+        assert_eq!(fx.read("base"), "a file");
+        std::fs::remove_file(fx.path("base")).unwrap();
+        back();
+        assert_serves(&fx);
 
         #[cfg(unix)]
         {
+            // To the same tree, so every path would answer through it. A
+            // link in the tree is one `passed_by` has a word for.
+            fx.link("a.yaml", "base/link.yaml");
+            let passed = fx.store.passed_by("link.yaml").expect("passed by");
+            assert_eq!(said(&passed), "link.yaml: it is a link");
+            // A run that has found the base directory there looks again.
+            let mut asking = fx.store.asking();
+            let b = directory("sub/b.yaml");
+            assert_eq!(asking.reach(&b).unwrap(), There::File);
+            away();
+            fx.link("real", "base");
+            assert_gone("a run begun before", asking.reach(&b));
+            assert_all_gone(&fx, "a link");
+            assert_eq!(fx.store.passed_by("link.yaml"), None);
+            // Nothing was written or made behind it.
+            assert_eq!(fx.read("real/a.yaml"), TEXT);
+            assert_eq!(fx.read("real/sub/b.yaml"), TEXT);
+            assert!(!fx.path("real/no.yaml").exists());
+            assert!(!fx.path("real/no").exists());
             std::fs::remove_file(fx.path("base")).unwrap();
-            fx.link("outside", "base");
-            assert_gone("a link in its place");
+            back();
+            assert_serves(&fx);
         }
     }
 
