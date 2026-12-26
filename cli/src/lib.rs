@@ -393,6 +393,10 @@ mod tests {
     const CHARACTER: &str =
         "is not allowed in a contract path, only a-z, A-Z, 0-9, '-', '_' and '.'";
 
+    /// The walk is the store's, and what it takes and passes by is the
+    /// store's to test, name by name. One of each kind shows that the CLI
+    /// walks with it: a contract, a file that is not one, a name the rule
+    /// refuses, and a hidden directory.
     #[test]
     fn a_directory_walk_takes_only_contract_files() {
         let dir = temp_tree(
@@ -401,71 +405,31 @@ mod tests {
                 "a.yaml",
                 "b.yml",
                 "README.md",
-                ".hidden.yaml",
                 "a b.yaml",
                 "sub/c.yaml",
-                // A dot-directory, and a directory the rule refuses.
                 ".git/d.yaml",
-                "sub/.cache/e.yaml",
-                "my docs/f.yaml",
             ],
         );
-        #[cfg(unix)]
-        {
-            // A link to a file, and to a directory.
-            std::os::unix::fs::symlink("a.yaml", dir.join("link.yaml")).unwrap();
-            std::os::unix::fs::symlink("sub", dir.join("linked")).unwrap();
-        }
         let (files, passed_by) = listed(dir.to_str().unwrap());
         assert_eq!(files, vec!["/a.yaml", "/b.yml", "/sub/c.yaml"]);
         // A hidden name, and a file that is not a contract, without a word.
-        let mut expected = vec![format!("/a b.yaml: ' ' {}", CHARACTER)];
-        if cfg!(unix) {
-            expected.push("/link.yaml: it is a link".to_string());
-            expected.push("/linked: it is a link".to_string());
-        }
-        expected.push(format!("/my docs: ' ' {}", CHARACTER));
-        assert_eq!(passed_by, expected);
+        assert_eq!(passed_by, vec![format!("/a b.yaml: ' ' {}", CHARACTER)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// `docs/design/contract-store.md`, "Links": the tree the store's own
-    /// test has. No kind of link is there for the walk.
+    /// `docs/design/contract-store.md`, "Links": no link is there for the
+    /// walk. Each kind of link is in the store's own test; this one would
+    /// lead the walk back up its own tree.
     #[test]
     #[cfg(unix)]
     fn a_directory_walk_follows_no_link() {
-        use std::os::unix::fs::symlink;
-
-        let top = temp_tree(
-            "links",
-            &[
-                "base/plain.yaml",
-                "base/real/inside.yaml",
-                "outside/secret.yaml",
-            ],
-        );
-        let dir = top.join("base");
-        symlink("plain.yaml", dir.join("linkfile.yaml")).unwrap();
-        symlink("real", dir.join("linkdir")).unwrap();
-        symlink("../outside/secret.yaml", dir.join("out.yaml")).unwrap();
-        symlink("../outside", dir.join("outdir")).unwrap();
-        symlink("..", dir.join("real/loop")).unwrap();
-        symlink("nowhere.yaml", dir.join("broken.yaml")).unwrap();
+        let dir = temp_tree("links", &["plain.yaml", "real/inside.yaml"]);
+        std::os::unix::fs::symlink("..", dir.join("real/loop")).unwrap();
 
         let (files, passed_by) = listed(dir.to_str().unwrap());
         assert_eq!(files, vec!["/plain.yaml", "/real/inside.yaml"]);
-        assert_eq!(
-            passed_by,
-            vec![
-                "/broken.yaml: it is a link",
-                "/linkdir: it is a link",
-                "/linkfile.yaml: it is a link",
-                "/out.yaml: it is a link",
-                "/outdir: it is a link",
-                "/real/loop: it is a link",
-            ]
-        );
-        std::fs::remove_dir_all(&top).unwrap();
+        assert_eq!(passed_by, vec!["/real/loop: it is a link"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

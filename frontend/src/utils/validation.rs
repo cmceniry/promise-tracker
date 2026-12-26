@@ -66,17 +66,10 @@ mod tests {
 
     #[test]
     fn a_filename_is_asked_the_name_rule_trimmed_and_the_sentence_is_the_rules() {
-        // One name for each reason the rule has, and two it accepts.
-        let names = [
-            "controller-manager.yaml",
-            "sub/a_b.1.yml",
-            "",
-            "a//b.yaml",
-            ".hidden.yaml",
-            "my notes.yaml",
-            "notes.txt",
-            "Sub/A.yaml",
-        ];
+        // The names and the reasons are the rule's own (`contract_path.rs`).
+        // Here: one it accepts, one it refuses, the empty name, and one the
+        // two modes differ on.
+        let names = ["sub/a_b.1.yml", "my notes.yaml", "", "Sub/A.yaml"];
         for mode in [NameMode::Lowercase, NameMode::AsWritten] {
             for name in names {
                 let rule = ContractPath::parse(name, mode)

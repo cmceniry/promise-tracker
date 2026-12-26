@@ -178,33 +178,33 @@ just test-page        # Test what the page draws, in headless Chrome
 
 ### API Server (`api/`)
 - REST endpoints (served at the root, not under `/api`):
-  - `GET /contracts` - list the base directory (JSON, or HTML for browsers)
+  - `GET /contracts` - list the base directory (JSON, or HTML for browsers):
+    the handler below, of the empty path
   - `GET /contracts/{path}` - a contract's YAML, or a subdirectory listing.
     The path is asked the one name rule (`contract_path.rs`); one it
     refuses, or with a link at it or on the way, is 404, as if nothing
     were there. A capital in lowercase mode, or another spelling on disk,
-    is 404 and says why
+    is 404 and says why. A disk failure is 500, with the store's sentence
   - `PUT /contracts/{path}` - read (`contract::read`) and save a contract.
     The path is asked the same rule: `/`-separated segments of
     `a-z A-Z 0-9 - _ .`, none empty or starting with `.`, ending in `.yaml`
-    or `.yml`. Any other path, one with a link at it, one under a link or
-    a file, a capital in lowercase mode, or another spelling on disk is
-    refused (400), nothing written.
+    or `.yml`. Any other path, one at or under a link, or under a file, a
+    capital in lowercase mode, or another spelling on disk is refused
+    (400), nothing written.
     Answers HTML if `Accept` names `text/html`, else JSON if it names
     `application/json`, else plain text. A JSON error is
     `{"error": "<the plain sentence>"}`, plus `problems` (kind, document,
     line, column, message) for a refused contract
     (`docs/design/contract-reading.md` §8)
-  - `GET /events?file=<path>&file=<path>&dir=<path>` - Server-Sent Events for
-    followed contracts (`file`/`dir` repeatable; paths relative to
-    `--base-dir` and asked the same rule, a `dir` as a directory path, so
-    `dir=sub/` is refused, 400; `dir=` alone follows the whole base dir;
-    a path with a link at it or on the way, or another spelling on disk, is
-    refused, 400).
+  - `GET /events?file=<path>&dir=<path>` - SSE for followed contracts
+    (`file`/`dir` repeatable; paths relative to `--base-dir` and asked the
+    same rule, a `dir` as a directory path, so `dir=sub/` is refused, 400;
+    `dir=` alone is the base dir; a path with a link at it or on the way,
+    or another spelling on disk, is refused, 400).
     One event per ~200 ms debounced batch, data:
     `{"added":[...],"changed":[...],"removed":[...]}` (sorted relative paths;
     `added` only for files under a followed `dir`). No history replay:
-    clients refetch via `GET /contracts/{path}` on (re)connect. Implemented in
+    clients refetch via `GET /contracts/{path}` on (re)connect. In
     `api/src/watch.rs` (notify + notify-debouncer-full; watches shared and
     refcounted across clients).
   - `GET /store` - the name mode, as JSON: `{"names":"lowercase"}` or
@@ -226,11 +226,11 @@ just test-page        # Test what the page draws, in headless Chrome
   log and the watcher say `Passing by 'PATH': REASON`. The guard: a request
   or the watcher (`reach`, under `get` and `write`) reaches a path only as
   its directories list it, else `'a.yaml' is spelled 'A.yaml' on disk`. A
-  run of questions shares its listings (`asking`), never past the run. No
-  path map: the handlers ask the `Store`, and the server's one lock is for
-  a contract's text. The watcher remembers each watch's contracts and
-  compares the disk with them for each batch, and where events were lost.
-  Left: #77. Read the doc before changing `store/` or `watch.rs`.
+  run of questions shares its listings (`asking`). No path map: the
+  handlers ask the `Store`, and the server's one lock is for a contract's
+  text. The watcher remembers each watch's contracts and compares the disk
+  with them for each batch, and where events were lost.
+  Read the doc before changing `store/` or `watch.rs`.
 - Serves the frontend; dev mode proxies to Trunk (:3000)
 
 ### Frontend (`frontend/`)

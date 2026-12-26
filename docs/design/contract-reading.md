@@ -289,7 +289,7 @@ any, and `Serving N contract(s), M valid`. The old log said invalid contracts
 would not be served, but `GET` always served them. It still does: the editor
 must fetch a broken file to show it and fix it. A file that cannot be read at
 all is logged as `Failed to load contract ID: …` and is in neither count:
-`GET` cannot serve it.
+`GET` cannot serve it, and answers `500` (`contract-store.md`, "Refusals").
 
 ### 9. How the editor writes a problem (#20)
 

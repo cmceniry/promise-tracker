@@ -100,7 +100,7 @@ impl FollowSet {
     /// as a directory path, so `dir=` alone is the base directory and a
     /// trailing `/` is refused.
     pub fn from_query(query: &str, mode: NameMode) -> Result<Self, BadQuery> {
-        let refused = |reason| BadQuery::Refused(Refused::NotAPath(reason));
+        let refused = |reason| BadQuery::Refused(Refused::from(reason));
         let mut follow = FollowSet::default();
         for (key, value) in form_urlencoded::parse(query.as_bytes()) {
             match key.as_ref() {
@@ -1158,6 +1158,9 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(10);
     /// How long to listen when asserting nothing (more) arrives.
     const QUIET: Duration = Duration::from_millis(1500);
+    /// How long a new subscription must hear nothing before a test writes:
+    /// longer than the debounce.
+    const SETTLE: Duration = Duration::from_millis(300);
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -1203,14 +1206,17 @@ mod tests {
         }
 
         async fn subscribe(&self, query: &str) -> Subscription {
-            let sub = self
+            let mut sub = self
                 .manager
                 .subscribe(self.follow(query))
                 .await
                 .expect("a subscription");
-            // Let the native watcher settle so setup writes are not reported
-            // and the first test write is.
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Let the native watcher settle so the first test write is
+            // reported, and take out what it says of the fixture's own
+            // writes. The operating system may tell a new watch of a write
+            // made just before it, and that batch comes a debounce later:
+            // so wait until nothing has come for a while, not a fixed time.
+            while let Ok(Some(_)) = tokio::time::timeout(SETTLE, sub.next()).await {}
             sub
         }
 
@@ -1571,17 +1577,18 @@ mod tests {
     }
 
     /// What the watcher saw is asked the rule before anything is done with it.
+    /// The names the rule refuses are its own (`contract_path.rs`), and what
+    /// is said of one heard of is the store's (`passed_by`): one shows that
+    /// the watcher asks.
     #[test]
     fn a_name_the_rule_refuses_is_passed_by_when_it_is_seen() {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &[("", true)]);
-        for file in ["a b.yaml", "my docs/in.yaml", ".git/in.yaml", "sub/ok.yaml"] {
+        for file in ["a b.yaml", "sub/ok.yaml"] {
             write(&dir.path().join(file), "kind: Agent\nname: a\n");
         }
 
-        for seen in ["a b.yaml", "my docs", "my docs/in.yaml", ".git", ".git/in.yaml"] {
-            assert_eq!(watching.hear(&[seen]), Came::default(), "{}", seen);
-        }
+        assert_eq!(watching.hear(&["a b.yaml"]), Came::default());
         assert!(watching.remembered_by("").is_empty());
 
         assert_eq!(watching.hear(&["sub"]), came(&["sub/ok.yaml"], &[], &[]));
@@ -1604,12 +1611,10 @@ mod tests {
         }
         let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &[("", true)]);
 
-        // New links, to a file and to a directory: nothing is taken.
-        symlink("real/in.yaml", dir.path().join("new.yaml"));
+        // Below a new link nothing is taken. (Each kind of link, and each
+        // place one can be, is the store's to test.)
         symlink("real", dir.path().join("linked"));
-        for seen in ["new.yaml", "linked", "linked/in.yaml"] {
-            assert_eq!(watching.hear(&[seen]), Came::default(), "{}", seen);
-        }
+        assert_eq!(watching.hear(&["linked/in.yaml"]), Came::default());
 
         // A remembered contract, and a directory with one, that a link took
         // the place of: what was there is gone.
@@ -1892,6 +1897,32 @@ mod tests {
 
         // A batch with no such word reports nothing of what is as it was.
         assert_eq!(watching.hear(&["sub", ""]), Came::default());
+    }
+
+    /// A base directory that is gone is a failure of the disk, which the
+    /// store says of the base directory alone. An event that names it finds
+    /// no directory there, as for any other that goes: what the watches
+    /// remembered is removed.
+    #[test]
+    fn a_base_directory_that_goes_takes_what_was_remembered() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let base = dir.path().join("base");
+        for file in ["a.yaml", "sub/b.yaml", "flat/c.yaml"] {
+            write(&base.join(file), "kind: Agent\nname: a\n");
+        }
+        let watches = [("", true), ("flat", false)];
+        let mut watching = Remembering::new(&base, NameMode::AsWritten, &watches);
+        assert_eq!(watching.remembered_by("flat"), ["flat/c.yaml"]);
+
+        std::fs::remove_dir_all(&base).unwrap();
+        let reached = watching.store.reach(&DirPath::root());
+        assert!(matches!(reached, Err(Refused::Disk(_))), "{:?}", reached);
+        assert_eq!(
+            watching.hear(&[""]),
+            came(&[], &[], &["a.yaml", "flat/c.yaml", "sub/b.yaml"])
+        );
+        assert!(watching.remembered_by("").is_empty());
+        assert!(watching.remembered_by("flat").is_empty());
     }
 
     /// A walk or a listing the disk fails says nothing of what is there: the
@@ -2269,21 +2300,13 @@ mod tests {
             return;
         }
         println!("this file system does not tell case apart: the test applies");
+        // Which spellings are refused is the store's to test: here, one
+        // followed file and one followed directory, for the two questions a
+        // subscription asks of it.
         for (query, sentence) in [
-            ("dir=SUB", "'SUB' is spelled 'sub' on disk"),
-            ("dir=sub/Deep", "'sub/Deep' is spelled 'sub/deep' on disk"),
-            (
-                "file=SUB/one.yaml",
-                "'SUB/one.yaml' is spelled 'sub/one.yaml' on disk",
-            ),
             (
                 "file=sub/One.yaml",
                 "'sub/One.yaml' is spelled 'sub/one.yaml' on disk",
-            ),
-            // A path with nothing at its end, through another spelling.
-            (
-                "file=SUB/new.yaml",
-                "'SUB/new.yaml' is spelled 'sub/new.yaml' on disk",
             ),
             // The rest of the set is not watched either.
             (
@@ -2328,12 +2351,7 @@ mod tests {
         assert_eq!(fx.on_disk(), ["low/b.yaml"]);
 
         let capital = "has a capital letter, and this server takes lowercase names";
-        for (query, path) in [
-            ("dir=Caps", "Caps"),
-            ("file=Caps/a.yaml", "Caps/a.yaml"),
-            ("file=Upper.yaml", "Upper.yaml"),
-            ("dir=low/Deep", "low/Deep"),
-        ] {
+        for (query, path) in [("dir=Caps", "Caps"), ("file=Upper.yaml", "Upper.yaml")] {
             let refused = FollowSet::from_query(query, NameMode::Lowercase).unwrap_err();
             assert_eq!(refused.to_string(), format!("'{}' {}", path, capital));
         }
@@ -2656,10 +2674,11 @@ mod tests {
         symlink("real", fx.path("linked"));
         symlink("b.yaml", fx.path("link.yaml"));
 
+        // Where a link can be is the store's to test: here, one followed
+        // directory and one followed file, for the two questions a
+        // subscription asks of it.
         for (query, link) in [
             ("dir=linked", "linked"),
-            ("dir=linked/deeper", "linked"),
-            ("file=linked/a.yaml", "linked"),
             ("file=link.yaml", "link.yaml"),
             // The rest of the set is not watched either.
             ("file=b.yaml&dir=real&file=linked/a.yaml", "linked"),

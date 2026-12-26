@@ -264,6 +264,13 @@ impl DirPath {
         ends.map(move |end| &path[..end])
     }
 
+    /// Each segment of the path, from the first down: the name of each
+    /// directory [`way_down`](DirPath::way_down) gives, in the same order.
+    /// Nothing for the base directory.
+    pub fn segments(&self) -> impl Iterator<Item = &str> + '_ {
+        self.0.split('/').filter(|segment| !segment.is_empty())
+    }
+
     /// The same path as a contract path, or the reason it is not one: it is
     /// the base directory, or it does not end as a contract path does.
     pub fn as_contract(&self) -> Result<ContractPath, NotAPath> {
@@ -359,12 +366,14 @@ mod tests {
         let table: &[Row] = &[
             (&["a.yaml", "a.yml"], Accepted, Accepted),
             (&["sub/deep/a-b_c.1.yaml"], Accepted, Accepted),
-            // A `.` inside a segment, and at its end.
-            (&["a.b/c.yaml", "a./b.yaml"], Accepted, Accepted),
+            // A `.` inside a segment, at its end, and two together.
+            (&["a.b/c.yaml", "a./b.yaml", "a..yml"], Accepted, Accepted),
             // A directory named `a.yaml`.
             (&["a.yaml/b.yaml"], Accepted, Accepted),
             (&["0.yaml", "-.yaml", "_/_.yml"], Accepted, Accepted),
             (&["Sub/a.yaml", "sub/A.yaml", "A.yml"], Accepted, Capital),
+            // Every kind of character the rule has, in one name.
+            (&["Az-09_.b.yaml"], Accepted, Capital),
             (&[""], Empty, Empty),
             (&["/a.yaml", "a//b.yaml", "sub/", "a.yaml/"], Empty, Empty),
             (
@@ -707,6 +716,12 @@ mod tests {
         assert_eq!(way_down("sub/deep/er"), ["sub", "sub/deep", "sub/deep/er"]);
         assert_eq!(way_down("sub"), ["sub"]);
         assert!(way_down("").is_empty());
+
+        // The segments are the names of the same directories.
+        let segments = |path| -> Vec<String> { dir(path).segments().map(str::to_string).collect() };
+        assert_eq!(segments("sub/deep/er"), ["sub", "deep", "er"]);
+        assert_eq!(segments("a.yaml"), ["a.yaml"]);
+        assert!(segments("").is_empty());
 
         assert!(DirPath::root().is_above(&contract("a.yaml")));
         assert!(DirPath::root().is_above(&contract("sub/a.yaml")));

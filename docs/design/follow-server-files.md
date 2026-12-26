@@ -29,8 +29,9 @@ This is a base API server capability, not a server mode. There is no flag.
   under another spelling, where the file system does not tell case apart:
   `400`, with `'SUB' is spelled 'sub' on disk`. If the disk fails at a path
   it names, the query is `500`, and no watch is taken; a directory on the
-  way that cannot be listed is such a failure. A path with nothing there is
-  taken, and not watched.
+  way that cannot be listed is such a failure, and so is a base directory
+  that is gone, for `dir=` and for a file directly in it. A path with
+  nothing there is taken, and not watched.
 - The browser opens one shared stream and **reconnects whenever its follow
   set changes**. On every connect/reconnect the browser refetches everything
   it follows (via the existing `GET /contracts/*path`), so the stream never
@@ -54,51 +55,26 @@ This is a base API server capability, not a server mode. There is no flag.
     what the store's walk finds (`contract-store.md`): `.yaml`/`.yml` files
     whose names the name rule accepts, with hidden entries and every link
     passed by.
-  - A watch is taken on a real directory only, with no link on the way to
-    it, reached under the spelling the disk has for it: the store says
-    where it is (`directory_on_disk`).
-  - A link is skipped. One that appears under a watched directory reports
-    nothing, and the log says `Passing by 'PATH': it is a link`. A contract
-    or a directory that a link takes the place of is reported as `removed`.
-  - `notify` is configured not to follow links, so where it walks a
-    recursive watch itself (inotify on Linux, kqueue) it goes into no linked
-    directory. FSEvents on a Mac ignores the setting and reports by real
-    path. Where the debouncer keeps a file-id cache to stitch renames (on a
-    Mac and on Windows; on Linux it keeps none), the cache's own walk of a
-    watched tree still follows links and stats what it finds. It reads no
-    contract and takes no watch.
-  - Where the file system does not tell case apart, a directory or a file
-    followed under another spelling than the disk's (`dir=SUB`, with `sub`
-    on disk) is refused when it is subscribed to (`contract-store.md`, "The
-    guard"). So a watched directory has one name. What an event names is
-    asked the same way, once for each batch: a contract is reported under
-    the spelling its directory lists, and under no other.
-  - A rename that changes only the case of a name, on such a file system:
-    `mv ok.yaml OK.yaml` is `removed` for `ok.yaml`, to whoever follows the
-    file or a directory above it, and `mv low Low` is `removed` for every
-    contract remembered under `low/`. Whoever follows a directory above
-    hears `added` for the new spelling when the disk names it in an event,
-    as a Mac does, unless the server is in lowercase mode, where a name with
-    a capital is passed by. Nothing is reported under the old spelling
-    afterwards. As with any rename of a directory, it is heard only where
-    a watch covers the directory renamed: where the only watch is on
-    something deeper (`dir=low/deep`), nothing is heard of `mv low Low`. A
-    follower of `low` hears of the rename back (`mv Low low`) when the disk
-    names the directory in an event, as a Mac does: each contract in it is
-    `added` (`changed` to whoever follows that file itself). Before #75
-    nothing was heard of it.
+  - Which directory a watch is taken on, and under which name, is the
+    store's to say (`contract-store.md`): a real directory only, with no
+    link on the way to it ("Links"), under the one spelling the disk has for
+    it ("The guard"). What an event names is asked the same way, so a
+    contract is reported under the spelling its directory lists, and under
+    no other.
+  - A link that appears under a watched directory reports nothing, and the
+    log says `Passing by 'PATH': it is a link`. A contract or a directory
+    that a link takes the place of is reported as `removed`.
+  - What a follower hears of a rename that changes only the case of a name
+    (`mv ok.yaml OK.yaml`, `mv low Low`), where the file system does not
+    tell case apart, is in `contract-store.md`, "The guard": `removed` under
+    the old spelling, and never `changed`.
 - Watches are **shared and reference-counted** across connected clients and
   dropped when the last subscriber disconnects.
-- The store keeps no path map, and every read looks at the disk
-  (`contract-store.md`, "Who remembers what was there"). So a file created
-  while nothing watched it is served, with nothing adopted and nothing
-  reconciled when a client subscribes. The watcher remembers the contract
-  paths last seen under each directory it watches, for as long as it
-  watches, and each batch compares the disk with that (#75).
-  - A watch for followed files remembers the contracts directly in its one
-    directory; a watch for a followed directory, every contract under it.
-    It is taken from the disk after the watch is registered, and goes with
-    the watch. Taking it and applying a batch never overlap.
+- The watcher remembers the contract paths last seen under each directory
+  it watches, and each batch compares the disk with that (#75). What a
+  watch remembers, when it is taken and how a batch is applied are in
+  `contract-store.md`, "Who remembers what was there". What a follower
+  hears of it:
   - A file at a contract path that is not remembered is `added` (`changed`
     to whoever follows the file itself), and one that is, `changed`. A new
     file saved with `PUT` under a followed directory is `added` too: the
@@ -165,19 +141,10 @@ This is a base API server capability, not a server mode. There is no flag.
     - A watched directory that is absent when another subscriber's coming
       or going registers its watch again loses the watch, and whoever still
       follows it hears nothing after.
-- `PUT /contracts/*path`, `GET` and the follow query ask one name rule, and
-  none goes over or through a link: the rule, the two name modes and what
-  each refusal answers are in `contract-store.md`. All three ask the rule
-  (#73): segments separated by `/`, each of `a-z`, `A-Z`, `0-9`, `-`, `_`
-  and `.`, none empty or starting with `.`, and for a contract the last
-  ending in `.yaml` or `.yml`. A name on disk is asked it too, so a file or
-  directory it refuses, for a space say, is not listed, served or followed.
-  `PUT` refuses to write over a link, or under a link or a file (#72).
-  Nothing that reads the disk follows a link either (#74): a contract
-  reached through one is not listed, served or followed. The server is in
-  one of the two name modes from its start (#80): in lowercase mode the rule
-  has no `A-Z`, and in both a path is reached only under the spelling its
-  directory lists. `GET /store` says which mode it is.
+- What a contract path is, that no link is followed, the two name modes,
+  the guard and what each refusal answers are the store's, and are in
+  `contract-store.md`: `PUT`, `GET`, the follow query and the watcher ask it
+  and hold no rule of their own.
 
 ## Frontend
 
@@ -294,7 +261,8 @@ the server's name mode, of everything it follows (#76; `contract-set.md`,
 
 - **live**: following and SSE connected; tooltip "following `<path>` ·
   updated HH:MM:SS".
-- **stale**: SSE disconnected/reconnecting (muted/warning).
+- **stale**: SSE disconnected/reconnecting (muted/warning), or the last
+  fetch of the file failed (below).
 - **error**: server copy invalid, showing last good.
 - **missing**: file gone from server.
 - Brief **flash** highlight when an update lands.
@@ -305,6 +273,14 @@ the server's name mode, of everything it follows (#76; `contract-set.md`,
   followed, shows "missing"; recovers automatically if the path returns.
   Renames are not tracked (user unfollows or deletes).
 - A file under a followed **directory** that disappears: its card is removed.
+- A file the server cannot give is not a file that is gone. Where the disk
+  fails (a contract that is not text, a directory on the way that cannot be
+  listed), `GET` answers `500` (`contract-store.md`, "Refusals"), and the
+  card is kept with its last content, following: it reads "stale", with the
+  tooltip "following `<path>` · stale: Failed to fetch contract: 500 Internal
+  Server Error". The next fetch that succeeds clears it. Until #77 the
+  server answered `404` there, so a directly followed card read "missing"
+  and a directory's card was removed.
 
 ### Views
 

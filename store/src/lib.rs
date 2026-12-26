@@ -123,6 +123,20 @@ pub enum Refused {
     Disk(anyhow::Error),
 }
 
+impl Refused {
+    /// Whether the reason is one of the two about case: a capital letter in
+    /// lowercase mode, or another spelling of the name on disk. A name
+    /// refused for either is one a caller may have meant, so a caller that
+    /// otherwise says only that nothing is there says why for these two
+    /// (`docs/design/contract-store.md`, "Refusals").
+    pub fn is_about_case(&self) -> bool {
+        matches!(
+            self,
+            Refused::NotAPath(NotAPath::Capital(_)) | Refused::Spelling { .. }
+        )
+    }
+}
+
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -145,6 +159,14 @@ impl fmt::Display for Refused {
 impl From<anyhow::Error> for Refused {
     fn from(error: anyhow::Error) -> Self {
         Refused::Disk(error)
+    }
+}
+
+/// What the name rule says against a name is a refusal as it stands: a
+/// caller that asks the rule itself need not name the case.
+impl From<NotAPath> for Refused {
+    fn from(reason: NotAPath) -> Self {
+        Refused::NotAPath(reason)
     }
 }
 
@@ -211,6 +233,13 @@ fn disk(doing: &str, relative: &str, e: std::io::Error) -> Refused {
         format!("Failed to {} '{}': {}", doing, relative, e)
     };
     Refused::Disk(anyhow::Error::new(e).context(sentence))
+}
+
+/// The base directory is no longer a real directory: it has gone, or a file
+/// or a link is in its place. A failure of the disk, since the store was
+/// opened on one. The sentence says no more than that, and not where it was.
+fn base_directory_gone() -> Refused {
+    Refused::Disk(anyhow::anyhow!("The base directory is not there"))
 }
 
 /// How a directory spells a name that answered there.
@@ -672,9 +701,17 @@ impl Store {
     /// A file on the way is [`There::Nothing`]. A link at the path, or on the
     /// way to it, is refused ([`Refused::Link`], holding the path of the
     /// link).
+    ///
+    /// The base directory is a directory, or the disk has failed: one that
+    /// has gone, or has a file or a link in its place, is refused
+    /// ([`Refused::Disk`]: `The base directory is not there`). A path below
+    /// it is then as it would be anywhere nothing is: not there.
     fn look(&self, path: &DirPath) -> Result<There, Refused> {
         if path.is_root() {
-            return Ok(Store::there(path, self.lstat("")?.as_ref()));
+            return match self.lstat("")? {
+                Some(found) if found.is_dir() => Ok(There::Directory),
+                _ => Err(base_directory_gone()),
+            };
         }
         let found = self.way_there(path)?;
         let is_there = found.len() == path.way_down().count();
@@ -787,7 +824,8 @@ impl Store {
     ///
     /// A directory that is not there, or where a file is, gives nothing. One
     /// with a link on the way to it is refused as a link. One that is there
-    /// and cannot be read, at any depth, is an error.
+    /// and cannot be read, at any depth, is an error, and so is the base
+    /// directory when it is not there.
     pub fn walk(&self, dir: &DirPath) -> Result<Walked, Refused> {
         let mut walked = Walked::default();
         if self.look(dir)? == There::Directory {
@@ -896,7 +934,11 @@ impl Store {
         let failed = |e: std::io::Error| disk("list", dir.as_str(), e);
         let listing = match std::fs::read_dir(self.on_disk(dir.as_str())) {
             Ok(listing) => listing,
-            // Gone since it was looked at: nothing is in it.
+            // Gone since it was looked at. The base directory is said to be
+            // gone, as a look says it; nothing is in any other.
+            Err(e) if e.kind() == ErrorKind::NotFound && dir.is_root() => {
+                return Err(base_directory_gone());
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(failed(e)),
         };
@@ -966,6 +1008,10 @@ impl Asking<'_> {
     /// A file that is not at a contract path is one the store passes by
     /// without a word, so nothing is said of its spelling either: whatever
     /// it is called, nothing is there.
+    ///
+    /// The base directory itself is a directory, or the disk has failed: one
+    /// that is no longer a real directory is refused ([`Refused::Disk`]),
+    /// and so [`Asking::get`] and [`Asking::directory_on_disk`] of it are.
     pub fn reach(&mut self, path: &DirPath) -> Result<There, Refused> {
         if path.is_root() {
             return self.store.look(path);
@@ -1311,6 +1357,7 @@ mod tests {
             "base/.hidden.yaml",
             "base/.hidden dir/inside.yaml",
             "base/.git/config.yaml",
+            "base/sub/.cache/inside.yaml",
             "base/notes.txt",
             "base/my notes.txt",
             "base/sub/a.YAML",
@@ -1615,6 +1662,9 @@ mod tests {
         fx.link("nowhere.yaml", "base/dangling.yaml");
         fx.link("real", "base/linked");
         fx.link("../outside", "base/away");
+        // To a file out of the base directory, and to another link.
+        fx.link("../outside/out.yaml", "base/out.yaml");
+        fx.link("../link.yaml", "base/real/again.yaml");
 
         // The open itself does not follow, whatever was looked at before.
         assert!(write_no_follow(&fx.path("base/link.yaml"), "new").is_err());
@@ -1624,6 +1674,8 @@ mod tests {
         for (path, link) in [
             ("link.yaml", "link.yaml"),
             ("dangling.yaml", "dangling.yaml"),
+            ("out.yaml", "out.yaml"),
+            ("real/again.yaml", "real/again.yaml"),
             ("linked/in.yaml", "linked"),
             ("linked/new/b.yaml", "linked"),
             ("away/new/b.yaml", "away"),
@@ -1775,6 +1827,110 @@ mod tests {
             "{}",
             made
         );
+    }
+
+    /// The base directory was a directory when the store was opened. One
+    /// that is no longer is a failure of the disk, from each call that looks
+    /// at it, in one sentence that does not say where it was.
+    #[test]
+    fn a_base_directory_that_is_gone_is_a_disk_failure() {
+        let fx = Fixture::new(&["base/a.yaml", "base/sub/b.yaml", "outside/c.yaml"]);
+        let root = DirPath::root();
+        let assert_gone = |what: &str| {
+            let said = [
+                ("reach", fx.store.reach(&root).map(|_| ())),
+                ("get", fx.store.get(&root).map(|_| ())),
+                ("walk", fx.store.walk(&root).map(|_| ())),
+                (
+                    "directory_on_disk",
+                    fx.store.directory_on_disk(&root).map(|_| ()),
+                ),
+            ];
+            for (call, answer) in said {
+                match answer {
+                    Err(refused @ Refused::Disk(_)) => assert_eq!(
+                        refused.to_string(),
+                        "The base directory is not there",
+                        "{}: {}",
+                        what,
+                        call
+                    ),
+                    other => panic!("{}: {}: not a disk failure: {:?}", what, call, other),
+                }
+            }
+        };
+        assert_eq!(fx.store.reach(&root).unwrap(), There::Directory);
+        assert_eq!(fx.listed(""), ["a.yaml", "sub/"]);
+
+        std::fs::remove_dir_all(fx.path("base")).unwrap();
+        assert_gone("gone");
+        // Its listing says the same, should it go after it was looked at.
+        let listed = fx.store.entries(&root).map(|_| ());
+        match listed {
+            Err(refused @ Refused::Disk(_)) => {
+                assert_eq!(refused.to_string(), "The base directory is not there")
+            }
+            other => panic!("not a disk failure: {:?}", other),
+        }
+        // A path below it is as it is anywhere nothing is: not there.
+        for below in ["a.yaml", "sub", "sub/b.yaml"] {
+            let below = directory(below);
+            assert_eq!(fx.store.reach(&below).unwrap(), There::Nothing);
+            assert_eq!(fx.store.get(&below).unwrap(), Found::Nothing);
+            assert_eq!(fx.store.walk(&below).unwrap(), Walked::default());
+            assert_eq!(fx.store.directory_on_disk(&below).unwrap(), None);
+        }
+
+        std::fs::write(fx.path("base"), "a file").unwrap();
+        assert_gone("a file in its place");
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(fx.path("base")).unwrap();
+            fx.link("outside", "base");
+            assert_gone("a link in its place");
+        }
+    }
+
+    /// The two reasons about case, which a caller may say why for, and every
+    /// other, which it may not tell from a path with nothing there.
+    #[test]
+    fn a_refusal_says_whether_it_is_about_case() {
+        let rule = |path: &str, mode: NameMode| {
+            let reason = ContractPath::parse(path, mode).unwrap_err();
+            // What the rule says is a refusal as it stands, in its sentence.
+            let refused = Refused::from(reason.clone());
+            assert_eq!(refused.to_string(), reason.to_string());
+            refused
+        };
+        let spelled = |on_disk: Option<&str>| Refused::Spelling {
+            asked: "sub/a.yaml".to_string(),
+            on_disk: on_disk.map(str::to_string),
+        };
+        let a_directory = DirPath::parse("sub/Deep", NameMode::Lowercase).unwrap_err();
+        for about_case in [
+            rule("Sub/a.yaml", NameMode::Lowercase),
+            Refused::from(a_directory),
+            spelled(Some("Sub/a.yaml")),
+            spelled(None),
+        ] {
+            assert!(about_case.is_about_case(), "{}", about_case);
+        }
+        for other in [
+            rule("a//b.yaml", MODE),
+            rule(".git/a.yaml", MODE),
+            rule("a b.yaml", MODE),
+            rule("notes.txt", MODE),
+            // A name with a capital and another fault is refused for the
+            // other, in lowercase mode too.
+            rule("A b.yaml", NameMode::Lowercase),
+            rule("Sub/.a.yaml", NameMode::Lowercase),
+            Refused::Link("in.yaml".to_string()),
+            Refused::NotADirectory("a.yaml".to_string()),
+            Refused::Disk(anyhow::anyhow!("disk full")),
+        ] {
+            assert!(!other.is_about_case(), "{}", other);
+        }
     }
 
     fn names(listed: &[&str]) -> Vec<String> {

@@ -756,8 +756,8 @@ fn filter_addable(
 /// alongside the subdirectories that could not be read - one unreadable folder
 /// should not sink the rest of the add.
 ///
-/// The server refuses to list a path that loops back on itself, so this cannot
-/// spin; the depth cap is a backstop against a server that forgets to.
+/// The server follows no link, so no listing leads back to itself and this
+/// cannot spin; the depth cap is a backstop against a server that does.
 ///
 /// `root` may be "" for the whole server. Following a directory uses this too.
 pub(crate) async fn collect_contracts_under(root: &str) -> (Vec<String>, Vec<String>) {

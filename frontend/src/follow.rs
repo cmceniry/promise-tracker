@@ -1070,10 +1070,6 @@ mod tests {
             Some("'Deep/er' has a capital letter, and this server takes lowercase names")
         );
         assert_eq!(dir_refusal("Deep/er", AS_WRITTEN), None);
-        assert_eq!(
-            dir_refusal("sub/.cache", LOWERCASE).as_deref(),
-            Some("'.cache' starts with '.'")
-        );
         // The key of a directory has no `/` at its ends, and the root is a
         // directory the rule accepts.
         for dir in ["", "/", "sub", "/sub/", "sub/deep", "a.yaml"] {

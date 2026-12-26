@@ -1144,8 +1144,10 @@ mod tests {
     #[test]
     fn a_name_the_server_would_serve_is_one_the_editor_takes() {
         let sims = strs(&["A"]);
-        // What the editor's own rule refused: `-`, `_`, a `.` inside, `.yml`.
-        let names = ["controller-manager.yaml", "sub/a_b.1.yml", "a.yaml/b.yml", "0.yaml"];
+        // What the editor's own rule refused: `-`, `_`, a `.` inside, `.yml`,
+        // and a directory named as a card is. Which names the server serves
+        // is the rule's to test (`contract_path.rs`).
+        let names = ["sub/a-b_c.1.yml", "a.yaml/b.yml"];
         for mode in [LOWERCASE, AS_WRITTEN] {
             let mut list = set_in(mode, vec![local("1", "a.yaml")]);
             for (n, name) in names.into_iter().enumerate() {

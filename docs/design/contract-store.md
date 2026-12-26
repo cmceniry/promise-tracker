@@ -1,8 +1,7 @@
 # The contract store
 
-**Status**: Decided (issue #71). #72 to #76 and #80 are built; #77 builds
-the rest
-**Date**: 2026-12-25 (the owner's decisions are of 2026-12-05)
+**Status**: Decided (issue #71) and built: #72 to #77 and #80
+**Date**: 2026-12-26 (the owner's decisions are of 2026-12-05)
 
 ## Goal
 
@@ -22,7 +21,7 @@ small interface, not only the fixes.
 ## Why
 
 This is the code as it stood when the decisions were made (5713ba8). Each
-part below changes its share of it; #72 to #75 and #80 have landed.
+part below changed its share of it, and all have landed.
 
 What counted as a contract path, and how a directory was walked, was decided
 where each caller stood. Nine ways in (the startup scan, the listing's
@@ -136,7 +135,7 @@ that, in either mode.
 
 This table is one test, of the rule, and the only place the cases are
 spelled out (#73). The callers' tests keep one case each, to show the caller
-asks.
+asks ("Where the rules are tested", below).
 
 As contract paths:
 
@@ -144,10 +143,11 @@ As contract paths:
 |---|---|---|
 | `a.yaml`, `a.yml` | accepted | accepted |
 | `sub/deep/a-b_c.1.yaml` | accepted | accepted |
-| `a.b/c.yaml`, `a./b.yaml` (a `.` inside a segment, and at its end) | accepted | accepted |
+| `a.b/c.yaml`, `a./b.yaml`, `a..yml` (a `.` inside a segment, at its end, and two together) | accepted | accepted |
 | `a.yaml/b.yaml` (a directory named `a.yaml`) | accepted | accepted |
 | `0.yaml`, `-.yaml`, `_/_.yml` | accepted | accepted |
 | `Sub/a.yaml`, `sub/A.yaml`, `A.yml` | accepted | refused: capital |
+| `Az-09_.b.yaml` (every kind of character the rule has) | accepted | refused: capital |
 | the empty string | refused: empty segment | the same |
 | `/a.yaml`, `a//b.yaml`, `sub/`, `a.yaml/` | refused: empty segment | the same |
 | `.a.yaml`, `sub/.a.yaml`, `.git/a.yaml`, `.yaml` | refused: hidden | the same |
@@ -182,7 +182,11 @@ write over or through one is an error. Support may come back much later
 - A path that passes through a linked directory is refused by `GET`, `PUT`
   and the follow query, not only left out of listings.
 - The base directory may itself be a link. It is resolved once at start, as
-  before.
+  before. After that the store looks at each segment below the base
+  directory and never at the way to it, so it does not defend against the
+  base directory's own place being taken by a link while the server runs: a
+  path below it is then reached through that link. (Asked for itself, the
+  base directory is then not there: "Refusals", below.)
 - A write looks at each directory on the way without following it, makes
   only real directories, and opens the file so that the last step does not
   follow a link (`O_NOFOLLOW` on Unix). No more than that: the store does
@@ -527,9 +531,10 @@ take from the disk), and the start asks one for every contract it reads.
 `look` is private to the store (#80): what is at a path by a look at each
 segment, with no listing read and so no guard. A walk starts with it, of a
 directory its caller has reached, and it is what `reach` says of the base
-directory. The store's test `a_look_reads_no_listing` pins that it reads
-none. Until the watcher asked the guard it was the third of the watcher's
-calls; nothing outside the store asks it now.
+directory: a directory, or a failure of the disk when it has gone
+("Refusals", below). The store's test `a_look_reads_no_listing` pins that it
+reads none. Until the watcher asked the guard it was the third of the
+watcher's calls; nothing outside the store asks it now.
 
 Two smaller calls are for the watcher, which hears of paths from the
 operating system and not from a walk (#74):
@@ -554,12 +559,17 @@ every read looks at the disk.
 
 **The store has no lock, and the server has one, for a contract's text**
 (#75; the owner decided this on 2026-12-25). `PUT` holds it alone around
-`write`, and `GET` of a path shares it around its one `get`: what the lock on
+`write`, and every `GET` under `/contracts` shares it around its one `get`,
+while the store reads a contract or lists a directory: what the lock on
 `Storage` gave. So a `GET` is never given text that a `PUT` to the same
-server has half written, and two `PUT`s do not write at once. It is between
-the server's own requests and nothing else: another program that writes a
-file is not held back by it. Nothing but those two handlers takes it: not
-`GET /contracts`, not the watcher, not the start.
+server has half written, and two `PUT`s do not write at once. A `PUT` also
+waits for every read and listing in flight, the base directory's listing
+included, and a `GET` for a `PUT` that is writing. It is between the
+server's own requests and nothing else: another program that writes a file
+is not held back by it. Nothing but `GET` and `PUT` takes it: not the
+watcher, not the start. (As #75 built it, `GET /contracts` did not take it.
+It has since #77, which made it `GET` of the empty path under the one
+function, though a listing reads no text.)
 
 ## Who remembers what was there
 
@@ -666,8 +676,17 @@ As built (#75, `api/src/watch.rs`):
 
 ## Refusals
 
-A refusal is one type, `Refused`, with a case for each row, and the handlers
-turn it into a status in one place (#77).
+A refusal is one type, `Refused` (in `store/`), with a case for each row of
+this table but one, and the handlers turn it into a status in one place:
+`refused_status` (`api/src/server.rs`), from the refusal and the way in. No
+handler writes the status of a refusal itself. #73 gave the server the type
+and the function, and #77 brought `GET` under them.
+
+The row that is not a refusal is "nothing there". The store does not refuse
+a path with nothing at it: `get` answers `Found::Nothing`. Its `404` is
+written in one other place, `get_nothing_there` (`api/src/server.rs`), which
+`GET` calls for `Found::Nothing` and for nothing else. The follow query
+takes such a path, and `PUT` writes to it.
 
 | Reason | `PUT` and the follow query | `GET` |
 |---|---|---|
@@ -680,11 +699,51 @@ turn it into a status in one place (#77).
 | nothing there | n/a | `404` |
 | the disk failed | `500` | `500` |
 
+- `GET /contracts` is in the table as `GET` of the empty path, the base
+  directory. One function is under both `GET` routes (`get_path`), which
+  asks the rule once, as a directory path, and the store once. Only
+  `GET /contracts` asks it for the empty path. `GET /contracts/`, with a
+  trailing `/`, is no path of the store's: the route for a path does not
+  take an empty one, so it never reaches the function, and the fallback
+  that serves the page answers `404`, as it did before #77.
 - When the disk fails, the sentence says what was being done, to which
   path from the base directory, and what the disk said:
   `Failed to look at 'sub/closed': Permission denied (os error 13)`. It
   never says where the base directory is. `PUT` puts
-  `Failed to save contract: ` before it.
+  `Failed to save contract: ` before it. `GET` and the follow query answer
+  the store's sentence alone: the follow query as plain text, and `GET` as
+  plain text or as the HTML error page (the owner decided this of `GET` on
+  2026-12-26). So `GET` of a contract that is not text is `500`,
+  `Failed to read 'a.yaml': stream did not contain valid UTF-8`, and of a
+  path in a directory that cannot be listed `500`,
+  `Failed to list 'xo': Permission denied (os error 13)`. Until #77 `GET`
+  answered the plain `404` for both, and `GET /contracts` put
+  `Failed to list directory: ` before the sentence.
+- **A base directory that is gone** is a failure of the disk, which the
+  store says: `The base directory is not there` (the owner decided this on
+  2026-12-26; until then it was a path with nothing there). The base
+  directory was a directory when the store was opened. Where it has since
+  been removed, or a file or a link is in its place, each call that looks at
+  the base directory itself is refused with that sentence: `reach`, `get`,
+  `walk` and `directory_on_disk` of the empty path. So:
+  - `GET /contracts` is `500`.
+  - A follow of `dir=`, or of a file directly in the base directory
+    (`file=a.yaml`), whose watch would be on it, is `500`.
+  - A path below it is as it is anywhere nothing is: the plain `404` from
+    `GET`, and a follow there (`file=sub/a.yaml`, `dir=sub`) is taken and
+    watches nothing.
+  - `PUT` is `500` with what the disk said of the write
+    (`Failed to save contract: Failed to write 'a.yaml': No such file or
+    directory (os error 2)`), and does not make the base directory again.
+  - The watcher, told of the base directory by an event, finds no directory
+    there, and what its watches remembered is `removed`, as for any
+    directory that goes.
+  - A server does not start on one: opening the store resolves it. One that
+    goes between that and the startup walk stops the start, with the
+    sentence.
+  - The CLI opens a store on a directory it is given before it walks it,
+    so it says the sentence (`error: DIR: The base directory is not there`)
+    only of one that goes in between.
 - For `PUT` the sentence is `Cannot save contract: REASON`, in the three
   forms `PUT` answers in (`contract-reading.md` §8). The follow query answers
   the reason alone, as plain text.
@@ -693,9 +752,8 @@ turn it into a status in one place (#77).
   `Contract not found: PATH`, so the server does not describe what it passes
   by. (Before, the plain one read
   `Contract not found: Contract not found: PATH`.) #80 built the two that
-  say why. Until #77 `GET` answers the plain `404` where the table has
-  `500` too: a contract that cannot be read, and a path below a directory
-  that cannot be listed.
+  say why. The handler asks the refusal whether it is one of the two
+  (`Refused::is_about_case`) and names no case of the rule.
 - `GET` of a directory is refused by the same table: a hidden directory
   answers as one that is not there.
 - `PUT` refuses what is not a contract name as well as text that is not a
@@ -709,6 +767,115 @@ turn it into a status in one place (#77).
   is accepted, as before, and so is a followed file whose directory is
   missing; it is not watched. A link that appears later under a watch is
   passed by.
+
+## Where the rules are tested
+
+Each rule is tested where it is held, and nowhere else are its cases spelled
+out:
+
+- **The name rule**, in the core (`src/contract_path.rs`): the two tables of
+  paths (`the_table_of_contract_paths`, `the_table_of_directory_paths`),
+  the reasons and their sentences (`each_reason_has_its_sentence`,
+  `lowercase_mode_has_its_own_two_sentences`,
+  `the_reason_is_the_first_kind_then_the_first_segment`).
+- **Links, the walk, the guard, the name mode and what a failure of the
+  disk says**, in the store (`store/src/lib.rs`): each kind of link and
+  each place one can be, what a walk takes and passes by, each spelling the
+  guard refuses, what is passed by in lowercase mode, the directory that
+  cannot be listed, the base directory that is gone, and which refusals are
+  about case.
+
+A caller's tests do not assert these again. They hold one case for each
+answer the caller gives of its own, to show that it asks, and what it does
+with what it was told:
+
+- **The server** (`api/src/server.rs`): one test walks the table of
+  "Refusals", with one path for each row, asked through `PUT`, the follow
+  query (as `file=`, and as `dir=` too for a hidden name, a capital,
+  another spelling and a link) and `GET`, for the status and the sentence
+  of each
+  (`each_row_of_the_refusals_table_is_answered_on_each_way_in`). The reason
+  in a sentence is taken from the rule or the store, not spelled out. The
+  status of each kind of refusal is `a_refusal_has_one_status_for_each_way_in`.
+  `GET`'s `500` and the base directory that is gone have their own
+  (`get_answers_500_with_the_stores_sentence_when_the_disk_fails`,
+  `a_base_directory_that_is_gone_is_a_disk_failure_on_each_way_in`), and so
+  has `GET /contracts` as the listing the one function gives for the empty
+  path (`get_contracts_is_the_listing_the_one_function_gives_for_the_empty_path`),
+  and a lowercase name in lowercase mode
+  (`in_lowercase_mode_a_lowercase_name_is_saved_served_and_followed`).
+- **The watcher** (`api/src/watch.rs`): one refused path for each question
+  it asks (the rule of a `file` and of a `dir` in the query, `reach` of a
+  followed file and `directory_on_disk` of a followed directory at
+  subscribe, the rule and `reach` of what an event names), and in full what
+  is its own: what a watch remembers and what a follower hears.
+- **The CLI** (`cli/src/lib.rs`): one walk with one name of each kind
+  (`a_directory_walk_takes_only_contract_files`), one link
+  (`a_directory_walk_follows_no_link`), and its own: that what is named is
+  taken as given, and the warnings.
+- **The editor** (`frontend/`): `validate_filename` against the rule for one
+  name it takes, one it refuses and one the modes differ on, and its own:
+  what a card with a refused name does (`contract-set.md`).
+
+A case moved from a caller's tests to the rule's or the store's when #77 cut
+them: none was dropped. A new case of a rule goes in the rule's table or the
+store's tests, and a caller gains a test only for an answer of its own.
+
+### The review's table
+
+The review that led to #70 found each way in making the same checks, and not
+the same way. This is its table as it reads now, with the tests that show
+each cell.
+
+A cell is shown in one of two ways. `(N)`: the test carries the case itself.
+`(N with M)`: it is the two together, and neither alone. `N` is the rule's
+test, or the store's, that holds the case, and `M` is the caller's test that
+shows the caller asks that rule; the caller's test does not carry the case,
+since #77 cut it.
+
+| | skips dot-names | `.yaml` / `.yml` only | stays in the base directory | guards link loops |
+|---|---|---|---|---|
+| server scan | yes (1) | yes (1) | yes (2) | does not apply: no link is followed (2) |
+| server listing | yes (3) | yes (4) | yes (2), (5 with 3) | does not apply (2) |
+| `PUT` | yes (3) | yes (6 with 3) | yes (6 with 3), (7) | does not apply (7) |
+| CLI walk | yes (8) | yes (8) | n/a | does not apply (9) |
+| editor filename | yes (6 with 10) | yes (6 with 10) | n/a | n/a |
+
+1. `store/src/lib.rs`,
+   `a_walk_says_what_it_passes_by_but_for_hidden_names_and_other_files`:
+   the walk and a listing, which is the same code one level deep. The
+   server's scan is that walk: the start (`api/src/main.rs`) calls
+   `Store::walk`, holds no check of a name, and has no test of its own.
+2. `store/src/lib.rs`, `no_kind_of_link_is_there`: a link out of the base
+   directory and one that loops are not there for the walk, a listing or
+   `get`.
+3. `api/src/server.rs`,
+   `each_row_of_the_refusals_table_is_answered_on_each_way_in`. It carries
+   the hidden name itself: `.git/a.yaml` is refused by `PUT`, the follow
+   query and `GET`, `GET` of `.git` is not found, and `.git` is not listed.
+   For the other names it shows only that each way in asks the rule: its
+   names that are not contract names are `a b.yaml`, which is not listed or
+   served, and `new/a b.yaml`, on the way to which `PUT` makes nothing.
+4. `api/src/server.rs`, `get_serves_a_contract_and_lists_a_directory`:
+   `notes.txt` is not listed or served.
+5. `src/contract_path.rs`, `the_table_of_directory_paths`: `..` and `sub/..`
+   are not directory paths, so no listing is asked for above the base
+   directory. `GET` asks that rule of a directory (3).
+6. `src/contract_path.rs`, `the_table_of_contract_paths`: the hidden names,
+   the extensions (`notes.txt`, `a.yamlx`, `a.YAML`), and `../a.yaml` and
+   `sub/../a.yaml`. `PUT` asks that rule (3), and the editor's filename is
+   that rule (10).
+7. `store/src/lib.rs`, `a_write_does_not_follow_a_link`: nothing is written
+   through a link, out of the base directory or inside it.
+8. `cli/src/lib.rs`, `a_directory_walk_takes_only_contract_files`: it
+   carries `.git/d.yaml` and `README.md` itself.
+9. `cli/src/lib.rs`, `a_directory_walk_follows_no_link`: a link that leads
+   back up the tree.
+10. `frontend/src/utils/validation.rs`,
+    `a_filename_is_asked_the_name_rule_trimmed_and_the_sentence_is_the_rules`:
+    the editor's answer is the rule's own, of the name as it is kept. Its
+    names are one the rule takes, one with a space, the empty name and one
+    with a capital: no hidden name and no other extension.
 
 ## Saying what is passed by
 
@@ -779,12 +946,12 @@ for a link, and `it is nested deeper than 64 directories`.
 | #80 | the name mode, the guard, `--lowercase-names`, `GET /store` (built) |
 | #75 | the map goes; the watcher remembers what it watches; `added` for a new file (built) |
 | #76 | the editor asks the rule, in the server's mode (built) |
-| #77 | one refusal type and one place for statuses; the docs and AGENTS.md describe the store |
+| #77 | one refusal type and one place for statuses; the docs and AGENTS.md describe the store (built) |
 
 #73 was built with one mode, as written; #80 added lowercase and its
 refusal. #73 also gave the server `Refused`, with the cases there are so
 far, and the one function that gives a refusal its status
-(`api/src/server.rs`); #77 finishes both.
+(`api/src/server.rs`); #77 finished both.
 
 #74 is built. The crate is `store/`, and `Refused` lives there. `Store` has
 the three calls and those for the watcher (and had `list`, until #75).
@@ -823,10 +990,14 @@ stop the stream for the rest; such a card, and such a directory, stop being
 followed and say why (`follow-server-files.md`). `NameMode::parse` is the
 other way of `as_str`.
 
-What is left:
-
-- #77: `GET`'s statuses by the table. Until then `GET` answers the plain
-  `404` for everything it does not serve but the two refusals about case,
-  a contract that cannot be read included.
-
-Until a part lands, the code is as the part's issue describes it.
+#77 is built. `GET /contracts` and `GET /contracts/{path}` are one function
+(`get_path`), and no handler writes the status of a refusal: `GET` answers
+`500` where the disk failed, with the store's sentence alone. `Refused` says
+of itself whether it is about case (`is_about_case`), so `api/src/server.rs`
+names no case of the rule, and neither it nor `api/src/watch.rs` holds a
+check of a name: each asks the rule or the store. A base directory that is
+gone is the store's to say (`The base directory is not there`). The HTML
+pages build their links from the parsed path (`DirPath::segments`), with no
+encoding, since the rule's characters need none in a URL, and are byte for
+byte what they were. The callers' tests were cut to one case for
+each answer of their own ("Where the rules are tested").
