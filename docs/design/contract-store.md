@@ -1,6 +1,6 @@
 # The contract store
 
-**Status**: Decided (issue #71) and built: #72 to #77, #80, #97 and #98
+**Status**: Decided (issue #71) and built: #72 to #77, #80, #97 to #99
 **Date**: 2026-12-26 (the owner's decisions are of 2026-12-05)
 
 ## Goal
@@ -424,7 +424,9 @@ directory renamed, and that was so before the guard for any rename
   (`changed` to whoever follows that file itself). Where the disk does not
   name it, the contracts stay removed for that follower until each is
   touched, or it subscribes again. Before #75 nothing was heard of the
-  rename back.
+  rename back. Whoever follows something deeper (`dir=low/deep`) hears of
+  its own contracts by the same event, though the watch that heard it is
+  another follower's and looks no further than its own directory (#99).
 
 **A path that is not a contract path reaches no file, and nothing is said
 of one there.** The store passes by a file that is not at a contract path
@@ -639,6 +641,25 @@ As built (#75, `api/src/watch.rs`):
     it. What is new is `added`, and what is gone is `removed`. Before #75
     only what was new was looked for. The comparison is one function of the
     two sets (`compare`), with its own test;
+  - every watched directory below a path an event names, as well (#99): each
+    is compared with the disk too, as far as its own watch covers. An event
+    reaches the watcher through whichever watch heard it, and that one may
+    look no further than its own directory (a followed file in `x`, with
+    `x/sub` followed too). Until #99 only that watch was compared. When `x`
+    went, what was remembered under `x/sub` was forgotten with the rest, and
+    when it came back the follower of `x/sub` heard nothing.
+    It is done for every such event, and not only where something had been
+    forgotten: that needs nothing kept from one batch to the next, and it
+    covers a directory put in another's place within one batch
+    (`mv x old; mv new x`), where nothing is ever found gone.
+    What it costs is a walk of each watch below (a listing, for one that is
+    not recursive), once a batch however many events name a directory above
+    it. Measured on a Mac, in a release build, with a file in the base
+    directory followed and `dir=big` of 3000 contracts: a batch that names
+    the base directory takes 2.8 ms, where it took 0.3 ms.
+    Known limit: a directory put in another's place within one batch is
+    compared by name, so a contract of the same name in both is not
+    reported, though its text may differ;
   - the disk fails at the path (it is in a directory that cannot be listed
     or looked into), or in the walk or the listing of a directory: what is
     there is not known. What is remembered there stays, nothing is reported
@@ -648,13 +669,14 @@ As built (#75, `api/src/watch.rs`):
     directory in the tree that cannot be read. Where that is not the directory
     named, the rest is marked only if events were lost: closing a directory is
     an event that names it, and a directory that can never be read would have
-    the whole tree reported `changed` over and over.) The next look that finds
-    a marked contract there reports it `changed`, once, and one that does not
-    find it, `removed`. That look comes with the next event that names the
-    contract, or a directory above it that is looked into, or with word that
-    events were lost; where that look fails as well, the marks stay. Until #98
-    a path the disk failed at was taken as nothing there, and was `removed`
-    though the file was still on disk.
+    the whole tree reported `changed` over and over. The same goes for a
+    watched directory that is looked at only because an event named one above
+    it, #99.) The next look that finds a marked contract there reports it
+    `changed`, once, and one that does not find it, `removed`. That look comes
+    with the next event that names the contract, or a directory above it that
+    is looked into, or with word that events were lost; where that look fails
+    as well, the marks stay. Until #98 a path the disk failed at was taken as
+    nothing there, and was `removed` though the file was still on disk.
     Known limit: nothing looks again of itself. After a failure that passes
     with no event of its own (too many open files, a network mount) nothing
     is heard until an event names the path or a directory above it.
@@ -695,7 +717,8 @@ As built (#75, `api/src/watch.rs`):
     the burst. What heals it now: the next event that names the directory,
     or the next word that events were lost, compares it with the disk.
   - A directory above a lone watch that is removed or renamed (`rm -r sub`
-    with only `dir=sub/deep` followed) is heard by nobody.
+    with only `dir=sub/deep` followed) is heard by nobody. #99 does not
+    change that: it takes a watch that hears of the directory.
   - A watched directory that is absent when another subscriber's coming or
     going registers its watch again (to cover the tree, or the one
     directory once more) loses the watch, and whoever still follows it
@@ -1005,6 +1028,7 @@ for a link, and `it is nested deeper than 64 directories`.
 | #77 | one refusal type and one place for statuses; the docs and AGENTS.md describe the store (built) |
 | #97 | the base directory is looked at for every path, so a link in its place is not followed (built after the rest) |
 | #98 | a failure of the disk at a path is not `removed` to the watcher (built after the rest) |
+| #99 | a directory that comes back is compared for the watches below it too (built after the rest) |
 
 #73 was built with one mode, as written; #80 added lowercase and its
 refusal. #73 also gave the server `Refused`, with the cases there are so

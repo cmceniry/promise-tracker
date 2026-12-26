@@ -350,6 +350,9 @@ enum LookInto {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Look {
     into: LookInto,
+    /// An event named the path itself, and not only a directory above it: if
+    /// the disk fails there, what is there may have changed unseen.
+    is_named: bool,
     /// Events were lost: a contract that is still there may have changed
     /// unseen, and is reported as changed.
     lost: bool,
@@ -740,15 +743,15 @@ impl Shared {
         let mut found = Vec::new();
         for (relative, look) in &named {
             if let Some((path, at)) = look_at(&self.store, &mut asking, relative, look.into) {
-                found.push((path, at, look.lost));
+                found.push((path, at, *look));
             }
         }
 
         let (observed, subscribers) = {
             let mut inner = self.lock();
             let mut observed: BTreeMap<ContractPath, Observed> = BTreeMap::new();
-            for (path, at, lost) in &found {
-                note(&mut observed, remember(&mut inner.roots, path, at, *lost));
+            for (path, at, look) in &found {
+                note(&mut observed, remember(&mut inner.roots, path, at, *look));
             }
             let subscribers: Vec<_> = inner
                 .subscribers
@@ -772,33 +775,42 @@ impl Shared {
 ///
 /// A path under a recursive watch is looked into as a tree. Under a watch
 /// that is not recursive only what is directly in the directory counts, and a
-/// directory there is not looked into. An event on a watched directory itself
-/// names that directory, looked into as far as its watch covers: removing a
-/// tree can arrive as just that one event (macOS collapses the children into
-/// it). Where events were lost, every watched directory is named the same
-/// way.
+/// directory there is not looked into.
+///
+/// An event also names every watched directory at its path or below it, each
+/// looked into as far as its own watch covers. At it, for removing a tree can
+/// arrive as just that one event (macOS collapses the children into it).
+/// Below it, for the watch that heard the event may look no further than its
+/// own directory, and a directory that comes back, or is put in another's
+/// place, brings with it what is under a watch further down. Where events
+/// were lost, every watched directory is named the same way.
 fn named(roots: &HashMap<PathBuf, Root>, heard: &Heard) -> BTreeMap<String, Look> {
     let mut named: BTreeMap<String, Look> = BTreeMap::new();
     for path in &heard.paths {
         for (on_disk, root) in roots {
-            let Ok(rest) = path.strip_prefix(on_disk) else {
-                continue;
-            };
-            let Some(rest) = relative_str(rest) else {
-                continue;
-            };
-            let depth = rest.split('/').filter(|s| !s.is_empty()).count();
-            let (relative, into) = if depth == 0 {
+            // By whole names: `x/su` is not above `x/sub`.
+            let is_named = path.starts_with(on_disk);
+            let (relative, into) = if on_disk.starts_with(path) {
                 (root.name.to_string(), root.looks_into())
-            } else if root.is_recursive() {
-                (below(&root.name, &rest), LookInto::Tree)
-            } else if depth == 1 {
-                (below(&root.name, &rest), LookInto::Nothing)
             } else {
-                continue;
+                let Ok(rest) = path.strip_prefix(on_disk) else {
+                    continue;
+                };
+                let depth = rest.components().count();
+                let Some(rest) = relative_str(rest) else {
+                    continue;
+                };
+                if root.is_recursive() {
+                    (below(&root.name, &rest), LookInto::Tree)
+                } else if depth == 1 {
+                    (below(&root.name, &rest), LookInto::Nothing)
+                } else {
+                    continue;
+                }
             };
             let look = named.entry(relative).or_default();
             look.into = look.into.max(into);
+            look.is_named |= is_named;
         }
     }
     if heard.lost {
@@ -1026,9 +1038,9 @@ fn remembered_under(seen: &BTreeSet<ContractPath>, dir: &DirPath) -> Vec<Contrac
 }
 
 /// Bring what the watches remember in line with what the disk has at `path`
-/// (`at`), and report the contract paths affected. `lost` says events were
-/// lost, so a contract found in a directory that was remembered already is
-/// reported too: it may have changed unseen.
+/// (`at`), and report the contract paths affected. `look` is why it was
+/// looked at. Where events were lost, a contract found in a directory that
+/// was remembered already is reported too: it may have changed unseen.
 ///
 /// - A file at a contract path is remembered by every watch that covers it.
 ///   It was known if one of them remembered it.
@@ -1043,9 +1055,10 @@ fn remembered_under(seen: &BTreeSet<ContractPath>, dir: &DirPath) -> Vec<Contrac
 /// - Where the disk failed, at the path or in the directory there, nothing is
 ///   forgotten or reported. Every watch marks what it remembers at the path
 ///   and under it (`Root::unsure`): an event may have been about any of it.
-///   But where only a directory further down cannot be read, that is done
-///   only when events were lost: what closed that directory is an event that
-///   names it, and marking the rest would report all of a tree as changed,
+///   But that is done only when events were lost where the walk failed at a
+///   directory further down, or where the path is a watched directory looked
+///   at only for an event above it: what closed a directory is an event that
+///   names it, and marking for less would report all of a tree as changed,
 ///   over and over, for one directory in it that can never be read.
 ///
 /// A path covered by two watches, one inside the other, is brought in line
@@ -1054,7 +1067,7 @@ fn remember(
     roots: &mut HashMap<PathBuf, Root>,
     path: &DirPath,
     at: &At,
-    lost: bool,
+    look: Look,
 ) -> Vec<(ContractPath, Observed)> {
     let gone = Observed {
         exists: false,
@@ -1063,8 +1076,8 @@ fn remember(
     let mut observed: BTreeMap<ContractPath, Observed> = BTreeMap::new();
 
     let may_have_changed = match at {
-        At::NotKnown | At::Directory(Inside::NotKnown) => true,
-        At::Directory(Inside::NotKnownBelow) => lost,
+        At::NotKnown | At::Directory(Inside::NotKnown) => look.is_named || look.lost,
+        At::Directory(Inside::NotKnownBelow) => look.lost,
         _ => false,
     };
     if may_have_changed {
@@ -1160,7 +1173,7 @@ fn remember(
                 }
             }
             // Where events were lost, all that is still there may have too.
-            for contract in if lost { all.kept } else { unsure } {
+            for contract in if look.lost { all.kept } else { unsure } {
                 let seen = Observed {
                     exists: true,
                     was_known: true,
@@ -1488,7 +1501,7 @@ mod tests {
             let mut observed = BTreeMap::new();
             for (relative, look) in named(&self.roots, &heard) {
                 if let Some((path, at)) = look_at(&self.store, asking, &relative, look.into) {
-                    note(&mut observed, remember(&mut self.roots, &path, &at, look.lost));
+                    note(&mut observed, remember(&mut self.roots, &path, &at, look));
                 }
             }
             for root in self.roots.values() {
@@ -1924,6 +1937,135 @@ mod tests {
         assert!(watching.remembered_by("").is_empty());
     }
 
+    /// A directory goes and comes back, and an event names it each time: every
+    /// watch at it or below it is compared with the disk, as far as that
+    /// watch covers. So for a directory and for the base directory, and for a
+    /// watch below of either kind.
+    #[test]
+    fn a_directory_that_comes_back_is_compared_for_the_watches_below_it() {
+        for (above, recursive) in [("x", true), ("x", false), ("", true), ("", false)] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let base = dir.path().join("base");
+            let at = |name: &str| match above {
+                "" => name.to_string(),
+                above => format!("{}/{}", above, name),
+            };
+            let (top, sub) = (at("top.yaml"), at("sub"));
+            let (a, b) = (at("sub/a.yaml"), at("sub/deep/b.yaml"));
+            for file in [&top, &a, &b] {
+                write(&base.join(file), "kind: Agent\nname: a\n");
+            }
+            let watches = [(above, false), (sub.as_str(), recursive)];
+            let mut watching = Remembering::new(&base, NameMode::AsWritten, &watches);
+            let below = if recursive { vec![a.as_str(), b.as_str()] } else { vec![a.as_str()] };
+            let mut all = below.clone();
+            all.push(&top);
+            assert_eq!(watching.remembered_by(&sub), below);
+
+            let here = watching.on_disk(above);
+            let away = dir.path().join("away");
+            std::fs::rename(&here, &away).unwrap();
+            assert_eq!(watching.hear(&[above]), came(&[], &[], &all));
+            assert!(watching.remembered_by(above).is_empty());
+            assert!(watching.remembered_by(&sub).is_empty());
+
+            std::fs::rename(&away, &here).unwrap();
+            assert_eq!(watching.hear(&[above]), came(&all, &[], &[]));
+            assert_eq!(watching.remembered_by(above), [top.as_str()]);
+            assert_eq!(watching.remembered_by(&sub), below);
+            // Heard of again, it is all there as before.
+            assert_eq!(watching.hear(&[above]), Came::default());
+        }
+    }
+
+    /// The same where the watch that hears of it is on the directory it is
+    /// in, for a file there: that watch does not look into it, and the one
+    /// below it is looked at all the same.
+    #[test]
+    fn a_directory_heard_of_from_the_one_it_is_in_is_compared_for_a_watch_below() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for file in ["top.yaml", "x/none.yaml", "x/sub/a.yaml"] {
+            write(&dir.path().join(file), "kind: Agent\nname: a\n");
+        }
+        let watches = [("", false), ("x/sub", true)];
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &watches);
+
+        std::fs::rename(dir.path().join("x"), dir.path().join("away")).unwrap();
+        assert_eq!(watching.hear(&["x"]), came(&[], &[], &["x/sub/a.yaml"]));
+        std::fs::rename(dir.path().join("away"), dir.path().join("x")).unwrap();
+        assert_eq!(watching.hear(&["x"]), came(&["x/sub/a.yaml"], &[], &[]));
+        assert_eq!(watching.remembered_by("x/sub"), ["x/sub/a.yaml"]);
+        assert_eq!(watching.remembered_by(""), ["top.yaml"]);
+    }
+
+    /// A recursive watch above and one below: the contracts under both are
+    /// found by two looks, and each is reported once and remembered by both.
+    #[test]
+    fn a_directory_that_comes_back_under_two_watches_is_reported_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for file in ["x/top.yaml", "x/sub/a.yaml"] {
+            write(&dir.path().join(file), "kind: Agent\nname: a\n");
+        }
+        let watches = [("x", true), ("x/sub", true)];
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &watches);
+        let all = ["x/sub/a.yaml", "x/top.yaml"];
+
+        std::fs::rename(dir.path().join("x"), dir.path().join("away")).unwrap();
+        assert_eq!(watching.hear(&["x"]), came(&[], &[], &all));
+        std::fs::rename(dir.path().join("away"), dir.path().join("x")).unwrap();
+        assert_eq!(watching.hear(&["x"]), came(&all, &[], &[]));
+        assert_eq!(watching.remembered_by("x"), all);
+        assert_eq!(watching.remembered_by("x/sub"), ["x/sub/a.yaml"]);
+        assert_eq!(watching.hear(&["x"]), Came::default());
+    }
+
+    /// Another directory is put in a directory's place before the one event
+    /// that names it, so nothing is ever found gone. What differs is
+    /// reported, below it too. The comparison is of names: a contract of the
+    /// same name in both is not reported.
+    #[test]
+    fn a_directory_put_in_anothers_place_is_compared_for_the_watches_below() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for file in ["x/top.yaml", "x/sub/a.yaml", "x/sub/same.yaml"] {
+            write(&dir.path().join(file), "kind: Agent\nname: a\n");
+        }
+        for file in ["new/up.yaml", "new/sub/b.yaml", "new/sub/same.yaml"] {
+            write(&dir.path().join(file), EDITED);
+        }
+        let watches = [("x", false), ("x/sub", true)];
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &watches);
+
+        std::fs::rename(dir.path().join("x"), dir.path().join("old")).unwrap();
+        std::fs::rename(dir.path().join("new"), dir.path().join("x")).unwrap();
+        assert_eq!(
+            watching.hear(&["x"]),
+            came(
+                &["x/sub/b.yaml", "x/up.yaml"],
+                &[],
+                &["x/sub/a.yaml", "x/top.yaml"]
+            )
+        );
+        assert_eq!(watching.remembered_by("x/sub"), ["x/sub/b.yaml", "x/sub/same.yaml"]);
+    }
+
+    /// Only a directory above a watch has it looked at: not one beside it,
+    /// nor one whose name starts the same.
+    #[test]
+    fn a_path_beside_a_watched_directory_does_not_have_it_looked_at() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for file in ["x/sub/a.yaml", "x/su/b.yaml", "x/other/c.yaml"] {
+            write(&dir.path().join(file), "kind: Agent\nname: a\n");
+        }
+        let watches = [("x", false), ("x/sub", true)];
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &watches);
+        // Where no watch saw it: a look would find it.
+        write(&dir.path().join("x/sub/new.yaml"), EDITED);
+
+        assert_eq!(watching.hear(&["x/su", "x/other"]), Came::default());
+        assert_eq!(watching.remembered_by("x/sub"), ["x/sub/a.yaml"]);
+        assert_eq!(watching.hear(&["x"]), came(&["x/sub/new.yaml"], &[], &[]));
+    }
+
     /// The operating system says events were lost: every watched directory
     /// is compared with the disk, whatever directory it names, and every
     /// contract still there is reported as changed, since its text may have
@@ -2216,6 +2358,16 @@ mod tests {
             drop(closed);
             assert_eq!(watching.hear(&["closed"]), changed(in_closed), "{}", what);
             assert_eq!(watching.hear(&["closed", ""]), nothing, "{}", what);
+
+            // The same where the batch names the directory above it too,
+            // whichever comes first.
+            for batch in [["closed", ""], ["", "closed"]] {
+                let closed = close();
+                watching.hear(&batch);
+                drop(closed);
+                let seen = watching.hear(&["closed"]);
+                assert_eq!(seen, changed(in_closed), "{}: {:?}", what, batch);
+            }
 
             // Events were lost, and the look that follows fails: the walk of
             // the tree fails whole, and the listing of the base directory
@@ -3100,5 +3252,26 @@ mod tests {
         // made, which is a change, so nothing is asked of `changed`.
         assert!(got.added.is_empty(), "{:?}", got);
         assert_eq!(fx.remembered(), ["other.yaml"]);
+    }
+
+    /// A directory is moved away and back, with one follower of a file in it
+    /// and one of a directory below: each hears of its own go and come back.
+    #[tokio::test]
+    async fn a_directory_moved_away_and_back_is_heard_by_a_follower_below_it() {
+        let fx = Fixture::new(&["x/top.yaml", "x/sub/b.yaml", "x/sub/deep/c.yaml"]);
+        let mut file = fx.subscribe("file=x/top.yaml").await;
+        let mut below = fx.subscribe("dir=x/sub").await;
+        let in_sub = set(&["x/sub/b.yaml", "x/sub/deep/c.yaml"]);
+
+        std::fs::rename(fx.path("x"), fx.path("away")).unwrap();
+        until(&mut file, |b| b.removed.contains("x/top.yaml")).await;
+        until(&mut below, |b| b.removed == in_sub).await;
+
+        std::fs::rename(fx.path("away"), fx.path("x")).unwrap();
+        // A followed file that comes back is a change to it.
+        until(&mut file, |b| b.changed.contains("x/top.yaml")).await;
+        until(&mut below, |b| b.added == in_sub).await;
+        assert_eq!(fx.remembered_by("x"), ["x/top.yaml"]);
+        assert_eq!(fx.remembered_by("x/sub"), ["x/sub/b.yaml", "x/sub/deep/c.yaml"]);
     }
 }

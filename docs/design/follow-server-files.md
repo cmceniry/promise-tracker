@@ -96,7 +96,10 @@ This is a base API server capability, not a server mode. There is no flag.
     remembered is `removed`.
   - A directory an event names, under a recursive watch, or the watched
     directory itself, is compared with what is remembered under it: what is
-    new is `added` and what is gone is `removed`.
+    new is `added` and what is gone is `removed`. So is every watched
+    directory below the one named, whichever watch heard the event (#99):
+    with `file=x/top.yaml` and `dir=x/sub` followed, and `x` moved away and
+    back, each follower hears its own contracts go and come back.
   - Where the operating system says it lost events (`notify`'s `Rescan`
     flag), the log says `File events were lost: looking again` and every
     watched directory is compared with the disk, whatever directory the
@@ -147,7 +150,8 @@ This is a base API server capability, not a server mode. There is no flag.
       event that names the directory, or the next rescan, compares it with
       the disk. A client that connects again fetches everything it follows.
     - A directory above a lone watch that is removed or renamed (`rm -r sub`
-      with only `dir=sub/deep` followed) is heard by nobody.
+      with only `dir=sub/deep` followed) is heard by nobody, and neither is
+      its coming back.
     - A watched directory that is absent when another subscriber's coming
       or going registers its watch again loses the watch, and whoever still
       follows it hears nothing after.
