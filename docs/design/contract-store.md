@@ -1,6 +1,6 @@
 # The contract store
 
-**Status**: Decided (issue #71) and built: #72 to #77, #80 and #97
+**Status**: Decided (issue #71) and built: #72 to #77, #80, #97 and #98
 **Date**: 2026-12-26 (the owner's decisions are of 2026-12-05)
 
 ## Goal
@@ -598,6 +598,9 @@ As built (#75, `api/src/watch.rs`):
     directly in that one directory, taken from its listing (`get`).
   - A watch for a followed directory (recursive) remembers every contract
     under it, taken with the store's walk.
+  - Beside them it marks those that may have changed unseen (`unsure`, #98):
+    the disk failed where an event was to be looked into. A new watch has
+    none, and a mark goes when its contract is reported or forgotten.
   - It is taken after the watch is registered, so that nothing falls between
     the two.
   - A watch that goes from the one directory to the tree below it takes the
@@ -635,7 +638,31 @@ As built (#75, `api/src/watch.rs`):
     watch that is not recursive) and compared with what is remembered under
     it. What is new is `added`, and what is gone is `removed`. Before #75
     only what was new was looked for. The comparison is one function of the
-    two sets (`compare`), with its own test.
+    two sets (`compare`), with its own test;
+  - the disk fails at the path (it is in a directory that cannot be listed
+    or looked into), or in the walk or the listing of a directory: what is
+    there is not known. What is remembered there stays, nothing is reported
+    for that path, and the log has a warning. The rest of the batch is
+    applied. Every watch marks what it remembers at the path and under it,
+    since the event may have been about any of it. (A walk fails whole for one
+    directory in the tree that cannot be read. Where that is not the directory
+    named, the rest is marked only if events were lost: closing a directory is
+    an event that names it, and a directory that can never be read would have
+    the whole tree reported `changed` over and over.) The next look that finds
+    a marked contract there reports it `changed`, once, and one that does not
+    find it, `removed`. That look comes with the next event that names the
+    contract, or a directory above it that is looked into, or with word that
+    events were lost; where that look fails as well, the marks stay. Until #98
+    a path the disk failed at was taken as nothing there, and was `removed`
+    though the file was still on disk.
+    Known limit: nothing looks again of itself. After a failure that passes
+    with no event of its own (too many open files, a network mount) nothing
+    is heard until an event names the path or a directory above it.
+    (Opening a closed directory under a followed one is an event that names
+    it.)
+  - a base directory that is gone is a failure of the disk too, and the one
+    that says what is there: nothing. What was remembered at the path and
+    under it is `removed` ("Refusals").
   - A path covered by two watches, one inside the other, is brought in line
     in both and reported once. It counts as remembered when either
     remembered it.
@@ -735,12 +762,13 @@ takes such a path, and `PUT` writes to it.
   store says: `The base directory is not there` (the owner decided this on
   2026-12-26; until then it was a path with nothing there). The base
   directory was a directory when the store was opened. Where it has since
-  been removed, or a file or a link is in its place, every call is refused
-  with that sentence, whatever path is asked for: `reach`, `get`, `write`,
-  `walk` and `directory_on_disk`. As #77 built it, only the base directory
-  itself was refused, and a path below it was "nothing there": a `404` from
-  `GET`, and a follow taken and not watched. The owner decided the `500` for
-  the paths below on 2026-12-26, with #97. So:
+  been removed, or a file or a link is in its place, or a file is on the way
+  to it (#98), every call is refused with that sentence, whatever path is
+  asked for: `reach`, `get`, `write`, `walk` and `directory_on_disk`. As #77
+  built it, only the base directory itself was refused, and a path below it
+  was "nothing there": a `404` from `GET`, and a follow taken and not
+  watched. The owner decided the `500` for the paths below on 2026-12-26,
+  with #97. So:
   - `GET` is `500`, of `/contracts` and of every path the rule takes (one
     it refuses is `404` as ever: the disk is not asked). The editor keeps
     the card of a file in a followed directory, and shows the error, where a
@@ -754,7 +782,10 @@ takes such a path, and `PUT` writes to it.
     not make the base directory again, and writes nothing through a link.
   - The watcher, told by an event of the base directory or of a path below
     it, finds nothing there, and what its watches remembered there is
-    `removed`, as for any directory that goes.
+    `removed`, as for any directory that goes. It asks the refusal whether
+    it is this one (`Refused::is_base_directory_gone`) and does not read the
+    sentence: after any other failure of the disk it forgets nothing ("Who
+    remembers what was there").
   - Nothing of this is held, so when the directory is back the server serves
     it again with no restart.
   - A server does not start on one: opening the store resolves it. One that
@@ -802,9 +833,9 @@ out:
   each place one can be, what a walk takes and passes by, each spelling the
   guard refuses, what is passed by in lowercase mode, the directory that
   cannot be listed, the base directory that is gone (nothing, a file or a
-  link in its place, for each call and each kind of path:
-  `a_base_directory_that_is_gone_is_a_disk_failure`), and which refusals are
-  about case.
+  link in its place, or a file on the way to it, for each call and each kind
+  of path: `a_base_directory_that_is_gone_is_a_disk_failure`), and which
+  refusals are about case or say that the base directory is gone.
 
 A caller's tests do not assert these again. They hold one case for each
 answer the caller gives of its own, to show that it asks, and what it does
@@ -829,8 +860,11 @@ with what it was told:
   it asks (the rule of a `file` and of a `dir` in the query, `reach` of a
   followed file and `directory_on_disk` of a followed directory at
   subscribe, the rule and `reach` of what an event names), the base
-  directory gone and a link in its place, and in full what is its own: what
-  a watch remembers and what a follower hears.
+  directory gone and a link in its place, a path the disk fails at
+  (`a_path_the_disk_fails_at_changes_nothing`,
+  `what_may_have_changed_while_the_disk_failed_is_changed_at_the_next_look`),
+  and in full what is its own: what a watch remembers and what a follower
+  hears.
 - **The CLI** (`cli/src/lib.rs`): one walk with one name of each kind
   (`a_directory_walk_takes_only_contract_files`), one link
   (`a_directory_walk_follows_no_link`), and its own: that what is named is
@@ -970,6 +1004,7 @@ for a link, and `it is nested deeper than 64 directories`.
 | #76 | the editor asks the rule, in the server's mode (built) |
 | #77 | one refusal type and one place for statuses; the docs and AGENTS.md describe the store (built) |
 | #97 | the base directory is looked at for every path, so a link in its place is not followed (built after the rest) |
+| #98 | a failure of the disk at a path is not `removed` to the watcher (built after the rest) |
 
 #73 was built with one mode, as written; #80 added lowercase and its
 refusal. #73 also gave the server `Refused`, with the cases there are so

@@ -84,6 +84,16 @@ This is a base API server capability, not a server mode. There is no flag.
     single event for the whole tree) reports `removed` for every contract
     remembered under it, and a followed directory or a followed file's
     parent going away is not silent.
+  - Where the disk fails at a path (a directory on the way that cannot be
+    listed or looked into), what is there is not known: nothing is reported
+    for it and nothing forgotten, and the log has a warning (#98). When a
+    later event names it, or a directory above it that is looked into, and
+    the disk can be read, what was remembered there and is still there is
+    `changed`, since it may have changed unseen, and what is not is
+    `removed`. Until such an event nothing is heard: a failure that passes
+    with none (too many open files, a network mount) is not looked at again
+    of itself. A base directory that is gone is not such a path: what was
+    remembered is `removed`.
   - A directory an event names, under a recursive watch, or the watched
     directory itself, is compared with what is remembered under it: what is
     new is `added` and what is gone is `removed`.

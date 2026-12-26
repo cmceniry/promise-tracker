@@ -141,6 +141,14 @@ impl Refused {
             Refused::NotAPath(NotAPath::Capital(_)) | Refused::Spelling { .. }
         )
     }
+
+    /// Whether the disk failed because the base directory is no longer
+    /// there. To most callers that is a failure of the disk as any other. To
+    /// a caller that remembers what was there (the watcher) it is not: all of
+    /// it has gone, and after another failure what is there is not known.
+    pub fn is_base_directory_gone(&self) -> bool {
+        matches!(self, Refused::Disk(error) if error.is::<BaseDirectoryGone>())
+    }
 }
 
 impl fmt::Display for Refused {
@@ -241,12 +249,25 @@ fn disk(doing: &str, relative: &str, e: std::io::Error) -> Refused {
     Refused::Disk(anyhow::Error::new(e).context(sentence))
 }
 
+/// What is under a refusal that says the base directory is gone, so that
+/// [`Refused::is_base_directory_gone`] need not read the sentence.
+#[derive(Debug)]
+struct BaseDirectoryGone;
+
+impl fmt::Display for BaseDirectoryGone {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("The base directory is not there")
+    }
+}
+
+impl std::error::Error for BaseDirectoryGone {}
+
 /// The base directory is no longer a real directory: it has gone, or a file
-/// or a link is in its place. A failure of the disk, since the store was
-/// opened on one, whatever path was asked for. The sentence says no more than
-/// that, and not where it was.
+/// or a link is in its place, or a file is on the way to it. A failure of the
+/// disk, since the store was opened on one, whatever path was asked for. The
+/// sentence says no more than that, and not where it was.
 fn base_directory_gone() -> Refused {
-    Refused::Disk(anyhow::anyhow!("The base directory is not there"))
+    Refused::Disk(anyhow::Error::new(BaseDirectoryGone))
 }
 
 /// How a directory spells a name that answered there.
@@ -672,9 +693,14 @@ impl Store {
     /// [`Asking`] either: a run can be long, and the answer would be stale
     /// for the rest of it.
     fn base_directory(&self) -> Result<(), Refused> {
-        match self.lstat("")? {
-            Some(found) if found.is_dir() => Ok(()),
-            _ => Err(base_directory_gone()),
+        match std::fs::symlink_metadata(&self.base_dir) {
+            Ok(found) if found.is_dir() => Ok(()),
+            Ok(_) => Err(base_directory_gone()),
+            // Nothing is there, or a file is on the way to it.
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Err(base_directory_gone())
+            }
+            Err(e) => Err(disk("look at", "", e)),
         }
     }
 
@@ -1771,11 +1797,14 @@ mod tests {
         }
     }
 
-    /// The sentence of a disk failure, which must not say where the base
-    /// directory is.
+    /// The sentence of a disk failure other than a base directory that is
+    /// gone, which must not say where the base directory is.
     fn disk_sentence<T: fmt::Debug>(fx: &Fixture, answer: Result<T, Refused>) -> String {
         let sentence = match answer {
-            Err(refused @ Refused::Disk(_)) => refused.to_string(),
+            Err(refused @ Refused::Disk(_)) => {
+                assert!(!refused.is_base_directory_gone(), "{}", refused);
+                refused.to_string()
+            }
             other => panic!("not a disk failure: {:?}", other),
         };
         for base in [fx.path("base"), fx.path("base").canonicalize().unwrap()] {
@@ -1861,9 +1890,10 @@ mod tests {
     }
 
     /// The base directory was a directory when the store was opened. Where it
-    /// is no longer, with nothing, a file or a link in its place, each call
-    /// is refused for every path as a failure of the disk, in one sentence
-    /// that does not say where it was. Nothing is read, made or written
+    /// is no longer, with nothing, a file or a link in its place, or a file on
+    /// the way to it, each call is refused for every path as a failure of the
+    /// disk, in one sentence that does not say where it was, and the refusal
+    /// says of itself that it is this one. Nothing is read, made or written
     /// through the link, and once the directory is back the same store
     /// serves and writes again.
     #[test]
@@ -1872,7 +1902,8 @@ mod tests {
             match answer {
                 Err(refused @ Refused::Disk(_)) => {
                     let said = refused.to_string();
-                    assert_eq!(said, "The base directory is not there", "{}", what)
+                    assert_eq!(said, "The base directory is not there", "{}", what);
+                    assert!(refused.is_base_directory_gone(), "{}", what);
                 }
                 other => panic!("{}: not a disk failure: {:?}", what, other),
             }
@@ -1957,10 +1988,32 @@ mod tests {
             back();
             assert_serves(&fx);
         }
+
+        // A file on the way to the base directory, which is `base/in` here.
+        let temp = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(temp.path().join("base/in")).unwrap();
+        let store = Store::open(temp.path().join("base/in"), MODE).expect("store");
+        let below = Fixture { temp, store };
+        std::fs::rename(below.path("base"), below.path("moved")).unwrap();
+        std::fs::write(below.path("base"), "a file").unwrap();
+        assert_all_gone(&below, "a file on the way");
+        std::fs::remove_file(below.path("base")).unwrap();
+        std::fs::rename(below.path("moved"), below.path("base")).unwrap();
+        assert_eq!(below.store.reach(&DirPath::root()).unwrap(), There::Directory);
+
+        // One that cannot be looked at is not known to be gone.
+        #[cfg(unix)]
+        if let Some(_closed) = Closed::new(below.path("base"), 0o000) {
+            let sentence = disk_sentence(&below, below.store.reach(&DirPath::root()));
+            let start = "Failed to look at the base directory: ";
+            assert!(sentence.starts_with(start), "{}", sentence);
+        }
     }
 
     /// The two reasons about case, which a caller may say why for, and every
-    /// other, which it may not tell from a path with nothing there.
+    /// other, which it may not tell from a path with nothing there. None of
+    /// them is a base directory that is gone, not even a failure of the disk
+    /// in the same words.
     #[test]
     fn a_refusal_says_whether_it_is_about_case() {
         let rule = |path: &str, mode: NameMode| {
@@ -1982,6 +2035,7 @@ mod tests {
             spelled(None),
         ] {
             assert!(about_case.is_about_case(), "{}", about_case);
+            assert!(!about_case.is_base_directory_gone(), "{}", about_case);
         }
         for other in [
             rule("a//b.yaml", MODE),
@@ -1995,8 +2049,10 @@ mod tests {
             Refused::Link("in.yaml".to_string()),
             Refused::NotADirectory("a.yaml".to_string()),
             Refused::Disk(anyhow::anyhow!("disk full")),
+            Refused::Disk(anyhow::anyhow!("The base directory is not there")),
         ] {
             assert!(!other.is_about_case(), "{}", other);
+            assert!(!other.is_base_directory_gone(), "{}", other);
         }
     }
 

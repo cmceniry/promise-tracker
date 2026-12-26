@@ -16,7 +16,10 @@
 //! those directly in the one directory for a watch that is not recursive,
 //! every one under it for a recursive one. They are taken from the disk
 //! after the watch is registered, brought up to date by each batch, and
-//! dropped with the watch.
+//! dropped with the watch. Where the disk fails at a path, what is there is
+//! not known: what is remembered there stays, and nothing is reported. The
+//! watch marks it as what may have changed unseen, and the next look that
+//! finds it there reports it as changed.
 //!
 //! No link is followed. A watch is taken only where the store says a real
 //! directory is, a follow set with a link at a path or on the way to one is
@@ -159,6 +162,10 @@ struct Root {
     /// the watch was registered, brought up to date by each batch, and
     /// dropped with the root.
     seen: BTreeSet<ContractPath>,
+    /// Those of `seen` that may have changed unseen: the disk failed where
+    /// an event was to be looked into. Each is reported as changed by the
+    /// next look that finds it there, and is then no longer in here.
+    unsure: BTreeSet<ContractPath>,
 }
 
 /// How many subscribers hold a directory: for a followed directory
@@ -221,8 +228,25 @@ impl Root {
     /// Forget what a watch that is recursive no more does not cover: all but
     /// the contracts directly in the directory.
     fn forget_what_is_not_covered(&mut self) {
-        let Root { name, seen, .. } = self;
+        let Root {
+            name, seen, unsure, ..
+        } = self;
         seen.retain(|path| path.dir() == *name);
+        unsure.retain(|path| path.dir() == *name);
+    }
+
+    /// Forget one contract. Whether it was remembered.
+    fn forget(&mut self, path: &ContractPath) -> bool {
+        self.unsure.remove(path);
+        self.seen.remove(path)
+    }
+
+    /// The disk failed at `path`, or in it: what is remembered at it and
+    /// under it may have changed unseen.
+    fn mark_unsure(&mut self, path: &DirPath) {
+        let at = path.as_contract().ok().filter(|at| self.seen.contains(at));
+        self.unsure.extend(at);
+        self.unsure.extend(remembered_under(&self.seen, path));
     }
 }
 
@@ -536,6 +560,7 @@ impl Shared {
             counts: Counts::default(),
             mode: RecursiveMode::NonRecursive,
             seen: BTreeSet::new(),
+            unsure: BTreeSet::new(),
         });
         let was_recursive = root.is_recursive();
         *root.counts.of(*recursive) += 1;
@@ -659,6 +684,7 @@ impl Shared {
             };
             if is_new {
                 root.seen.clear();
+                root.unsure.clear();
             }
             let Root { name, seen, .. } = &mut *root;
             let is_wanted = |path: &ContractPath| is_new || path.dir() != *name;
@@ -832,10 +858,11 @@ fn relative_str(path: &Path) -> Option<String> {
 
 /// The contract paths the disk has in the directory `dir`, as far as `into`
 /// says: directly in it (its listing), or under it at any depth (the store's
-/// walk). None of them when no directory is there, or a link is on the way.
-/// `None`, with a warning, when the disk failed, so what is there is not
-/// known. What a walk passes by is not said here: this runs for every watch
-/// taken and for every directory a batch names.
+/// walk). None of them when no directory is there, or a link is on the way,
+/// or the base directory is gone. `None`, with a warning, when the disk
+/// failed in any other way, so what is there is not known. What a walk passes
+/// by is not said here: this runs for every watch taken and for every
+/// directory a batch names.
 ///
 /// A walk does not ask how `dir` itself is spelled: its caller has reached
 /// `dir` first.
@@ -862,8 +889,8 @@ fn contracts_in(
     };
     match found {
         Ok(contracts) => Some(contracts.into_iter().collect()),
-        Err(Refused::Disk(e)) => {
-            warn!("Failed to scan '{}' for contracts: {}", dir, e);
+        Err(refused @ Refused::Disk(_)) if !refused.is_base_directory_gone() => {
+            warn!("Failed to scan '{}' for contracts: {}", dir, refused);
             None
         }
         Err(_) => Some(BTreeSet::new()),
@@ -876,21 +903,31 @@ enum At {
     /// A file, at a contract path. It is not read, so a contract that is not
     /// text is there.
     Contract(ContractPath),
-    /// Nothing under that name.
+    /// Nothing under that name, or no base directory for it to be in.
     Nothing,
     /// A real directory, and the contracts found in it where it was looked
-    /// into. `None` where it was not, or the disk failed: what is in it is
-    /// not known.
-    Directory(Option<Inside>),
+    /// into.
+    Directory(Inside),
+    /// The disk failed: what is there is not known.
+    NotKnown,
 }
 
 /// What a look into a directory found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Inside {
-    contracts: BTreeSet<ContractPath>,
-    /// Whether these are all the contracts under the directory, and not only
-    /// those directly in it.
-    whole_tree: bool,
+enum Inside {
+    /// It was not looked into, and need not be.
+    NotAsked,
+    /// The directory itself cannot be listed: what is in it is not known.
+    NotKnown,
+    /// It can be listed, and the walk failed at a directory below it. A walk
+    /// fails whole, so nothing is known of the rest either.
+    NotKnownBelow,
+    Found {
+        contracts: BTreeSet<ContractPath>,
+        /// Whether these are all the contracts under the directory, and not
+        /// only those directly in it.
+        whole_tree: bool,
+    },
 }
 
 /// What the disk has at `relative`, a path the watcher heard of, looked into
@@ -905,9 +942,14 @@ struct Inside {
 /// What is there is asked of `asking`, the batch's run of questions, as a
 /// request asks: the disk may name a path it no longer lists that way (after
 /// a rename that changed only the case, it names the old spelling). Such a
-/// path is not there, and neither is one the store refuses for anything
-/// else. The new spelling is taken when the disk names it, and not before:
-/// nothing is put in a name's place.
+/// path is not there, and neither is one with a link at it or on the way.
+/// The new spelling is taken when the disk names it, and not before: nothing
+/// is put in a name's place.
+///
+/// Where the disk fails (a directory on the way that cannot be listed or
+/// looked into), what is at the path is not known, and there is a warning. A
+/// base directory that is gone is the one such failure that says what is
+/// there: nothing.
 fn look_at(
     store: &Store,
     asking: &mut Asking<'_>,
@@ -923,13 +965,24 @@ fn look_at(
             Ok(contract) => At::Contract(contract),
             Err(_) => At::Nothing,
         },
-        Ok(There::Directory) if into == LookInto::Nothing => At::Directory(None),
+        Ok(There::Directory) if into == LookInto::Nothing => At::Directory(Inside::NotAsked),
         Ok(There::Directory) => {
             let contracts = contracts_in(store, asking, &path, into);
-            At::Directory(contracts.map(|contracts| Inside {
-                contracts,
-                whole_tree: into == LookInto::Tree,
-            }))
+            At::Directory(match contracts {
+                Some(contracts) => Inside::Found {
+                    contracts,
+                    whole_tree: into == LookInto::Tree,
+                },
+                // Which directory failed: a walk does not say.
+                None if into == LookInto::Tree && asking.get(&path).is_ok() => {
+                    Inside::NotKnownBelow
+                }
+                None => Inside::NotKnown,
+            })
+        }
+        Err(refused @ Refused::Disk(_)) if !refused.is_base_directory_gone() => {
+            warn!("Failed to find out what is at '{}': {}", path, refused);
+            At::NotKnown
         }
         Ok(There::Nothing) | Err(_) => At::Nothing,
     };
@@ -957,9 +1010,9 @@ fn compare(remembered: &BTreeSet<ContractPath>, on_disk: &BTreeSet<ContractPath>
     }
 }
 
-/// Take out of `seen` every contract under `dir`, and give them back.
-fn forget_under(seen: &mut BTreeSet<ContractPath>, dir: &DirPath) -> Vec<ContractPath> {
-    let under: Vec<ContractPath> = match dir.as_contract() {
+/// Every contract of `seen` under `dir`.
+fn remembered_under(seen: &BTreeSet<ContractPath>, dir: &DirPath) -> Vec<ContractPath> {
+    match dir.as_contract() {
         // A directory named like a contract. What is under it sorts after
         // its own name, among the names that start with it.
         Ok(at) => {
@@ -969,11 +1022,7 @@ fn forget_under(seen: &mut BTreeSet<ContractPath>, dir: &DirPath) -> Vec<Contrac
             start_as_it.filter(|path| dir.is_above(path)).cloned().collect()
         }
         Err(_) => seen.iter().filter(|path| dir.is_above(path)).cloned().collect(),
-    };
-    for path in &under {
-        seen.remove(path);
     }
-    under
 }
 
 /// Bring what the watches remember in line with what the disk has at `path`
@@ -989,7 +1038,15 @@ fn forget_under(seen: &mut BTreeSet<ContractPath>, dir: &DirPath) -> Vec<Contrac
 ///   contract (`x.yaml/`) is swept as any other is.
 /// - A directory that was looked into is compared with what each watch
 ///   remembers there, as far as the look went and the watch covers: what is
-///   new is remembered, and what is gone is forgotten.
+///   new is remembered, and what is gone is forgotten. What is still there
+///   and was marked is reported, and marked no more.
+/// - Where the disk failed, at the path or in the directory there, nothing is
+///   forgotten or reported. Every watch marks what it remembers at the path
+///   and under it (`Root::unsure`): an event may have been about any of it.
+///   But where only a directory further down cannot be read, that is done
+///   only when events were lost: what closed that directory is an event that
+///   names it, and marking the rest would report all of a tree as changed,
+///   over and over, for one directory in it that can never be read.
 ///
 /// A path covered by two watches, one inside the other, is brought in line
 /// in both and reported once.
@@ -1005,17 +1062,32 @@ fn remember(
     };
     let mut observed: BTreeMap<ContractPath, Observed> = BTreeMap::new();
 
+    let may_have_changed = match at {
+        At::NotKnown | At::Directory(Inside::NotKnown) => true,
+        At::Directory(Inside::NotKnownBelow) => lost,
+        _ => false,
+    };
+    if may_have_changed {
+        for root in roots.values_mut() {
+            root.mark_unsure(path);
+        }
+    }
+    if *at == At::NotKnown {
+        return Vec::new();
+    }
+
     let here = path.as_contract().ok();
     let is_file = matches!(at, At::Contract(_));
     let is_directory = matches!(at, At::Directory(_));
     for root in roots.values_mut() {
         if let Some(here) = here.as_ref().filter(|_| !is_file) {
-            if root.seen.remove(here) {
+            if root.forget(here) {
                 observed.insert(here.clone(), gone);
             }
         }
         if !is_directory {
-            for under in forget_under(&mut root.seen, path) {
+            for under in remembered_under(&root.seen, path) {
+                root.forget(&under);
                 observed.insert(under, gone);
             }
         }
@@ -1031,21 +1103,27 @@ fn remember(
                 let was_known = covering.iter().any(|root| root.seen.contains(contract));
                 for root in &mut covering {
                     root.seen.insert(contract.clone());
+                    root.unsure.remove(contract);
                 }
                 let exists = true;
                 observed.insert(contract.clone(), Observed { exists, was_known });
             }
         }
-        At::Directory(Some(inside)) => {
+        At::Directory(Inside::Found {
+            contracts,
+            whole_tree,
+        }) => {
             // As far as the look went.
             let was_looked_at = |contract: &ContractPath| {
-                if inside.whole_tree {
+                if *whole_tree {
                     path.is_above(contract)
                 } else {
                     contract.dir() == *path
                 }
             };
             let mut all = Compared::default();
+            // Still there, and marked by a watch: it may have changed unseen.
+            let mut unsure: BTreeSet<ContractPath> = BTreeSet::new();
             for root in roots.values_mut() {
                 let covered = |contract: &&ContractPath| root.covers(contract);
                 let remembered: BTreeSet<ContractPath> = root
@@ -1055,10 +1133,13 @@ fn remember(
                     .cloned()
                     .collect();
                 let on_disk: BTreeSet<ContractPath> =
-                    inside.contracts.iter().filter(covered).cloned().collect();
+                    contracts.iter().filter(covered).cloned().collect();
                 let compared = compare(&remembered, &on_disk);
                 for contract in &compared.removed {
-                    root.seen.remove(contract);
+                    root.forget(contract);
+                }
+                for contract in &compared.kept {
+                    unsure.extend(root.unsure.take(contract));
                 }
                 root.seen.extend(compared.added.iter().cloned());
                 all.added.extend(compared.added);
@@ -1078,17 +1159,18 @@ fn remember(
                     observed.insert(contract, seen);
                 }
             }
-            if lost {
-                for contract in all.kept {
-                    let seen = Observed {
-                        exists: true,
-                        was_known: true,
-                    };
-                    observed.insert(contract, seen);
-                }
+            // Where events were lost, all that is still there may have too.
+            for contract in if lost { all.kept } else { unsure } {
+                let seen = Observed {
+                    exists: true,
+                    was_known: true,
+                };
+                observed.insert(contract, seen);
             }
         }
-        At::Nothing | At::Directory(None) => {}
+        At::Nothing
+        | At::NotKnown
+        | At::Directory(Inside::NotAsked | Inside::NotKnown | Inside::NotKnownBelow) => {}
     }
     observed.into_iter().collect()
 }
@@ -1362,6 +1444,7 @@ mod tests {
                     counts: Counts::default(),
                     mode: RecursiveMode::NonRecursive,
                     seen: BTreeSet::new(),
+                    unsure: BTreeSet::new(),
                 };
                 *root.counts.of(*recursive) += 1;
                 root.mode = root.wanted_mode();
@@ -1408,6 +1491,9 @@ mod tests {
                     note(&mut observed, remember(&mut self.roots, &path, &at, look.lost));
                 }
             }
+            for root in self.roots.values() {
+                assert!(root.unsure.is_subset(&root.seen), "{:?}", root.unsure);
+            }
             let mut came = Came::default();
             for (path, seen) in observed {
                 match (seen.exists, seen.was_known) {
@@ -1436,19 +1522,20 @@ mod tests {
         }
     }
 
-    /// A directory closed to whoever is not root, and opened again when this
-    /// is dropped: an assertion that fails meanwhile leaves nothing behind
-    /// that cannot be deleted.
+    /// A directory closed to whoever is not root, in full or in part, and
+    /// opened again when this is dropped: an assertion that fails meanwhile
+    /// leaves nothing behind that cannot be deleted.
     #[cfg(unix)]
     struct Closed(PathBuf);
 
     #[cfg(unix)]
     impl Closed {
-        /// `None` for whoever may read it all the same (root): the test has
-        /// nothing to show there.
-        fn new(path: PathBuf) -> Option<Closed> {
+        /// Closed with `mode`, one that cannot be listed. `None` for whoever
+        /// may read it all the same (root): the test has nothing to show
+        /// there.
+        fn new(path: PathBuf, mode: u32) -> Option<Closed> {
             let closed = Closed(path);
-            closed.set(0o000);
+            closed.set(mode);
             std::fs::read_dir(&closed.0).is_err().then_some(closed)
         }
 
@@ -1967,10 +2054,10 @@ mod tests {
         write(&dir.path().join("sub/new.yaml"), EDITED);
         std::fs::remove_file(dir.path().join("sub/a.yaml")).unwrap();
         write(&dir.path().join("flat/new.yaml"), EDITED);
-        let Some(closed) = Closed::new(dir.path().join("sub/closed")) else {
+        let Some(closed) = Closed::new(dir.path().join("sub/closed"), 0o000) else {
             return;
         };
-        let Some(flat) = Closed::new(dir.path().join("flat")) else {
+        let Some(flat) = Closed::new(dir.path().join("flat"), 0o000) else {
             return;
         };
 
@@ -1983,13 +2070,226 @@ mod tests {
         assert_eq!(watching.remembered_by("sub"), ["sub/a.yaml", "sub/closed/b.yaml"]);
         assert_eq!(watching.remembered_by("flat"), ["flat/c.yaml"]);
 
-        // Once they can be read, the next look catches up.
+        // Once they can be read, the next look catches up. What is still
+        // there may have changed unseen, since the looks failed (and events
+        // were lost): it is changed, once.
         drop(closed);
         drop(flat);
         assert_eq!(
             watching.hear(&["sub", "flat"]),
-            came(&["flat/new.yaml", "sub/new.yaml"], &[], &["sub/a.yaml"])
+            came(
+                &["flat/new.yaml", "sub/new.yaml"],
+                &["flat/c.yaml", "sub/closed/b.yaml"],
+                &["sub/a.yaml"]
+            )
         );
+        assert_eq!(watching.hear(&["sub", "flat"]), Came::default());
+    }
+
+    /// The disk fails at a path in a directory that cannot be listed,
+    /// whether or not it can be looked into: what is there is not known. So
+    /// nothing is forgotten and nothing reported for it. Once the directory
+    /// can be read, an event that names the path tells what is there. (One
+    /// that names only the directory: the next test.)
+    #[test]
+    #[cfg(unix)]
+    fn a_path_the_disk_fails_at_changes_nothing() {
+        const RECURSIVE: &[(&str, bool)] = &[("", true)];
+        const FLAT: &[(&str, bool)] = &[("closed", false), ("", false)];
+        const IN_CLOSED: [&str; 3] = ["closed/b.yaml", "closed/deep", "closed/deep/c.yaml"];
+        for (watches, mode) in [
+            (RECURSIVE, 0o000),
+            (RECURSIVE, 0o300),
+            (FLAT, 0o000),
+            (FLAT, 0o300),
+        ] {
+            let what = format!("{:?}, closed with {:o}", watches, mode);
+            let dir = tempfile::tempdir().expect("temp dir");
+            for file in ["beside.yaml", "closed/b.yaml", "closed/gone.yaml", "closed/deep/c.yaml"] {
+                write(&dir.path().join(file), "kind: Agent\nname: a\n");
+            }
+            let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, watches);
+            let remembered = |watching: &Remembering| -> Vec<Vec<String>> {
+                let names = watches.iter().map(|(name, _)| name);
+                names.map(|name| watching.remembered_by(name)).collect()
+            };
+            let before = remembered(&watching);
+
+            // Deleted, and the watcher hears of it only when it is closed.
+            std::fs::remove_file(dir.path().join("closed/gone.yaml")).unwrap();
+            let Some(closed) = Closed::new(dir.path().join("closed"), mode) else {
+                return;
+            };
+            for seen in IN_CLOSED {
+                assert_eq!(watching.hear(&[seen]), Came::default(), "{}: {}", what, seen);
+            }
+            // Where it can be looked into, the disk does say that a contract
+            // is not there; where it cannot, that is not known either.
+            if mode == 0o000 {
+                assert_eq!(watching.hear(&["closed/gone.yaml"]), Came::default(), "{}", what);
+            }
+            // A path beside them in the batch is reported all the same.
+            let mut batch = IN_CLOSED.to_vec();
+            batch.push("beside.yaml");
+            assert_eq!(watching.hear(&batch), came(&[], &["beside.yaml"], &[]), "{}", what);
+            assert_eq!(remembered(&watching), before, "{}", what);
+
+            // Open again: what was remembered is known still.
+            drop(closed);
+            write(&dir.path().join("closed/b.yaml"), EDITED);
+            assert_eq!(
+                watching.hear(&["closed/b.yaml", "closed/gone.yaml"]),
+                came(&[], &["closed/b.yaml"], &["closed/gone.yaml"]),
+                "{}",
+                what
+            );
+        }
+    }
+
+    /// An edit whose event is handled while the disk fails is reported by the
+    /// next look that finds the contract there, though that event names only
+    /// the directory: once, by however many watches, and with nothing the
+    /// failure was not about.
+    #[test]
+    #[cfg(unix)]
+    fn what_may_have_changed_while_the_disk_failed_is_changed_at_the_next_look() {
+        const WATCHES: [&[(&str, bool)]; 4] = [
+            &[("", true)],
+            &[("", false), ("closed", false)],
+            &[("", true), ("closed", true)],
+            &[("", true), ("closed", false)],
+        ];
+        for (watches, mode) in WATCHES.into_iter().flat_map(|w| [(w, 0o000), (w, 0o300)]) {
+            let what = format!("{:?}, closed with {:o}", watches, mode);
+            let is_tree = watches.contains(&("", true));
+            let dir = tempfile::tempdir().expect("temp dir");
+            for file in [
+                "beside.yaml",
+                "closed/b.yaml",
+                "closed/deep/c.yaml",
+                "closed/same.yaml",
+                "other/x.yaml",
+            ] {
+                write(&dir.path().join(file), "kind: Agent\nname: a\n");
+            }
+            let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, watches);
+            let b = dir.path().join("closed/b.yaml");
+            let close = || Closed::new(dir.path().join("closed"), mode);
+            let nothing = Came::default();
+            let changed = |paths: &[&str]| came(&[], paths, &[]);
+
+            // The disk fails at the contract an event names.
+            write(&b, EDITED);
+            let Some(closed) = close() else {
+                return;
+            };
+            assert_eq!(watching.hear(&["closed/b.yaml"]), nothing, "{}", what);
+            drop(closed);
+            assert_eq!(watching.hear(&["closed"]), changed(&["closed/b.yaml"]), "{}", what);
+            assert_eq!(watching.hear(&["closed"]), nothing, "{}", what);
+
+            // The same, and the next event names the contract itself.
+            let closed = close();
+            assert_eq!(watching.hear(&["closed/b.yaml"]), nothing, "{}", what);
+            drop(closed);
+            let seen = watching.hear(&["closed/b.yaml"]);
+            assert_eq!(seen, changed(&["closed/b.yaml"]), "{}", what);
+            assert_eq!(watching.hear(&["closed"]), nothing, "{}", what);
+
+            // The disk fails at a directory: what is under it.
+            let closed = close();
+            assert_eq!(watching.hear(&["closed/deep"]), nothing, "{}", what);
+            drop(closed);
+            let deep: &[&str] = if is_tree { &["closed/deep/c.yaml"] } else { &[] };
+            assert_eq!(watching.hear(&["closed"]), changed(deep), "{}", what);
+            assert_eq!(watching.hear(&["closed"]), nothing, "{}", what);
+
+            // It fails in the walk or the listing of a directory: all that
+            // is remembered in it.
+            let in_closed: &[&str] = if is_tree {
+                &["closed/b.yaml", "closed/deep/c.yaml", "closed/same.yaml"]
+            } else {
+                &["closed/b.yaml", "closed/same.yaml"]
+            };
+            let closed = close();
+            assert_eq!(watching.hear(&["closed"]), nothing, "{}", what);
+            drop(closed);
+            assert_eq!(watching.hear(&["closed"]), changed(in_closed), "{}", what);
+            assert_eq!(watching.hear(&["closed", ""]), nothing, "{}", what);
+
+            // Events were lost, and the look that follows fails: the walk of
+            // the tree fails whole, and the listing of the base directory
+            // does not.
+            let closed = close();
+            let beside: &[&str] = &["beside.yaml"];
+            let (at_once, later) = if is_tree {
+                (nothing, changed(&["beside.yaml", "other/x.yaml"]))
+            } else {
+                (changed(beside), Came::default())
+            };
+            assert_eq!(watching.hear_lost(), at_once, "{}", what);
+            drop(closed);
+            assert_eq!(watching.hear(&["closed"]), changed(in_closed), "{}", what);
+            assert_eq!(watching.hear(&[""]), later, "{}", what);
+            assert_eq!(watching.hear(&["closed", ""]), Came::default(), "{}", what);
+
+            // Only a directory below the one named cannot be read. The walk
+            // fails, and the rest of the tree is not marked for it.
+            if is_tree {
+                let closed = close();
+                for seen in ["", "other", "", "other"] {
+                    assert_eq!(watching.hear(&[seen]), Came::default(), "{}: {}", what, seen);
+                }
+                drop(closed);
+                assert_eq!(watching.hear(&[""]), Came::default(), "{}", what);
+            }
+
+            // One that is gone when it can be looked at is removed, and the
+            // mark goes with it: made again, it is new and no more.
+            let closed = close();
+            assert_eq!(watching.hear(&["closed/b.yaml"]), Came::default(), "{}", what);
+            drop(closed);
+            std::fs::remove_file(&b).unwrap();
+            let gone = came(&[], &[], &["closed/b.yaml"]);
+            assert_eq!(watching.hear(&["closed"]), gone, "{}", what);
+            write(&b, EDITED);
+            let new = came(&["closed/b.yaml"], &[], &[]);
+            assert_eq!(watching.hear(&["closed"]), new, "{}", what);
+            assert_eq!(watching.hear(&["closed"]), Came::default(), "{}", what);
+        }
+    }
+
+    /// A watch that comes to cover less forgets its marks with the contracts
+    /// they are of, and keeps the rest.
+    #[test]
+    fn a_mark_goes_with_the_contract_a_watch_no_longer_covers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for file in ["a.yaml", "sub/b.yaml"] {
+            write(&dir.path().join(file), EDITED);
+        }
+        let mut watching = Remembering::new(dir.path(), NameMode::AsWritten, &[("", true)]);
+        let root = watching.roots.values_mut().next().expect("the watch");
+        root.mark_unsure(&DirPath::root());
+        assert_eq!(root.unsure, contracts(&["a.yaml", "sub/b.yaml"]));
+        root.forget_what_is_not_covered();
+        assert_eq!(root.seen, contracts(&["a.yaml"]));
+        assert_eq!(root.unsure, contracts(&["a.yaml"]));
+    }
+
+    /// A base directory that goes after a path in it was reached is nothing
+    /// there to a look into a directory too, and not a failure.
+    #[test]
+    fn a_look_into_a_directory_finds_nothing_when_the_base_directory_is_gone() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let base = dir.path().join("base");
+        write(&base.join("sub/a.yaml"), EDITED);
+        let store = Store::open(&base, NameMode::AsWritten).expect("store");
+        std::fs::remove_dir_all(&base).unwrap();
+        let sub = DirPath::parse("sub", NameMode::AsWritten).expect("a directory path");
+        for into in [LookInto::Directory, LookInto::Tree] {
+            let found = contracts_in(&store, &mut store.asking(), &sub, into);
+            assert_eq!(found, Some(BTreeSet::new()), "{:?}", into);
+        }
     }
 
     #[tokio::test]
@@ -2286,7 +2586,7 @@ mod tests {
     #[cfg(unix)]
     async fn a_watch_is_taken_when_its_tree_cannot_be_walked() {
         let fx = Fixture::new(&["sub/a.yaml", "sub/closed/b.yaml"]);
-        let Some(closed) = Closed::new(fx.path("sub/closed")) else {
+        let Some(closed) = Closed::new(fx.path("sub/closed"), 0o000) else {
             return;
         };
         let taken = fx.manager.subscribe(fx.follow("dir=sub")).await;
