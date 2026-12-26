@@ -9,17 +9,20 @@ use web_sys::{Event, FileReader, HtmlElement, HtmlInputElement, KeyboardEvent};
 
 use crate::cards_signal::ask;
 use crate::components::{ContractBrowser, ContractCard, ContractEditModal, DiffStatus, FollowView};
-use crate::contract_set::{Contract, ContractSet, Edit, Refused};
-use crate::follow::{card_state, card_tooltip, controlling_dir, dir_label, exclusions_under};
+use crate::contract_set::{Contract, ContractSet, Edit, PushFrom, Refused};
+use crate::follow::{
+    card_state, card_tooltip, controlling_dir, dir_label, dir_refusal, exclusions_under,
+};
 use crate::follow_sync::FollowSync;
 use crate::models::{generate_id, FollowState};
 use crate::utils::{
-    check_filename_diff, compare_contracts, fetch_server_contract, push_contract_to_server,
+    check_filename_diff, compare_contracts, fetch_server_contract, name_mode_hint,
+    push_contract_to_server,
 };
 
 /// What the upload dialog says of a refused file: the refusal's sentence, in
 /// the words the dialog has always had round a name that is taken and round
-/// one of the wrong form.
+/// one of the wrong form. The sentence for the form is the name rule's.
 fn upload_alert(refused: &Refused, file: &str) -> String {
     match refused {
         Refused::FilenameTaken { .. } | Refused::ServerPathTaken { .. } => format!(
@@ -302,6 +305,17 @@ pub fn ContractCarder(
         },
     );
 
+    // Where a push from a card goes, asked of the set before it is sent, or
+    // why it is not sent
+    let push_path = Callback::new(move |contract_id: String| -> Result<String, String> {
+        contracts
+            .with_untracked(|c| c.push_path(&contract_id, PushFrom::Card))
+            .map_err(|refused| refused.to_string())
+    });
+
+    // Which names the server takes, said where a name is typed
+    let name_mode = Memo::new(move |_| contracts.with(|c| c.name_mode()));
+
     // Every name a card answers to, for the browser to mark as loaded (as a
     // Memo for reactive tracking)
     let downloaded_paths = Memo::new(move |_| contracts.with(|c| c.names()));
@@ -324,23 +338,37 @@ pub fn ContractCarder(
                                     .collect::<Vec<_>>()
                             });
                             let live = move || follow.connected.get();
+                            // Why the directory is not followed, if the name
+                            // rule refuses its path: it is not sent to the
+                            // server, and the chip says so.
+                            let dir_for_rule = dir.clone();
+                            let refused = Memo::new(move |_| dir_refusal(&dir_for_rule, name_mode.get()));
                             let label_for_title = label.clone();
                             let label_for_close = label.clone();
                             let dir_for_close = dir.clone();
                             view! {
                                 <span
-                                    class=move || if live() {
-                                        "badge bg-info text-dark d-inline-flex align-items-center gap-1"
+                                    class=move || if live() && refused.get().is_none() {
+                                        "badge bg-info text-dark d-inline-flex align-items-center gap-1 followed-dir"
                                     } else {
-                                        "badge bg-secondary d-inline-flex align-items-center gap-1"
+                                        "badge bg-secondary d-inline-flex align-items-center gap-1 followed-dir"
                                     }
-                                    title=move || format!(
-                                        "Following every contract under {} on the server · {}",
-                                        label_for_title,
-                                        if live() { "live" } else { "stale: reconnecting to the server" }
-                                    )
+                                    title=move || match refused.get() {
+                                        Some(sentence) => sentence,
+                                        None => format!(
+                                            "Following every contract under {} on the server · {}",
+                                            label_for_title,
+                                            if live() { "live" } else { "stale: reconnecting to the server" }
+                                        ),
+                                    }
                                 >
-                                    "📡 " {label.clone()} " · " {move || if live() { "live" } else { "stale" }}
+                                    "📡 " {label.clone()} " · " {move || if refused.get().is_some() {
+                                        "not followed"
+                                    } else if live() {
+                                        "live"
+                                    } else {
+                                        "stale"
+                                    }}
                                     <Show when=move || !excluded.get().is_empty()>
                                         <span
                                             class="badge bg-light text-dark"
@@ -460,6 +488,44 @@ pub fn ContractCarder(
                                 .unwrap_or_default()
                         });
 
+                        // Why the card has no server name, if the name rule
+                        // refuses one of its names
+                        let contract_id_for_refused = contract.id().to_string();
+                        let contract_refused_name_signal = Memo::new(move |_| {
+                            contracts.with(|set| {
+                                set.cards()
+                                    .iter()
+                                    .find(|c| c.id() == contract_id_for_refused)
+                                    .and_then(|c| set.refused_name(c))
+                            })
+                        });
+
+                        // Whether a push from the card would be refused for
+                        // where it goes: to where the card came from, else to
+                        // its filename. The card is then not compared with
+                        // the server either, so it has no push button.
+                        let contract_id_for_push_refused = contract.id().to_string();
+                        let push_refused_signal = Memo::new(move |_| {
+                            contracts.with(|set| {
+                                set.push_path(&contract_id_for_push_refused, PushFrom::Card)
+                                    .is_err()
+                            })
+                        });
+
+                        // Why the card cannot start following where it came
+                        // from, if the name rule refuses that path
+                        let contract_id_for_follow_refused = contract.id().to_string();
+                        let follow_refused_signal = Memo::new(move |_| {
+                            contracts.with(|set| {
+                                set.cards()
+                                    .iter()
+                                    .find(|c| c.id() == contract_id_for_follow_refused)
+                                    .and_then(|c| c.server_path())
+                                    .and_then(|path| set.asks_rule(path).err())
+                                    .map(|refused| refused.to_string())
+                            })
+                        });
+
                         let contract_id_for_follow_view = contract.id().to_string();
                         let follow_view_signal = Memo::new(move |_| {
                             let list = contracts.get();
@@ -495,11 +561,15 @@ pub fn ContractCarder(
                                 contract_sims=contract_sims_signal
                                 contract_server_path=contract_server_path_signal
                                 contract_follow=contract_follow_signal
+                                contract_refused_name=contract_refused_name_signal
+                                push_refused=push_refused_signal
+                                follow_refused=follow_refused_signal
                                 follow_view=follow_view_signal
                                 on_toggle_follow=toggle_follow
                                 on_delete=delete_contract
                                 on_toggle_sim=toggle_sim
                                 on_edit=open_edit
+                                push_path=push_path
                                 on_push_complete=update_server_path
                                 simulations=simulations
                             />
@@ -570,6 +640,10 @@ pub fn ContractCarder(
                                 accept=".yaml,.yml"
                                 on:change=handle_file_change
                             />
+                            // Which names the server takes, where one is given
+                            <div class="form-text name-mode-hint">
+                                {move || name_mode_hint(name_mode.get())}
+                            </div>
                         </div>
                         <div class="modal-footer">
                             <button
@@ -600,6 +674,7 @@ pub fn ContractCarder(
             <ContractEditModal
                 show=show_edit_modal
                 contract=editing_contract
+                set=contracts
                 on_hide=close_edit_modal
                 on_save=save_contract
                 on_push=update_server_path
@@ -620,11 +695,23 @@ fn DraggableContractCard(
     #[prop(into)] contract_sims: Signal<HashSet<String>>,
     #[prop(into)] contract_server_path: Signal<Option<String>>,
     #[prop(into)] contract_follow: Signal<FollowState>,
+    /// Why the card has no server name; none for a card that has one
+    #[prop(into)]
+    contract_refused_name: Signal<Option<String>>,
+    /// The set would refuse a push from the card, for where it goes
+    #[prop(into)]
+    push_refused: Signal<bool>,
+    /// Why the set would refuse a follow of where the card came from
+    #[prop(into)]
+    follow_refused: Signal<Option<String>>,
     #[prop(into)] follow_view: Signal<Option<FollowView>>,
     #[prop(into)] on_toggle_follow: Callback<String>,
     #[prop(into)] on_delete: Callback<String>,
     #[prop(into)] on_toggle_sim: Callback<(String, String)>,
     #[prop(into)] on_edit: Callback<String>,
+    /// Where a push of the card goes, or why it is not sent
+    #[prop(into)]
+    push_path: Callback<String, Result<String, String>>,
     #[prop(into)] on_push_complete: Callback<(String, String), Result<(), String>>,
     #[prop(into)] simulations: Signal<Vec<String>>,
 ) -> impl IntoView {
@@ -645,14 +732,30 @@ fn DraggableContractCard(
     // Reactive diff status: fetch from server and compare
     let (diff_status, set_diff_status) = signal(DiffStatus::default());
 
+    // Each run of the compare has a number, and only the newest writes its
+    // answer: one still out when the card changed, began to follow or came to
+    // go to a path the rule refuses says nothing of the card as it is now.
+    let compare_run = StoredValue::new(0u64);
+
     Effect::new(move |_| {
         let server_path = contract_server_path.get();
         let filename = contract_filename.get();
         let content = contract_content.get();
+        let run = compare_run.get_value() + 1;
+        compare_run.set_value(run);
 
         // A followed card is the server copy; there is nothing to compare.
         // Unfollowing re-runs this and the normal differs check returns.
         if contract_follow.get() != FollowState::Off {
+            set_diff_status.set(DiffStatus::default());
+            return;
+        }
+
+        // A card whose push would go to a path the name rule refuses is not
+        // compared with the server, which serves no such path: no "differs",
+        // and so no push from the card. The set says where a push goes, and
+        // whether the rule takes it.
+        if push_refused.get() {
             set_diff_status.set(DiffStatus::default());
             return;
         }
@@ -671,7 +774,12 @@ fn DraggableContractCard(
         });
 
         spawn_local(async move {
-            match fetch_server_contract(&path_owned).await {
+            let answer = fetch_server_contract(&path_owned).await;
+            // A newer run has the say, and a card that is gone has none.
+            if compare_run.try_get_value() != Some(run) {
+                return;
+            }
+            match answer {
                 Ok(Some(fetched_text)) => {
                     let content_differs = compare_contracts(&content, &fetched_text);
                     let filename_differs =
@@ -704,15 +812,18 @@ fn DraggableContractCard(
     // Handle push: do the async push here so we can update diff_status directly
     let card_id_for_push = contract_id.clone();
     let handle_card_push = Callback::new(move |_contract_id: String| {
-        let filename = contract_filename.get_untracked();
         let content = contract_content.get_untracked();
-        let server_path = contract_server_path.get_untracked();
         let id = card_id_for_push.clone();
 
-        let push_path = server_path
-            .as_deref()
-            .unwrap_or(&filename)
-            .to_string();
+        // The set says where the push goes: to where the card came from, else
+        // to its filename. A path the name rule refuses is not sent.
+        let path = match push_path.run(id.clone()) {
+            Ok(path) => path,
+            Err(refused) => {
+                alert(&format!("Push failed: {}", refused));
+                return;
+            }
+        };
 
         set_diff_status.set(DiffStatus {
             is_different: false,
@@ -721,27 +832,24 @@ fn DraggableContractCard(
         });
 
         spawn_local(async move {
-            match push_contract_to_server(&push_path, &content).await {
-                Ok(()) => {
-                    let new_server_path = server_path.unwrap_or_else(|| filename.clone());
-                    match on_push_complete.run((id, new_server_path)) {
-                        Ok(()) => set_diff_status.set(DiffStatus {
-                            is_different: false,
+            match push_contract_to_server(&path, &content).await {
+                Ok(()) => match on_push_complete.run((id, path)) {
+                    Ok(()) => set_diff_status.set(DiffStatus {
+                        is_different: false,
+                        is_loading: false,
+                        error: None,
+                    }),
+                    // The push worked, and the card was not linked to it:
+                    // said where a failed push is, in the set's sentence.
+                    Err(refused) => {
+                        set_diff_status.set(DiffStatus {
+                            is_different: true,
                             is_loading: false,
-                            error: None,
-                        }),
-                        // The push worked, and the card was not linked to it:
-                        // said where a failed push is, in the set's sentence.
-                        Err(refused) => {
-                            set_diff_status.set(DiffStatus {
-                                is_different: true,
-                                is_loading: false,
-                                error: Some(refused.clone()),
-                            });
-                            alert(&refused);
-                        }
+                            error: Some(refused.clone()),
+                        });
+                        alert(&refused);
                     }
-                }
+                },
                 Err(e) => {
                     set_diff_status.set(DiffStatus {
                         is_different: true,
@@ -779,6 +887,8 @@ fn DraggableContractCard(
                 card_class_name=card_class
                 diff_status=diff_status
                 contract_server_path=contract_server_path
+                refused_name=contract_refused_name
+                follow_refused=follow_refused
                 follow_view=follow_view
                 on_toggle_follow=on_toggle_follow
             />
@@ -789,6 +899,7 @@ fn DraggableContractCard(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use promise_tracker::contract_path::NameMode;
 
     #[test]
     fn the_upload_dialog_keeps_its_words_round_the_sets_sentence() {
@@ -807,10 +918,21 @@ mod tests {
             upload_alert(&came_from, "b.yaml"),
             "\"b.yaml\" is the server file the contract \"a.yaml\" came from. Please rename the file or remove the existing contract."
         );
-        let form = Refused::NameForm("Filename must end with \".yaml\"".to_string());
+        // The form's sentence is the name rule's, as the set gives it.
+        let mut set = ContractSet::load(vec![], &mut || "id".to_string(), NameMode::Lowercase).0;
+        let form = set
+            .add_upload("1".to_string(), "b.txt", String::new(), &[])
+            .unwrap_err();
         assert_eq!(
             upload_alert(&form, "b.txt"),
-            "Invalid filename: Filename must end with \".yaml\"\n\nFile: b.txt"
+            "Invalid filename: 'b.txt' does not end in .yaml or .yml\n\nFile: b.txt"
+        );
+        let capital = set
+            .add_upload("1".to_string(), "Sub/B.yaml", String::new(), &[])
+            .unwrap_err();
+        assert_eq!(
+            upload_alert(&capital, "Sub/B.yaml"),
+            "Invalid filename: 'Sub/B.yaml' has a capital letter, and this server takes lowercase names\n\nFile: Sub/B.yaml"
         );
         let id = Refused::IdTaken {
             id: "x".to_string(),

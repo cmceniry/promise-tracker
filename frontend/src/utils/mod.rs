@@ -8,7 +8,7 @@ pub mod stored;
 pub mod superagent;
 pub mod validation;
 
-pub use api::{fetch_server_contract, push_contract_to_server};
+pub use api::{fetch_name_mode, fetch_server_contract, push_contract_to_server};
 pub use diff::{
     check_filename_diff, compare_contracts, compute_side_by_side_diff, DiffLineType, SideBySideDiff,
 };
@@ -17,4 +17,6 @@ pub use download::download_html;
 #[allow(unused_imports)]
 pub use export::{escape_html, generated_at, html_document, slugify};
 pub use search::search_key;
-pub use validation::{contract_error_detail, validate_contract_content, validate_filename};
+pub use validation::{
+    contract_error_detail, name_mode_hint, validate_contract_content, validate_filename,
+};

@@ -9,11 +9,11 @@ use web_sys::{
 };
 
 use super::contract_card::DiffStatus;
-use crate::contract_set::{Contract, Edit, Refused};
+use crate::contract_set::{Contract, ContractSet, Edit, PushFrom, Refused};
 use crate::models::FollowState;
 use crate::utils::{
     check_filename_diff, compare_contracts, compute_side_by_side_diff, contract_error_detail,
-    fetch_server_contract, push_contract_to_server, validate_contract_content, validate_filename,
+    fetch_server_contract, name_mode_hint, push_contract_to_server, validate_contract_content,
     DiffLineType, SideBySideDiff,
 };
 
@@ -36,10 +36,15 @@ fn summary_line(error: &str) -> String {
 /// records a push that worked, from the card's id and the server path it went
 /// to, and gives back why it could not. It is given no name or text: the card
 /// may have been saved again while the push waited.
+///
+/// `set` is the loaded contracts, which the modal reads and does not write:
+/// what a save would say of the name being typed, which names the server
+/// takes, and where a push goes.
 #[component]
 pub fn ContractEditModal(
     show: ReadSignal<bool>,
     contract: ReadSignal<Option<Contract>>,
+    set: ReadSignal<ContractSet>,
     #[prop(into)] on_hide: Callback<()>,
     #[prop(into)] on_save: Callback<Edit, Result<String, Refused>>,
     #[prop(into)] on_push: Callback<(String, String), Result<(), String>>,
@@ -87,6 +92,16 @@ pub fn ContractEditModal(
         })
     });
     let pending = Memo::new(move |_| contract.with(|c| c.as_ref().and_then(|c| c.pending().cloned())));
+
+    // What a save would say against the name typed, as the set says it: its
+    // form, in the server's name mode, and whether another card has it. No
+    // name is fine, since a save picks one, and so is the name the card has.
+    let name_error = move |name: &str| -> Option<String> {
+        set.with_untracked(|s| s.check_name(&contract_id.get_untracked(), name))
+            .err()
+            .filter(Refused::is_about_the_name)
+            .map(|refused| refused.to_string())
+    };
 
     // Debounce timeout reference
     let debounce_timeout: Rc<RefCell<Option<Timeout>>> = Rc::new(RefCell::new(None));
@@ -246,13 +261,11 @@ pub fn ContractEditModal(
             let value = input.value();
             set_edited_filename.set(value.clone());
             set_touched.set(true);
+            // What the last push said was said of what was typed then.
+            set_push_error.set(None);
 
-            // Validate filename
-            if let Some(error) = validate_filename(&value) {
-                set_filename_error.set(Some(error));
-            } else {
-                set_filename_error.set(None);
-            }
+            // What a save would say of the name
+            set_filename_error.set(name_error(&value));
 
             check_diff();
         }
@@ -267,6 +280,8 @@ pub fn ContractEditModal(
             let value = textarea.value();
             set_edited_content.set(value.clone());
             set_touched.set(true);
+            // What the last push said was said of what was typed then.
+            set_push_error.set(None);
 
             // Validate content
             let err = validate_contract_content(&value);
@@ -280,15 +295,13 @@ pub fn ContractEditModal(
         }
     };
 
-    // What is typed is checked here before it is saved: the name's form,
-    // unless there is none (the set picks a name then), and that the text
-    // reads. False, with the error shown, when it is not to be saved.
+    // What is typed is checked here before it is saved: the name, as a save
+    // would check it, and that the text reads. False, with the error shown,
+    // when it is not to be saved.
     let typed_is_ready = move |filename: &str, content: &str| {
-        if !filename.trim().is_empty() {
-            if let Some(error) = validate_filename(filename) {
-                set_filename_error.set(Some(error));
-                return false;
-            }
+        if let Some(error) = name_error(filename) {
+            set_filename_error.set(Some(error));
+            return false;
         }
         let err = validate_contract_content(content);
         if !err.is_empty() {
@@ -344,38 +357,33 @@ pub fn ContractEditModal(
         let id = contract_id.get();
         let typed = edited_filename.get();
         let content = edited_content.get();
-        let server_path = original_server_path.get();
         if !typed_is_ready(&typed, &content) {
             return;
         }
 
-        // Save locally first. Nothing is pushed for a save that was refused,
-        // and the push goes to the name the save gave back.
-        let Some(filename) = save_typed(typed, content.clone()) else {
+        // Save locally first. Nothing is pushed for a save that was refused.
+        if save_typed(typed, content.clone()).is_none() {
             return;
+        }
+        // The push goes to the name just saved, and the set says whether the
+        // server takes it: a card may be saved under a name it is not pushed
+        // to.
+        let path = match set.with_untracked(|s| s.push_path(&id, PushFrom::Modal)) {
+            Ok(path) => path,
+            Err(refused) => {
+                set_push_error.set(Some(refused.to_string()));
+                return;
+            }
         };
 
         set_is_pushing.set(true);
         set_push_error.set(None);
 
         spawn_local(async move {
-            match push_contract_to_server(&filename, &content).await {
+            match push_contract_to_server(&path, &content).await {
                 Ok(()) => {
-                    // Determine if filename changed
-                    let filename_changed = server_path
-                        .as_ref()
-                        .map(|sp| sp.trim() != filename.trim())
-                        .unwrap_or(false);
-
-                    // Update serverPath: use new filename if changed
-                    let new_server_path = if filename_changed {
-                        filename.clone()
-                    } else {
-                        server_path.unwrap_or_else(|| filename.clone())
-                    };
-
                     // Call onPush callback with the card, and where to
-                    match on_push.run((id, new_server_path)) {
+                    match on_push.run((id, path)) {
                         Ok(()) => {
                             // Update local state to reflect sync
                             set_local_diff_status.set(DiffStatus {
@@ -562,6 +570,12 @@ pub fn ContractEditModal(
                                 on:input=handle_filename_change
                             />
                             {move || filename_error.get().map(|e| view! { <div class="invalid-feedback" style="display: block;">{e}</div> })}
+                            // Which names the server takes, where one is typed
+                            <Show when=move || !read_only.get()>
+                                <div class="form-text name-mode-hint">
+                                    {move || name_mode_hint(set.with(|s| s.name_mode()))}
+                                </div>
+                            </Show>
                         </div>
 
                         // Following status, in place of the diff

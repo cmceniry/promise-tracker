@@ -216,12 +216,11 @@ just test-page        # Test what the page draws, in headless Chrome
   whether the file system tells case apart: as written if so, else
   lowercase. No switch the other way.
 - Use following via http://localhost:8080 with `just run-dev`; the API serves
-  `/events` itself (Trunk's :3000 proxy for it is best-effort only).
-- The contract store (#70) is decided in `docs/design/contract-store.md`.
-  Built: the name rule and mode, and the crate `store/`, whose `Store`
-  alone finds, reads and writes the server's contract files: `get`,
-  `write`, `walk`, `reach`, and for the watcher `passed_by` and
-  `directory_on_disk`.
+  `/events` itself (Trunk's :3000 proxy is best-effort).
+- The contract store (#70, `docs/design/contract-store.md`): the crate
+  `store/`, whose `Store` alone finds, reads and writes the server's
+  contract files: `get`, `write`, `walk`, `reach`, and for the watcher
+  `passed_by` and `directory_on_disk`.
   It follows no link, and asks the rule of every name on disk: a link or a
   refused name is not scanned, listed, served or followed, and the startup
   log and the watcher say `Passing by 'PATH': REASON`. The guard: a request
@@ -231,16 +230,13 @@ just test-page        # Test what the page draws, in headless Chrome
   path map: the handlers ask the `Store`, and the server's one lock is for
   a contract's text. The watcher remembers each watch's contracts and
   compares the disk with them for each batch, and where events were lost.
-  Left: #76, #77. Read the doc before changing `store/` or `watch.rs`.
-- Static file serving for frontend
-- Dev mode proxies to Trunk server (port 3000)
+  Left: #77. Read the doc before changing `store/` or `watch.rs`.
+- Serves the frontend; dev mode proxies to Trunk (:3000)
 
 ### Frontend (`frontend/`)
-- Leptos 0.7 reactive framework
-- Browser localStorage for contract persistence. Every stored list is loaded
-  and saved through `utils/stored.rs`: one that does not read in full is held,
-  not written over until the user discards what could not be read in the strip
-  at the top of the page (`held_strip.rs`)
+- localStorage holds the cards. Every stored list goes through
+  `utils/stored.rs`: one not read in full is held, not written over until
+  the user discards what was not read (`held_strip.rs`)
 - Key components: `contract_browser.rs`, `contract_edit_modal.rs`, `contract_grapher.rs`
 - Reads contract text only through `contract::read`. `utils/validation.rs`
   writes what `reported()` gives, one problem per line:
@@ -254,11 +250,13 @@ just test-page        # Test what the page draws, in headless Chrome
   `answers_to`) are used once, a card's error follows its text, a followed
   card is not edited. The list and a `Contract`'s fields
   (`contract_set/card.rs`) are private to it. Views read `cards()` and call
-  its operations, through `cards_signal.rs`; they do not write the list or a
-  card. What a user asks for gives `Result<_, Refused>`, and a refusal is a
-  sentence the view shows. `load` puts right a stored list that breaks a rule,
-  and `repaired_strip.rs` says once what it changed (see
-  `docs/design/contract-set.md`)
+  its operations, through `cards_signal.rs`; they write neither. What a user
+  asks for gives `Result<_, Refused>`, a sentence the view shows. `load`
+  puts right a stored list that breaks a rule, and `repaired_strip.rs` says
+  once what it changed. A name is asked the core's rule in the server's
+  mode, which `follow_sync.rs` hears from `GET /store` at load and before
+  each connect. A card with a refused name is kept and marked; push and
+  follow go by path (see `docs/design/contract-set.md`)
 - `cycle_banner.rs`: the strip above each view reads `Tracker::problems()`:
   the two loop blocks, then a block for each other kind in the list, under
   the core's heading (a new kind needs no edit here); a note's block is in a
@@ -351,9 +349,9 @@ Key concepts:
 ## Known Issues
 
 - Little tests what the page draws: `just test-page` covers the Overview's
-  messages, the edit modal's error, the panel toolbar and the strip for
-  repaired stored cards. The rest, and how the graph is drawn, is only checked
-  by hand in a browser
+  messages, the edit modal's error and name field, the panel toolbar, the
+  strip for repaired cards and a refused name's mark. The rest, and how the
+  graph is drawn, is only checked by hand in a browser
 - No CI: nothing runs the tests but whoever makes a change
 
 ## Testing

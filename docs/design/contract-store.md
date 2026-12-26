@@ -1,7 +1,7 @@
 # The contract store
 
-**Status**: Decided (issue #71). #72 to #75 and #80 are built; #76 and #77
-build the rest
+**Status**: Decided (issue #71). #72 to #76 and #80 are built; #77 builds
+the rest
 **Date**: 2026-12-25 (the owner's decisions are of 2026-12-05)
 
 ## Goal
@@ -470,6 +470,18 @@ store. The editor reads it when it loads, keeps the last mode it heard in the
 browser's storage, and is in lowercase mode until it has heard one (#76;
 `contract-set.md`, "The name mode").
 
+The editor also asks before every connect of the event stream, first or
+retry, and fetches what it follows only after the answer. #71 said "when it
+loads"; #76 added the rest, so that a server that came back in another mode
+is heard before a `404` for a name it no longer takes could remove a card.
+An answer that fails, or names neither mode, is no mode heard, and the
+editor stays in the mode it has. That mode may not be the server's, so until
+`/store` answers the editor fetches nothing it follows and opens no stream:
+it asks again, with the stream's backoff. Cards are kept as stored meanwhile.
+With nothing followed there is no stream to retry for, and it asks again at
+the next load. A request that never answers is waited for: nothing ends it
+but the browser.
+
 ## The interface
 
 `Store` is opened on a base directory with a name mode, and answers three
@@ -766,7 +778,7 @@ for a link, and `it is nested deeper than 64 directories`.
 | #74 | the crate and the one walk; no link is followed; the CLI uses it (built) |
 | #80 | the name mode, the guard, `--lowercase-names`, `GET /store` (built) |
 | #75 | the map goes; the watcher remembers what it watches; `added` for a new file (built) |
-| #76 | the editor asks the rule, in the server's mode |
+| #76 | the editor asks the rule, in the server's mode (built) |
 | #77 | one refusal type and one place for statuses; the docs and AGENTS.md describe the store |
 
 #73 was built with one mode, as written; #80 added lowercase and its
@@ -800,10 +812,19 @@ for a contract's text. The watcher remembers what it watches, compares the
 disk with that for every batch, and answers the operating system's word
 that events were lost ("Who remembers what was there").
 
+#76 is built. The editor has no rule of its own: `validate_filename` is
+`ContractPath::parse`, and the set of loaded contracts asks it in the mode
+the server said (`contract-set.md`, "The name mode"). The editor reads
+`GET /store` at load and before every connect of the event stream, and
+keeps the mode in the browser's storage. Until it answers, nothing followed
+is fetched and no stream is opened. The follow query it builds holds
+only paths the rule accepts, so one name followed from before #73 cannot
+stop the stream for the rest; such a card, and such a directory, stop being
+followed and say why (`follow-server-files.md`). `NameMode::parse` is the
+other way of `as_str`.
+
 What is left:
 
-- #76: the editor. It does not read `GET /store` yet, and asks the rule as
-  written.
 - #77: `GET`'s statuses by the table. Until then `GET` answers the plain
   `404` for everything it does not serve but the two refusals about case,
   a contract that cannot be read included.

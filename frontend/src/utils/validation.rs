@@ -1,63 +1,23 @@
 use promise_tracker::contract::{self, Problem, ProblemKind};
+use promise_tracker::contract_path::{ContractPath, NameMode};
 
-/// Validates a contract filename according to the rules:
-/// - Must only contain lowercase a-z, digits 0-9, forward slash (/)
-/// - Must end with ".yaml"
-/// - Cannot start with "/"
-/// - No path segment may start with "." (no dot-files or dot-directories)
-/// - Cannot be empty
-///
-/// Returns Some(error_message) if invalid, None if valid
-pub fn validate_filename(filename: &str) -> Option<String> {
-    let trimmed = filename.trim();
+/// What the name rule says against a filename, in the server's name mode:
+/// its own sentence, or nothing for a name it accepts. The name is asked as
+/// it is kept, trimmed. No rule is held here: this is
+/// `ContractPath::parse` (`promise_tracker::contract_path`), the rule the
+/// server asks, and the sentence is the reason's `Display`.
+pub fn validate_filename(filename: &str, mode: NameMode) -> Option<String> {
+    ContractPath::parse(filename.trim(), mode)
+        .err()
+        .map(|reason| reason.to_string())
+}
 
-    if trimmed.is_empty() {
-        return Some("Filename cannot be empty".to_string());
+/// The line shown where a name is typed: which names the server takes.
+pub fn name_mode_hint(mode: NameMode) -> &'static str {
+    match mode {
+        NameMode::Lowercase => "This server takes lowercase names.",
+        NameMode::AsWritten => "This server takes names as written.",
     }
-
-    // Cannot start with "/"
-    if trimmed.starts_with('/') {
-        return Some("Filename cannot start with \"/\"".to_string());
-    }
-
-    // No segment may be hidden - the server skips dot-files and dot-directories,
-    // so such a contract would vanish from listings the moment it was written.
-    for segment in trimmed.split('/') {
-        if segment.starts_with('.') {
-            return Some(format!(
-                "Path segment \"{}\" cannot start with \".\". Dot-files and dot-directories are not allowed.",
-                segment
-            ));
-        }
-    }
-
-    // Must end with ".yaml"
-    if !trimmed.ends_with(".yaml") {
-        return Some("Filename must end with \".yaml\"".to_string());
-    }
-
-    // Get the name part (everything before ".yaml")
-    let name_part = &trimmed[..trimmed.len() - 5];
-
-    if name_part.is_empty() {
-        return Some("Filename must have a name before \".yaml\"".to_string());
-    }
-
-    // Check each character in the name part
-    for ch in name_part.chars() {
-        let is_lowercase = ch.is_ascii_lowercase();
-        let is_digit = ch.is_ascii_digit();
-        let is_slash = ch == '/';
-
-        if !is_lowercase && !is_digit && !is_slash {
-            return Some(format!(
-                "Filename contains invalid character \"{}\". Only lowercase letters (a-z), digits (0-9), and forward slash (/) are allowed.",
-                ch
-            ));
-        }
-    }
-
-    None // Valid
 }
 
 /// One problem as the editor writes it (`docs/design/contract-reading.md`
@@ -105,30 +65,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_validate_filename_valid() {
-        assert!(validate_filename("test.yaml").is_none());
-        assert!(validate_filename("mycontract.yaml").is_none());
-        assert!(validate_filename("path/to/file.yaml").is_none());
-        assert!(validate_filename("abc123.yaml").is_none());
+    fn a_filename_is_asked_the_name_rule_trimmed_and_the_sentence_is_the_rules() {
+        // One name for each reason the rule has, and two it accepts.
+        let names = [
+            "controller-manager.yaml",
+            "sub/a_b.1.yml",
+            "",
+            "a//b.yaml",
+            ".hidden.yaml",
+            "my notes.yaml",
+            "notes.txt",
+            "Sub/A.yaml",
+        ];
+        for mode in [NameMode::Lowercase, NameMode::AsWritten] {
+            for name in names {
+                let rule = ContractPath::parse(name, mode)
+                    .err()
+                    .map(|reason| reason.to_string());
+                assert_eq!(validate_filename(name, mode), rule, "{name:?} in {mode:?}");
+                // The spaces round a name are not part of it.
+                let typed = format!("  {name}\n");
+                assert_eq!(validate_filename(&typed, mode), rule, "{typed:?} in {mode:?}");
+            }
+        }
+        // The two modes differ, in the words the server uses.
+        assert_eq!(validate_filename("Sub/A.yaml", NameMode::AsWritten), None);
+        assert_eq!(
+            validate_filename("Sub/A.yaml", NameMode::Lowercase).as_deref(),
+            Some("'Sub/A.yaml' has a capital letter, and this server takes lowercase names")
+        );
+    }
+
+    /// Every file under `dir` that ends as a contract does, by its path from
+    /// `root` with `/` between the segments.
+    fn contract_names(root: &std::path::Path, dir: &std::path::Path, names: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                contract_names(root, &path, names);
+                continue;
+            }
+            let name: Vec<&str> = path
+                .strip_prefix(root)
+                .unwrap()
+                .iter()
+                .map(|segment| segment.to_str().unwrap())
+                .collect();
+            let name = name.join("/");
+            if name.ends_with(".yaml") || name.ends_with(".yml") {
+                names.push(name);
+            }
+        }
     }
 
     #[test]
-    fn test_validate_filename_invalid() {
-        assert!(validate_filename("").is_some());
-        assert!(validate_filename("   ").is_some());
-        assert!(validate_filename("/test.yaml").is_some());
-        assert!(validate_filename("test.yml").is_some());
-        assert!(validate_filename("Test.yaml").is_some()); // uppercase
-        assert!(validate_filename("test-file.yaml").is_some()); // hyphen
-        assert!(validate_filename(".yaml").is_some()); // no name
+    fn every_contract_name_under_examples_is_accepted_in_both_modes() {
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples");
+        let mut names = Vec::new();
+        contract_names(&examples, &examples, &mut names);
+        assert!(
+            names.contains(&"kubernetes/controller-manager.yaml".to_string()),
+            "{names:?}"
+        );
+        for mode in [NameMode::Lowercase, NameMode::AsWritten] {
+            for name in &names {
+                assert_eq!(validate_filename(name, mode), None, "{name:?} in {mode:?}");
+            }
+        }
     }
 
     #[test]
-    fn test_validate_filename_rejects_dot_paths() {
-        assert!(validate_filename(".hidden.yaml").is_some());
-        assert!(validate_filename(".config/test.yaml").is_some());
-        assert!(validate_filename("dir/.hidden.yaml").is_some());
-        assert!(validate_filename("a/.b/c.yaml").is_some());
+    fn the_hint_says_which_names_the_server_takes() {
+        assert_eq!(
+            name_mode_hint(NameMode::Lowercase),
+            "This server takes lowercase names."
+        );
+        assert_eq!(
+            name_mode_hint(NameMode::AsWritten),
+            "This server takes names as written."
+        );
     }
 
     /// Two documents that are not items; the reader reports the first.

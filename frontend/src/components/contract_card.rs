@@ -94,6 +94,14 @@ pub fn ContractCard(
     /// Where the card came from on the server; the follow button needs one
     #[prop(into)]
     contract_server_path: Signal<Option<String>>,
+    /// Why the card has no server name: the name rule's sentence for the name
+    /// it refuses. None for a card whose names the rule accepts
+    #[prop(into)]
+    refused_name: Signal<Option<String>>,
+    /// Why the card cannot start following where it came from: the name
+    /// rule's sentence for that path. None when the rule accepts it
+    #[prop(into)]
+    follow_refused: Signal<Option<String>>,
     /// Follow status, None when the card is not following
     #[prop(into)]
     follow_view: Signal<Option<FollowView>>,
@@ -248,6 +256,14 @@ pub fn ContractCard(
                         }
                     }}
 
+                    // A name the server does not take: the card is kept, and
+                    // is not pushed to it or followed at it
+                    {move || refused_name.get().map(|sentence| view! {
+                        <span class="badge bg-warning text-dark not-a-server-name" title=sentence>
+                            "not a server name"
+                        </span>
+                    })}
+
                     // Validation status badge
                     {move || {
                         let error = contract_error.get();
@@ -392,14 +408,21 @@ pub fn ContractCard(
                                 let id_follow = id_for_follow_inner.clone();
                                 contract_server_path.get().map(|path| {
                                     let fv = follow_view.get();
-                                    let (class, title) = match &fv {
-                                        Some(fv) => ("btn btn-sm btn-info", fv.tooltip.clone()),
-                                        None => ("btn btn-sm btn-outline-info", format!("Follow {} on the server", path)),
+                                    // A path the server does not take is not
+                                    // followed: the button says why. A card
+                                    // that follows can always stop.
+                                    let refused = follow_refused.get().filter(|_| fv.is_none());
+                                    let disabled = refused.is_some();
+                                    let (class, title) = match (&fv, refused) {
+                                        (Some(fv), _) => ("btn btn-sm btn-info", fv.tooltip.clone()),
+                                        (None, Some(sentence)) => ("btn btn-sm btn-outline-info", sentence),
+                                        (None, None) => ("btn btn-sm btn-outline-info", format!("Follow {} on the server", path)),
                                     };
                                     view! {
                                         <button
                                             type="button"
                                             class=class
+                                            disabled=disabled
                                             on:click=move |ev: MouseEvent| {
                                                 ev.stop_propagation();
                                                 on_toggle_follow.run(id_follow.clone());

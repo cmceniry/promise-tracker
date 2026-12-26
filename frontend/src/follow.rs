@@ -12,6 +12,7 @@
 //! Directory keys are `/`-trimmed server paths; the empty string is the root
 //! of the server's base dir.
 
+use promise_tracker::contract_path::{ContractPath, DirPath, NameMode};
 use serde::Deserialize;
 
 use crate::contract_set::{answers_to, Contract, ReadText};
@@ -54,22 +55,41 @@ impl FollowSet {
 
 /// The follow set for these cards. Only `Direct` cards name their file: a
 /// `ViaDir` card is covered by its directory, which the caller passes in.
-pub fn follow_set(contracts: &[Contract], followed_dirs: &[String]) -> FollowSet {
+///
+/// It holds only paths the name rule accepts in `mode`, the server's name
+/// mode. The server refuses the whole query for one path the rule refuses, so
+/// a file or a directory followed under such a name is left out, and what
+/// else is followed still has its stream.
+pub fn follow_set(contracts: &[Contract], followed_dirs: &[String], mode: NameMode) -> FollowSet {
     let mut files: Vec<String> = contracts
         .iter()
         .filter(|c| c.follow() == FollowState::Direct)
         .filter_map(|c| c.server_path().map(str::to_string))
-        .filter(|p| !p.trim().is_empty())
+        .filter(|p| ContractPath::parse(p, mode).is_ok())
         .collect();
     files.sort();
     files.dedup();
 
     // The empty directory is the server root, and is a real follow.
-    let mut dirs: Vec<String> = followed_dirs.iter().map(|d| normalize_dir(d)).collect();
+    let mut dirs: Vec<String> = followed_dirs
+        .iter()
+        .map(|d| normalize_dir(d))
+        .filter(|d| DirPath::parse(d, mode).is_ok())
+        .collect();
     dirs.sort();
     dirs.dedup();
 
     FollowSet { files, dirs }
+}
+
+/// Why a followed directory is not sent to the server: the name rule's
+/// sentence for its path, in the server's name mode. None for a directory
+/// the rule accepts; the root is one. Such a directory stays in the list of
+/// followed directories, and its chip says this.
+pub fn dir_refusal(dir: &str, mode: NameMode) -> Option<String> {
+    DirPath::parse(&normalize_dir(dir), mode)
+        .err()
+        .map(|reason| reason.to_string())
 }
 
 /// Every server path some followed card shows: what to refetch whenever the
@@ -631,6 +651,9 @@ mod tests {
     const BAD: &str = "kind: Nonsense\nname: a\n";
     const BAD2: &str = "kind: Agent\n";
 
+    const LOWERCASE: NameMode = NameMode::Lowercase;
+    const AS_WRITTEN: NameMode = NameMode::AsWritten;
+
     /// The parts of a card named for its server path, or of one that came from
     /// nowhere. Its error is that of its text until a test says otherwise.
     fn parts(id: &str, path: Option<&str>, follow: FollowState, content: &str) -> CardParts {
@@ -720,7 +743,7 @@ mod tests {
             card("5", None, FollowState::Off, GOOD),
             card("6", Some("sub/y.yaml"), FollowState::ViaDir, GOOD),
         ];
-        let set = follow_set(&cards, &["sub".to_string(), "sub".to_string()]);
+        let set = follow_set(&cards, &["sub".to_string(), "sub".to_string()], LOWERCASE);
         assert_eq!(set.files, vec!["a/x.yaml", "b.yaml"]);
         assert_eq!(set.dirs, vec!["sub"]);
     }
@@ -728,7 +751,7 @@ mod tests {
     #[test]
     fn empty_follow_set_opens_no_stream() {
         let cards = vec![card("1", Some("a.yaml"), FollowState::Off, GOOD)];
-        let set = follow_set(&cards, &[]);
+        let set = follow_set(&cards, &[], LOWERCASE);
         assert!(set.is_empty());
         assert_eq!(set.events_url(), None);
     }
@@ -1000,9 +1023,71 @@ mod tests {
 
     #[test]
     fn root_dir_is_kept_in_the_follow_set() {
-        let set = follow_set(&[], &strs(&["", "/sub/"]));
+        let set = follow_set(&[], &strs(&["", "/sub/"]), LOWERCASE);
         assert_eq!(set.dirs, vec!["", "sub"]);
         assert_eq!(set.events_url().unwrap(), "/events?dir=&dir=sub");
+    }
+
+    #[test]
+    fn a_follow_set_leaves_out_a_file_and_a_directory_the_rule_refuses() {
+        // What a browser may hold from before the rule was asked of what is
+        // followed: a file and a directory with a space in the name. The set
+        // lets no card follow such a path; the follow set does not rest on it.
+        let cards = vec![
+            card("1", Some("a b.yaml"), FollowState::Direct, GOOD),
+            card("2", Some("sub/ok.yaml"), FollowState::Direct, GOOD),
+            card("3", Some("Sub/A.yaml"), FollowState::Direct, GOOD),
+        ];
+        let dirs = strs(&["my docs", "d", "Deep/er", ""]);
+
+        // One refused path would have the server refuse the whole query.
+        let set = follow_set(&cards, &dirs, AS_WRITTEN);
+        assert_eq!(set.files, vec!["Sub/A.yaml", "sub/ok.yaml"]);
+        assert_eq!(set.dirs, vec!["", "Deep/er", "d"]);
+        assert_eq!(
+            set.events_url().unwrap(),
+            "/events?file=Sub%2FA.yaml&file=sub%2Fok.yaml&dir=&dir=Deep%2Fer&dir=d"
+        );
+
+        // Where the server takes lowercase names, a capital is refused too.
+        let set = follow_set(&cards, &dirs, LOWERCASE);
+        assert_eq!(set.events_url().unwrap(), "/events?file=sub%2Fok.yaml&dir=&dir=d");
+
+        // With nothing left there is no stream.
+        let set = follow_set(&cards[..1], &strs(&["my docs"]), AS_WRITTEN);
+        assert!(set.is_empty());
+        assert_eq!(set.events_url(), None);
+    }
+
+    #[test]
+    fn a_followed_directory_the_rule_refuses_says_why_it_is_not_sent() {
+        assert_eq!(
+            dir_refusal("my docs", AS_WRITTEN).as_deref(),
+            Some("' ' is not allowed in a contract path, only a-z, A-Z, 0-9, '-', '_' and '.'")
+        );
+        assert_eq!(
+            dir_refusal("Deep/er", LOWERCASE).as_deref(),
+            Some("'Deep/er' has a capital letter, and this server takes lowercase names")
+        );
+        assert_eq!(dir_refusal("Deep/er", AS_WRITTEN), None);
+        assert_eq!(
+            dir_refusal("sub/.cache", LOWERCASE).as_deref(),
+            Some("'.cache' starts with '.'")
+        );
+        // The key of a directory has no `/` at its ends, and the root is a
+        // directory the rule accepts.
+        for dir in ["", "/", "sub", "/sub/", "sub/deep", "a.yaml"] {
+            for mode in [LOWERCASE, AS_WRITTEN] {
+                assert_eq!(dir_refusal(dir, mode), None, "{dir:?}");
+            }
+        }
+        // What is refused is what the follow set leaves out.
+        for dir in ["my docs", "Deep/er", "sub", "", "a//b", ".git"] {
+            for mode in [LOWERCASE, AS_WRITTEN] {
+                let sent = !follow_set(&[], &strs(&[dir]), mode).dirs.is_empty();
+                assert_eq!(sent, dir_refusal(dir, mode).is_none(), "{dir:?} in {mode:?}");
+            }
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use std::fs::{self, File};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::sleep;
@@ -200,6 +200,622 @@ fn two_stored_cards_of_one_name_are_told_apart_and_the_strip_says_so() {
     assert_eq!(page.eval(&format!("{names}.length")), Ok(json!(2)));
 }
 
+#[test]
+#[ignore = "needs Chrome and the network: just test-page"]
+fn a_card_loaded_from_the_server_under_a_name_with_a_dash_is_edited_and_saved() {
+    let page = Page::start();
+    let name = "controller-manager.yaml";
+    fs::write(page.base().join(name), TWO_AGENTS).unwrap();
+    page.open("/");
+
+    // Loaded from the server browser, under the name the server has for it.
+    page.click("button[aria-label='Load Contract from API']");
+    let row = format!(
+        "[...document.querySelectorAll('.modal.show li.list-group-item')]
+            .find(row => row.innerText.includes({}))",
+        json!(name)
+    );
+    page.wait_for("the file's row in the server browser", &row);
+    page.eval(&format!("{row}.querySelector('input[type=checkbox]').click() ?? null"))
+        .unwrap();
+    let add = ".modal.show .modal-footer .btn-primary";
+    page.wait_for(
+        "the file to be selected",
+        &format!("document.querySelector({})?.disabled === false", json!(add)),
+    );
+    page.click(add);
+    page.wait_for(
+        "the card of the file",
+        &format!("JSON.stringify({CARD_NAMES}) === JSON.stringify([{}])", json!(name)),
+    );
+    page.click(".modal.show .modal-footer .btn-secondary");
+    page.wait_for("the server browser to close", "!document.querySelector('.modal.show')");
+
+    // Opened, the name it has is no error, and the text can be saved.
+    page.click("[class*=contract-card] strong");
+    page.wait_for(
+        "the edit modal, with the card's name",
+        &format!(
+            "document.querySelector('.modal.show input[type=text]')?.value === {}",
+            json!(name)
+        ),
+    );
+    let edited = "kind: Agent\nname: edited\n";
+    page.eval(&format!(
+        "(() => {{
+            const text = document.querySelector('.modal.show textarea');
+            text.value = {};
+            text.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            return true;
+        }})()",
+        json!(edited)
+    ))
+    .unwrap();
+    let save = ".modal.show .modal-footer div .btn-primary";
+    page.wait_for(
+        "the modal to find the text valid, with nothing said against the name",
+        &format!(
+            "document.querySelector('.modal.show').innerText.includes('Valid YAML')
+                && !document.querySelector('.modal.show .invalid-feedback')
+                && document.querySelector({}).disabled === false",
+            json!(save)
+        ),
+    );
+    // Close saves.
+    page.click(save);
+    page.wait_for("the edit modal to close", "!document.querySelector('.modal.show')");
+    page.wait_for(
+        "the card to be stored under its name with the new text",
+        &format!(
+            "(() => {{
+                const cards = JSON.parse(localStorage.getItem('contracts'));
+                return cards.length === 1 && cards[0].filename === {}
+                    && cards[0].server_path === {} && cards[0].content === {};
+            }})()",
+            json!(name),
+            json!(name),
+            json!(edited)
+        ),
+    );
+    page.wait_for(
+        "the card to name the agent of the new text",
+        "[...document.querySelectorAll('[class*=contract-card] .contract-name')]
+            .some(agent => agent.innerText.trim() === 'edited')",
+    );
+}
+
+#[test]
+#[ignore = "needs Chrome and the network: just test-page"]
+fn where_the_server_takes_lowercase_names_the_page_says_so_and_marks_a_card_with_a_capital() {
+    // The flag, whatever the file system of the machine would have given.
+    let page = Page::start_with(&["--lowercase-names"]);
+    // The file is on disk, and this server passes it by for its capitals.
+    fs::create_dir(page.base().join("Sub")).unwrap();
+    fs::write(page.base().join("Sub/A.yaml"), TWO_AGENTS).unwrap();
+    // What a browser holds that last heard a server taking names as written:
+    // a card following the file through its directory.
+    let cards = json!([{
+        "id": "card",
+        "filename": "Sub/A.yaml",
+        "content": TWO_AGENTS,
+        "sims": ["A", "B"],
+        "server_path": "Sub/A.yaml",
+        "follow": "ViaDir",
+    }]);
+    page.open_with_stored(&[
+        ("contracts", cards.to_string()),
+        ("followed_dirs", json!(["Sub"]).to_string()),
+        ("name_mode", "as-written".to_string()),
+    ]);
+
+    // The mode is heard, and kept.
+    page.wait_for(
+        "the mode the server said to be stored",
+        "localStorage.getItem('name_mode') === 'lowercase'",
+    );
+    // The card is marked, in the server's words.
+    let capital = |path: &str| {
+        format!("'{path}' has a capital letter, and this server takes lowercase names")
+    };
+    let mark = "document.querySelector('[class*=contract-card] .not-a-server-name')";
+    page.wait_for("the card's mark", mark);
+    assert_eq!(
+        page.eval(&format!("[{mark}.innerText.trim(), {mark}.title]")),
+        Ok(json!(["not a server name", capital("Sub/A.yaml")]))
+    );
+    // It stopped following and was not fetched, so the server's 404 for its
+    // path did not remove it: it is there under its name, with its text.
+    page.wait_for(
+        "the stored card to have stopped following, with its text",
+        &format!(
+            "(() => {{
+                const cards = JSON.parse(localStorage.getItem('contracts'));
+                return cards.length === 1 && cards[0].filename === 'Sub/A.yaml'
+                    && cards[0].server_path === 'Sub/A.yaml'
+                    && cards[0].follow === 'Off' && cards[0].content === {};
+            }})()",
+            json!(TWO_AGENTS)
+        ),
+    );
+    assert_eq!(page.eval(CARD_NAMES), Ok(json!(["Sub/A.yaml"])));
+    let card = "document.querySelector('[class*=contract-card]')";
+    assert_eq!(
+        page.eval(&format!(
+            "[...{card}.querySelectorAll('.contract-name')].map(agent => agent.innerText.trim())"
+        )),
+        Ok(json!(["web", "db"]))
+    );
+    page.wait_for(
+        "the card to show that it follows nothing",
+        &format!("!{card}.innerText.includes('following')"),
+    );
+    // It is not followed again from the card: the button says why.
+    let follow = format!("{card}.querySelector('button[aria-label=\"Follow server file\"]')");
+    assert_eq!(
+        page.eval(&format!("[{follow}.disabled, {follow}.title]")),
+        Ok(json!([true, capital("Sub/A.yaml")]))
+    );
+    // It counts in the graph.
+    page.wait_for(
+        "a graph in both panels of the Overview",
+        "[...document.querySelectorAll('.promise-network-container')]
+            .filter(panel => panel.querySelector('canvas')).length === 2",
+    );
+
+    // The directory is still listed, not followed, and its chip says why.
+    let chip = "document.querySelector('.followed-dir')";
+    let said = page.eval(&format!("{chip}.innerText")).unwrap();
+    let said = said.as_str().unwrap();
+    assert!(said.contains("Sub/") && said.contains("not followed"), "the chip said: {said}");
+    assert_eq!(page.eval(&format!("{chip}.title")), Ok(json!(capital("Sub"))));
+    assert_eq!(
+        page.eval("localStorage.getItem('followed_dirs')"),
+        Ok(json!(json!(["Sub"]).to_string()))
+    );
+
+    // Where a name is typed, the page says which names the server takes.
+    let hint = "document.querySelector('.modal.show .name-mode-hint')?.innerText.trim()";
+    let lowercase = "This server takes lowercase names.";
+    page.click("[class*=contract-card] strong");
+    page.wait_for(
+        "the edit modal to say names are lowercase",
+        &format!("{hint} === {}", json!(lowercase)),
+    );
+    page.click(".modal.show .modal-footer .btn-secondary");
+    page.wait_for("the edit modal to close", "!document.querySelector('.modal.show')");
+    page.click("button[aria-label='Upload Contract']");
+    page.wait_for(
+        "the upload dialog to say names are lowercase",
+        &format!("{hint} === {}", json!(lowercase)),
+    );
+}
+
+#[test]
+#[ignore = "needs Chrome and the network: just test-page"]
+fn a_name_is_checked_as_it_is_typed_and_an_emptied_one_is_saved_under_a_new_name() {
+    // The flag, so that the rule's sentence is the same on every machine.
+    let page = Page::start_with(&["--lowercase-names"]);
+    let card = |id: &str, name: &str| {
+        json!({
+            "id": id,
+            "filename": name,
+            "content": "kind: Agent\nname: one\n",
+            "sims": ["A", "B"],
+        })
+    };
+    page.open_with_cards(json!([card("first", "a.yaml"), card("second", "b.yaml")]));
+    page.wait_for(
+        "the mode the server said to be stored",
+        "localStorage.getItem('name_mode') === 'lowercase'",
+    );
+    page.click("[class*=contract-card] strong");
+    page.wait_for(
+        "the edit modal, with the first card's name",
+        "document.querySelector('.modal.show input[type=text]')?.value === 'a.yaml'",
+    );
+
+    let said = "(document.querySelector('.modal.show .invalid-feedback')?.innerText.trim() ?? '')";
+    let save = "document.querySelector('.modal.show .modal-footer div .btn-primary')";
+    // What a save would say of each name, under the field as it is typed.
+    for (name, sentence) in [
+        ("b.yaml", "A contract with filename \"b.yaml\" already exists."),
+        (
+            "my notes.yaml",
+            "' ' is not allowed in a contract path, only a-z, 0-9, '-', '_' and '.'",
+        ),
+        (
+            "Notes.yaml",
+            "'Notes.yaml' has a capital letter, and this server takes lowercase names",
+        ),
+        ("notes-1_a.yml", ""),
+        // No name is no error: a save gives the card one.
+        ("", ""),
+    ] {
+        page.type_name(name);
+        page.wait_for(
+            &format!("the modal to say {sentence:?} of the name {name:?}"),
+            &format!(
+                "{said} === {} && {save}.disabled === {}",
+                json!(sentence),
+                json!(!sentence.is_empty())
+            ),
+        );
+    }
+
+    // Saved with no name, the card has a new one, and the other is as it was.
+    page.click(".modal.show .modal-footer div .btn-primary");
+    page.wait_for("the edit modal to close", "!document.querySelector('.modal.show')");
+    page.wait_for(
+        "the first card to be stored under a name the editor gave it",
+        "(() => {
+            const names = JSON.parse(localStorage.getItem('contracts')).map(card => card.filename);
+            return names.length === 2 && /^[a-z]{8}\\.yaml$/.test(names[0]) && names[1] === 'b.yaml';
+        })()",
+    );
+}
+
+#[test]
+#[ignore = "needs Chrome and the network: just test-page"]
+fn a_card_is_compared_and_pushed_by_where_its_push_goes_and_a_late_answer_says_nothing() {
+    let page = Page::start_with(&["--lowercase-names"]);
+    fs::create_dir(page.base().join("Sub")).unwrap();
+    fs::write(page.base().join("Sub/A.yaml"), TWO_AGENTS).unwrap();
+    fs::write(page.base().join("a.yaml"), TWO_AGENTS).unwrap();
+    let card = |id: &str, name: &str, from: Option<&str>| {
+        json!({
+            "id": id,
+            "filename": name,
+            "content": TWO_AGENTS,
+            "sims": ["A", "B"],
+            "server_path": from,
+        })
+    };
+    // The browser last heard a server taking names as written, so each card
+    // is compared with the server before this one says otherwise; and the
+    // answers are slow, so they come when the mode has long been heard.
+    page.stand_between();
+    page.open_with_stored(&[
+        (
+            "contracts",
+            json!([
+                // Nowhere to go but a name the server does not take.
+                card("capital", "Sub/A.yaml", None),
+                // Renamed while names were as written: it came from `a.yaml`.
+                card("mixed", "A.yaml", Some("a.yaml")),
+                // An ordinary card, which the server does not have.
+                card("plain", "other.yaml", None),
+            ])
+            .to_string(),
+        ),
+        ("name_mode", "as-written".to_string()),
+        (CONTRACTS_WAIT, "800".to_string()),
+    ]);
+    page.wait_for(
+        "the mode the server said to be stored",
+        "localStorage.getItem('name_mode') === 'lowercase'",
+    );
+
+    let diff = |name: &str| {
+        format!(
+            "[...{}.querySelectorAll('.badge')].some(badge => badge.innerText.trim() === 'Diff')",
+            card_named(name)
+        )
+    };
+    let push = |name: &str| {
+        format!("{}.querySelector('button[aria-label=\"Push to server\"]') !== null", card_named(name))
+    };
+    let mark = |name: &str| {
+        format!("{}.querySelector('.not-a-server-name')?.title ?? null", card_named(name))
+    };
+    let follow = |name: &str| {
+        format!("{}.querySelector('button[aria-label=\"Follow server file\"]')", card_named(name))
+    };
+    let capital = |path: &str| {
+        format!("'{path}' has a capital letter, and this server takes lowercase names")
+    };
+
+    // The other cards have their answers, slow as they were,
+    for name in ["A.yaml", "other.yaml"] {
+        page.wait_for(
+            &format!("{name} to be found to differ from the server, with a push button"),
+            &format!("{} && {}", diff(name), push(name)),
+        );
+    }
+    // and so has the first compare of the card that goes nowhere, which was
+    // asked for when the page opened and never again.
+    sleep(Duration::from_millis(1500));
+    assert_eq!(
+        page.eval(&format!("{ASKED}.filter(what => what.includes('/contracts/Sub'))")),
+        Ok(json!(["/contracts/Sub/A.yaml"]))
+    );
+
+    // Marked, and neither compared nor pushed: there is nowhere it could go.
+    assert_eq!(page.eval(&mark("Sub/A.yaml")), Ok(json!(capital("Sub/A.yaml"))));
+    assert_eq!(
+        page.eval(&format!("[{}, {}]", diff("Sub/A.yaml"), push("Sub/A.yaml"))),
+        Ok(json!([false, false])),
+        "the card that goes to a name the server does not take shows Diff, or a push button"
+    );
+    assert_eq!(page.eval(&follow("Sub/A.yaml")), Ok(Value::Null));
+
+    // Marked for its filename, and its buttons go to where it came from:
+    // compared, pushed and followed there.
+    assert_eq!(page.eval(&mark("A.yaml")), Ok(json!(capital("A.yaml"))));
+    assert_eq!(
+        page.eval(&format!("[{0}.disabled, {0}.title]", follow("A.yaml"))),
+        Ok(json!([false, "Follow a.yaml on the server"]))
+    );
+    assert_eq!(page.eval(&mark("other.yaml")), Ok(Value::Null));
+
+    // The card's push goes to `a.yaml`, and the card is as the server has it.
+    page.eval(&format!("localStorage.removeItem({}) ?? null", json!(CONTRACTS_WAIT)))
+        .unwrap();
+    page.eval(&format!(
+        "{}.querySelector('button[aria-label=\"Push to server\"]').click() ?? null",
+        card_named("A.yaml")
+    ))
+    .unwrap();
+    page.wait_for(
+        "the push to have gone to where the card came from",
+        &format!("{ASKED}.includes('PUT /contracts/a.yaml')"),
+    );
+    assert_eq!(
+        page.eval(&format!("{ASKED}.filter(what => what.startsWith('PUT '))")),
+        Ok(json!(["PUT /contracts/a.yaml"]))
+    );
+    assert_eq!(
+        fs::read_to_string(page.base().join("a.yaml")).unwrap().trim(),
+        TWO_AGENTS.trim()
+    );
+}
+
+/// A card that follows a server file, as a browser stores it.
+fn follower(id: &str, path: &str, content: &str, follow: &str) -> Value {
+    json!({
+        "id": id,
+        "filename": path,
+        "content": content,
+        "sims": ["A", "B"],
+        "server_path": path,
+        "follow": follow,
+    })
+}
+
+const STORED_TEXT: &str = "kind: Agent\nname: stored\n";
+const SERVED_TEXT: &str = "kind: Agent\nname: served\n";
+
+/// The stored card `at` this place, once it stopped following `Sub/A.yaml`
+/// and kept its text and where it came from.
+fn stopped_and_kept(at: usize) -> String {
+    format!(
+        "(() => {{
+            const card = JSON.parse(localStorage.getItem('contracts'))[{at}];
+            return card.filename === 'Sub/A.yaml' && card.server_path === 'Sub/A.yaml'
+                && card.follow === 'Off' && card.content === {};
+        }})()",
+        json!(TWO_AGENTS)
+    )
+}
+
+/// The card of `ok.yaml` follows, has the server's text and says it is live.
+fn ok_is_live() -> String {
+    format!(
+        "(() => {{
+            const card = JSON.parse(localStorage.getItem('contracts'))[1];
+            return card.follow === 'Direct' && card.content === {}
+                && {}.innerText.includes('following · live');
+        }})()",
+        json!(SERVED_TEXT),
+        card_named("ok.yaml")
+    )
+}
+
+#[test]
+#[ignore = "needs Chrome and the network: just test-page"]
+fn while_the_server_does_not_say_its_name_mode_nothing_followed_is_fetched_and_no_card_is_lost() {
+    let page = Page::start_with(&["--lowercase-names"]);
+    // On disk, and passed by for its capitals: the server answers 404 for it.
+    fs::create_dir(page.base().join("Sub")).unwrap();
+    fs::write(page.base().join("Sub/A.yaml"), TWO_AGENTS).unwrap();
+    fs::write(page.base().join("ok.yaml"), SERVED_TEXT).unwrap();
+    // The browser last heard a server taking names as written, and this time
+    // hears nothing: every `/store` fails.
+    page.stand_between();
+    let cards = json!([
+        follower("capital", "Sub/A.yaml", TWO_AGENTS, "ViaDir"),
+        follower("ok", "ok.yaml", STORED_TEXT, "Direct"),
+    ]);
+    page.open_with_stored(&[
+        ("contracts", cards.to_string()),
+        ("followed_dirs", json!(["Sub"]).to_string()),
+        ("name_mode", "as-written".to_string()),
+        (STORE_SAYS, "fail".to_string()),
+    ]);
+
+    // The graph draws the stored copies when the wait for the first fetch is
+    // up, and by then the server was asked at load, for the stream, and for a
+    // retry of it.
+    page.wait_for(
+        "a graph in both panels of the Overview",
+        "[...document.querySelectorAll('.promise-network-container')]
+            .filter(panel => panel.querySelector('canvas')).length === 2",
+    );
+    page.wait_for(
+        "the mode to be asked for again",
+        &format!("{ASKED}.filter(what => what === '/store').length >= 3"),
+    );
+    // Nothing followed was fetched and no stream was opened, so no 404 took
+    // the card: both are there as stored, following.
+    assert_eq!(
+        page.eval(&format!(
+            "{ASKED}.filter(what => what.startsWith('/contracts') || what.startsWith('/events'))"
+        )),
+        Ok(json!([]))
+    );
+    assert_eq!(page.eval(CARD_NAMES), Ok(json!(["Sub/A.yaml", "ok.yaml"])));
+    assert_eq!(
+        page.eval(
+            "JSON.parse(localStorage.getItem('contracts'))
+                .map(card => [card.filename, card.follow, card.content])"
+        ),
+        Ok(json!([
+            ["Sub/A.yaml", "ViaDir", TWO_AGENTS],
+            ["ok.yaml", "Direct", STORED_TEXT]
+        ]))
+    );
+    assert_eq!(page.eval("localStorage.getItem('name_mode')"), Ok(json!("as-written")));
+
+    // The server answers again. The next retry hears that it takes lowercase
+    // names: the card stops following and is kept, marked,
+    page.eval(&format!("localStorage.removeItem({}) ?? null", json!(STORE_SAYS)))
+        .unwrap();
+    page.wait_for(
+        "the card of the capital to have stopped following, with its text",
+        &stopped_and_kept(0),
+    );
+    page.wait_for(
+        "the card's mark",
+        &format!("{}.querySelector('.not-a-server-name')", card_named("Sub/A.yaml")),
+    );
+    assert_eq!(page.eval("localStorage.getItem('name_mode')"), Ok(json!("lowercase")));
+    // and the stream opens for what is still followed, whose text is fetched.
+    page.wait_for("ok.yaml to be live, with the server's text", &ok_is_live());
+    assert_eq!(
+        page.eval(&format!("{ASKED}.filter(what => what.startsWith('/events'))")),
+        Ok(json!(["/events?file=ok.yaml"]))
+    );
+    // The path the server does not take was never asked for.
+    assert_eq!(
+        page.eval(&format!("{ASKED}.filter(what => what.includes('Sub'))")),
+        Ok(json!([]))
+    );
+    assert_eq!(page.eval(CARD_NAMES), Ok(json!(["Sub/A.yaml", "ok.yaml"])));
+}
+
+#[test]
+#[ignore = "needs Chrome and the network: just test-page"]
+fn a_stream_the_server_refuses_is_tried_again_in_the_mode_the_server_then_says() {
+    let page = Page::start_with(&["--lowercase-names"]);
+    fs::create_dir(page.base().join("Sub")).unwrap();
+    fs::write(page.base().join("Sub/A.yaml"), TWO_AGENTS).unwrap();
+    fs::write(page.base().join("ok.yaml"), SERVED_TEXT).unwrap();
+    // The page is told names are as written, as by the server that was there
+    // before this one: the card goes on following its capital, and this
+    // server refuses the stream that names it.
+    page.stand_between();
+    let cards = json!([
+        follower("capital", "Sub/A.yaml", TWO_AGENTS, "Direct"),
+        follower("ok", "ok.yaml", STORED_TEXT, "Direct"),
+    ]);
+    page.open_with_stored(&[
+        ("contracts", cards.to_string()),
+        ("name_mode", "as-written".to_string()),
+        (STORE_SAYS, json!({"names": "as-written"}).to_string()),
+    ]);
+    let refused = "/events?file=Sub%2FA.yaml&file=ok.yaml";
+    page.wait_for(
+        "the refused stream to be tried a second time",
+        &format!("{ASKED}.filter(what => what === {}).length >= 2", json!(refused)),
+    );
+    assert_eq!(
+        page.eval("JSON.parse(localStorage.getItem('contracts')).map(card => card.follow)"),
+        Ok(json!(["Direct", "Direct"]))
+    );
+    assert_eq!(
+        page.eval(&format!(
+            "{ASKED}.filter(what => what.startsWith('/events') && what !== {})",
+            json!(refused)
+        )),
+        Ok(json!([]))
+    );
+
+    // The server is heard as it is. No reload: the next retry asks the mode
+    // first, the card stops following and is kept,
+    page.eval(&format!("localStorage.removeItem({}) ?? null", json!(STORE_SAYS)))
+        .unwrap();
+    page.wait_for(
+        "the card of the capital to have stopped following, with its text",
+        &stopped_and_kept(0),
+    );
+    page.wait_for(
+        "the card's mark",
+        &format!("{}.querySelector('.not-a-server-name')", card_named("Sub/A.yaml")),
+    );
+    // and the stream of the other followed file opens.
+    page.wait_for("ok.yaml to be live, with the server's text", &ok_is_live());
+    assert_eq!(
+        page.eval(&format!("{ASKED}.filter(what => what.startsWith('/events')).at(-1)")),
+        Ok(json!("/events?file=ok.yaml"))
+    );
+    assert_eq!(page.eval(CARD_NAMES), Ok(json!(["Sub/A.yaml", "ok.yaml"])));
+}
+
+/// The names on the cards, in card order.
+const CARD_NAMES: &str = "[...document.querySelectorAll('[class*=contract-card] strong')]
+    .map(name => name.innerText.trim())
+    .filter(name => name.endsWith('.yaml'))";
+
+/// The card with this name on it.
+fn card_named(name: &str) -> String {
+    format!(
+        "[...document.querySelectorAll('[class*=contract-card]')]
+            .find(card => card.querySelector('strong')?.innerText.trim() === {})",
+        json!(name)
+    )
+}
+
+/// What `stand_between` does with the page's `/store` requests, as a key of
+/// localStorage: `fail` fails each, any other text is the answer given in the
+/// server's place, and with none the server answers.
+const STORE_SAYS: &str = "test:store";
+
+/// How many milliseconds `stand_between` holds back each fetch of a
+/// contract, as a key of localStorage.
+const CONTRACTS_WAIT: &str = "test:contracts-wait";
+
+/// What the page has asked of the server since it loaded, once
+/// `stand_between` is there: the path and query of each fetch, with its
+/// method before it unless that is GET, and the address of each stream opened.
+const ASKED: &str = "(window.asked ?? [])";
+
+/// Put before the page's own scripts by `stand_between`.
+const BETWEEN: &str = "(() => {
+    window.asked = [];
+    const fetched = window.fetch;
+    window.fetch = function (input, init) {
+        // Read, not copied: a copy would take the body of what is sent.
+        const asks = input instanceof Request;
+        const url = new URL(asks ? input.url : String(input), location.href);
+        const method = (init?.method ?? (asks ? input.method : 'GET')).toUpperCase();
+        const what = url.pathname + url.search;
+        window.asked.push(method === 'GET' ? what : method + ' ' + what);
+        if (url.pathname === '/store') {
+            const says = localStorage.getItem('test:store');
+            if (says === 'fail') {
+                return Promise.reject(new TypeError('Failed to fetch'));
+            }
+            if (says !== null) {
+                return Promise.resolve(new Response(says, {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                }));
+            }
+        }
+        const wait = Number(localStorage.getItem('test:contracts-wait') ?? 0);
+        if (wait > 0 && method === 'GET' && url.pathname.startsWith('/contracts/')) {
+            return new Promise(resolve => setTimeout(resolve, wait))
+                .then(() => fetched.call(window, input, init));
+        }
+        return fetched.call(window, input, init);
+    };
+    const Source = window.EventSource;
+    window.EventSource = function (url, init) {
+        window.asked.push(String(url));
+        return new Source(url, init);
+    };
+    window.EventSource.prototype = Source.prototype;
+})()";
+
 /// Pixels that count as none.
 const ROUNDING: f64 = 0.5;
 
@@ -230,10 +846,13 @@ fn wait(limit: Duration, mut is_so: impl FnMut() -> bool) -> bool {
 struct Server {
     process: Child,
     url: String,
+    /// The base directory: what is put here is what the server has.
+    base: PathBuf,
 }
 
 impl Server {
-    fn start(dir: &Path) -> Self {
+    /// Start the server in `dir`, with these flags after its own.
+    fn start(dir: &Path, flags: &[&str]) -> Self {
         let base = dir.join("contracts");
         fs::create_dir(&base).unwrap();
         let log = dir.join("server.log");
@@ -248,6 +867,7 @@ impl Server {
             .arg("--base-dir")
             .arg(&base)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+            .args(flags)
             .env("NO_COLOR", "1")
             .stdout(out.try_clone().unwrap())
             .stderr(out)
@@ -257,6 +877,7 @@ impl Server {
         let mut server = Server {
             process,
             url: format!("http://127.0.0.1:{port}"),
+            base,
         };
 
         let mut ended = None;
@@ -294,13 +915,18 @@ struct Page {
 /// `track_caller`: a failure names the line of the test, not of the helper.
 impl Page {
     fn start() -> Self {
+        Page::start_with(&[])
+    }
+
+    /// The page of a server started with these flags.
+    fn start_with(flags: &[&str]) -> Self {
         // One Chrome at a time. A test that fails poisons the lock, which
         // says nothing about the next one.
         static TURN: Mutex<()> = Mutex::new(());
         let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
 
         let dir = TempDir::new().unwrap();
-        let server = Server::start(dir.path());
+        let server = Server::start(dir.path(), flags);
         // Chrome leaves folders of its own in the temporary directory, which
         // on macOS it takes from the second of these.
         let temporary = dir.path().to_str().unwrap();
@@ -324,6 +950,28 @@ impl Page {
             dir,
             _turn: turn,
         }
+    }
+
+    /// The server's base directory.
+    fn base(&self) -> &Path {
+        &self.server.base
+    }
+
+    /// From here on, every document this tab opens has a script between the
+    /// page and the server, there before the page's own: it notes what the
+    /// page asks (`ASKED`), and answers as the keys `STORE_SAYS` and
+    /// `CONTRACTS_WAIT` of localStorage say, read at each request.
+    fn stand_between(&self) {
+        self.tab
+            .call_method(
+                headless_chrome::protocol::cdp::Page::AddScriptToEvaluateOnNewDocument {
+                    source: BETWEEN.to_string(),
+                    world_name: None,
+                    include_command_line_api: None,
+                    run_immediately: None,
+                },
+            )
+            .unwrap();
     }
 
     /// Load an address of the server, also when it is the one already open.
@@ -359,13 +1007,24 @@ impl Page {
     /// Open the page as someone does who left it with these cards stored.
     #[track_caller]
     fn open_with_cards(&self, cards: Value) {
+        self.open_with_stored(&[("contracts", cards.to_string())]);
+    }
+
+    /// Open the page as someone does whose browser has this stored: each key
+    /// of localStorage with its text.
+    #[track_caller]
+    fn open_with_stored(&self, stored: &[(&str, String)]) {
         // Stored from another address of the server: the page itself would
         // write its own cards over it.
         self.open("/contracts");
-        self.eval(&format!(
-            "localStorage.setItem('contracts', JSON.stringify({cards})) ?? null"
-        ))
-        .unwrap();
+        for (key, text) in stored {
+            self.eval(&format!(
+                "localStorage.setItem({}, {}) ?? null",
+                json!(key),
+                json!(text)
+            ))
+            .unwrap();
+        }
         self.open("/");
     }
 
@@ -382,6 +1041,22 @@ impl Page {
             .unwrap()
             .set_input_files(&[path.to_str().unwrap()])
             .unwrap();
+    }
+
+    /// Type a name into the edit modal's filename field, in place of the one
+    /// it has.
+    #[track_caller]
+    fn type_name(&self, name: &str) {
+        self.eval(&format!(
+            "(() => {{
+                const field = document.querySelector('.modal.show input[type=text]');
+                field.value = {};
+                field.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                return true;
+            }})()",
+            json!(name)
+        ))
+        .unwrap();
     }
 
     #[track_caller]

@@ -3,11 +3,18 @@
 //!
 //! A stored list that does not read in full is *held*: what was read is
 //! shown, and nothing is written over the stored text until the user says so
-//! (the strip, `components/held_strip.rs`). Only `load` and `save` touch the
+//! (the strip, `components/held_strip.rs`).
+//!
+//! The last name mode the server said is kept here too, under a key of its
+//! own, as the mode's name. It is no list and is never held: a text that
+//! names no mode is as good as none.
+//!
+//! Only `load`, `save`, `load_name_mode` and `save_name_mode` touch the
 //! browser.
 
 use gloo_storage::{LocalStorage, Storage};
 use leptos::prelude::*;
+use promise_tracker::contract_path::NameMode;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
@@ -115,6 +122,34 @@ pub fn save<T: Serialize>(held: HeldLists, list: StoredList, entries: &[T]) {
         },
     };
     web_sys::console::error_1(&format!("Failed to save {}: {}", list.key, failed).into());
+}
+
+/// The key the last name mode heard is kept under.
+const NAME_MODE_KEY: &str = "name_mode";
+
+/// The name mode the editor is in from what is stored: the last one the
+/// server said, kept as the mode's name. With nothing stored, or anything
+/// that names no mode, none was heard, and the editor is in lowercase mode
+/// until one is (`docs/design/contract-set.md`, "The name mode").
+fn name_mode_from(stored: Option<&str>) -> NameMode {
+    stored
+        .and_then(NameMode::parse)
+        .unwrap_or(NameMode::Lowercase)
+}
+
+/// The last name mode the server said, or lowercase if none was heard.
+pub fn load_name_mode() -> NameMode {
+    let stored = LocalStorage::raw()
+        .get_item(NAME_MODE_KEY)
+        .expect("get_item does not throw");
+    name_mode_from(stored.as_deref())
+}
+
+/// Keeps the name mode the server just said.
+pub fn save_name_mode(mode: NameMode) {
+    if let Err(e) = LocalStorage::raw().set_item(NAME_MODE_KEY, mode.as_str()) {
+        web_sys::console::error_1(&format!("Failed to save {}: {:?}", NAME_MODE_KEY, e).into());
+    }
 }
 
 /// Which lists did not read: `2 of 5 contracts could not be read.`
@@ -290,6 +325,20 @@ mod tests {
         assert!(discard_question(&[cards.clone()]).starts_with("2 of 5 contracts could not"));
         assert!(held_sentence(&[cards.clone()]).contains("this list are not saved"));
         assert!(held_sentence(&[cards, sims]).contains("these lists are not saved"));
+    }
+
+    #[test]
+    fn the_stored_mode_is_read_back_and_anything_else_is_none_heard() {
+        // What `save_name_mode` writes is the mode's name.
+        for mode in [NameMode::Lowercase, NameMode::AsWritten] {
+            assert_eq!(name_mode_from(Some(mode.as_str())), mode);
+        }
+        assert_eq!(name_mode_from(Some("as-written")), NameMode::AsWritten);
+        // None heard is lowercase.
+        assert_eq!(name_mode_from(None), NameMode::Lowercase);
+        for text in ["", "as written", "AS-WRITTEN", "\"as-written\"", "[]", "null"] {
+            assert_eq!(name_mode_from(Some(text)), NameMode::Lowercase, "{text:?}");
+        }
     }
 
     #[test]

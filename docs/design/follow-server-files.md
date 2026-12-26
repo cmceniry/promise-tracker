@@ -236,8 +236,47 @@ simulations and the scratch groups (`frontend/src/utils/stored.rs`).
   - Kept: sim toggles, drag reorder, Download, Delete (local only).
 - Unfollow (toggle again): card keeps last-synced content and `server_path`,
   becomes editable, normal differs check returns.
-- On page load, all followed cards refetch before the graph builds. The SSE
-  connection opens lazily only while ≥1 card/dir is followed.
+- On page load, all followed cards refetch before the graph builds, once
+  the server has said its name mode ("Names the server does not take"). The
+  SSE connection opens lazily only while ≥1 card/dir is followed.
+
+### Names the server does not take
+
+The follow query asks the name rule, and the server refuses the whole query
+for one path the rule refuses (above). So the editor asks the same rule, in
+the server's name mode, of everything it follows (#76; `contract-set.md`,
+"The name mode"):
+
+- The query holds only paths the rule accepts (`follow_set`). A file or a
+  directory followed under a name the rule refuses is left out, and the rest
+  still has its stream. Such a name can be in a browser from before the rule
+  was asked (a space), or from a server that took names as written (a
+  capital).
+- A card whose path the rule refuses does not follow. One that was following
+  stops, at load or when the mode is heard, and keeps its last text and its
+  `server_path`. It is then an ordinary card, so a `404` for its path does
+  not remove it. The card is marked `not a server name`, with the rule's
+  sentence as tooltip, and its follow button is disabled with the same
+  sentence. (The button goes by the server path: a card whose filename
+  alone is refused can follow where it came from.)
+- A followed directory whose path the rule refuses stays in `followed_dirs`.
+  It is not sent and not listed again. Its chip is grey and reads `not
+  followed`, with the rule's sentence as tooltip; the ✕ unfollows it as any
+  other.
+- Following a file or a directory at such a path is refused before anything
+  is fetched: `Could not follow PATH:` and the rule's sentence, in an alert.
+  A new file under a followed directory at such a path gets no card.
+- The editor asks the server its mode (`GET /store`) at load and before every
+  open of the stream, first or retry. It stores the mode, tells the set, and
+  only then fetches what is followed and opens the stream. If the mode heard
+  changes what is followed, the stream is opened for the new follow set.
+- An answer that fails or names no mode leaves the mode as it is, and
+  nothing followed is fetched on it: the mode the editor has may not be the
+  server's, and a `404` in it would remove a directory's card. At load there
+  is then no first fetch, and `ready` turns true at its timeout. Before an
+  open it is a connect that failed: no `EventSource` is made, and it is
+  tried again with the same backoff. The open that follows an answer
+  refetches everything, as every open does.
 
 ### Keep last good
 

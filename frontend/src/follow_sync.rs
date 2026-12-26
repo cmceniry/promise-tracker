@@ -13,10 +13,23 @@
 //! - On an error the stream is closed and reopened by us with backoff
 //!   (1 s doubling to 30 s), rather than left to the browser's own retry,
 //!   which gives up for good on a non-200 answer.
-//! - On page load every followed card is fetched straight away, without
-//!   waiting for the stream, and `ready` turns true once each has answered
-//!   (or after a short timeout). The graph does not build until then, so it
-//!   never draws the persisted copies only to redraw them a moment later.
+//! - On page load every followed card is fetched once the server has said
+//!   its name mode, without waiting for the stream, and `ready` turns true
+//!   once each has answered (or after a short timeout). The graph does not
+//!   build until then, so it never draws the persisted copies only to redraw
+//!   them a moment later.
+//! - The server is asked its name mode (`GET /store`) at load and before
+//!   every open of the stream, first or retry. The mode heard is kept in the
+//!   browser's storage and told to the set, and only then is anything
+//!   followed fetched: a card following a path the server no longer takes has
+//!   stopped following by then, so the `404` for its path does not remove
+//!   it.
+//! - Nothing followed is fetched, and no stream is opened, unless `/store`
+//!   answered just before. An answer that fails or names no mode leaves the
+//!   mode as it was, and is a connect that failed: it is tried again with the
+//!   stream's backoff, and the open that follows an answer fetches everything.
+//!   At load there is then no first fetch, and the graph draws the stored
+//!   copies when the timeout is up.
 //!
 //! - Followed directories (`followed_dirs`) and the global exclusion list
 //!   (`exclusions`) live here too, persisted by `App`. Every open also
@@ -28,6 +41,7 @@
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use promise_tracker::contract_path::NameMode;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -40,12 +54,14 @@ use crate::components::collect_contracts_under;
 use crate::contract_set::{Contract, ContractSet, Refused};
 use crate::follow::{
     add_exclusion, controlling_dir, dir_controls, dir_label, excluded_without_card,
-    exclusion_on_release, follow_mode_for, follow_set, followed_paths, is_under_dir,
-    needs_discard_confirm, normalize_dir, plan_dir_listing, plan_event, prune_exclusions_listed,
-    prune_exclusions_to_dirs, remove_exclusion, ChangeEvent, FetchStatus,
+    dir_refusal, exclusion_on_release, follow_mode_for, follow_set, followed_paths,
+    is_under_dir, needs_discard_confirm, normalize_dir, plan_dir_listing, plan_event,
+    prune_exclusions_listed, prune_exclusions_to_dirs, remove_exclusion, ChangeEvent,
+    FetchStatus,
 };
 use crate::models::{generate_id, FollowState};
-use crate::utils::fetch_server_contract;
+use crate::utils::stored::save_name_mode;
+use crate::utils::{fetch_name_mode, fetch_server_contract};
 
 /// How long the first graph build waits on followed cards at most.
 const READY_TIMEOUT_MS: u32 = 4_000;
@@ -107,18 +123,24 @@ impl FollowSync {
             land(set_contracts, |c| c.release_uncovered(&dirs) > 0);
         }
 
-        // Initial fetch of everything followed, before the graph builds.
-        let startup = followed_paths(contracts.get_untracked().cards());
-        if startup.is_empty() {
+        // Initial fetch of everything followed, before the graph builds. It
+        // waits for the server's name mode: a card that stops following for
+        // the mode is not fetched. The paths fetched are here once the mode
+        // is heard. If it is not, nothing is fetched here: the mode stored
+        // may not be the server's, and a `404` for a path the server does not
+        // take would remove a card. The stream asks again, and its open
+        // fetches everything.
+        let startup: RwSignal<Option<Vec<String>>> = RwSignal::new(None);
+        if followed_paths(contracts.get_untracked().cards()).is_empty() {
             sync.ready.set(true);
         } else {
-            for path in &startup {
-                sync.refetch(path.clone());
-            }
             Effect::new(move |_| {
                 if sync.ready.get_untracked() {
                     return;
                 }
+                let Some(startup) = startup.get() else {
+                    return;
+                };
                 let statuses = sync.statuses.get();
                 let answered = startup.iter().all(|p| {
                     statuses
@@ -130,11 +152,25 @@ impl FollowSync {
                     sync.ready.set(true);
                 }
             });
+            // From the start, so that a slow answer about the mode, or none,
+            // holds the graph back no longer than a slow fetch does.
             Timeout::new(READY_TIMEOUT_MS, move || sync.ready.set(true)).forget();
         }
+        spawn_local(async move {
+            if !sync.hear_name_mode().await {
+                return;
+            }
+            let paths = followed_paths(contracts.get_untracked().cards());
+            for path in &paths {
+                sync.refetch(path.clone());
+            }
+            startup.set(Some(paths));
+        });
 
         // The stream follows the follow set.
-        let set = Memo::new(move |_| follow_set(contracts.get().cards(), &followed_dirs.get()));
+        let set = Memo::new(move |_| {
+            contracts.with(|c| follow_set(c.cards(), &followed_dirs.get(), c.name_mode()))
+        });
         let conn: Rc<RefCell<Conn>> = Rc::new(RefCell::new(Conn::default()));
         Effect::new(move |_| {
             let url = set.get().events_url();
@@ -152,6 +188,47 @@ impl FollowSync {
         });
 
         sync
+    }
+
+    /// Ask the server its name mode. One that is heard is kept in the
+    /// browser's storage and told to the set, where a card following a path
+    /// the mode refuses stops following: true. An answer that fails, or names
+    /// no mode, leaves the mode as it is: false, and the console has why.
+    /// Nothing followed is fetched for landing on that.
+    async fn hear_name_mode(self) -> bool {
+        match fetch_name_mode().await {
+            Ok(mode) => {
+                save_name_mode(mode);
+                land(self.set_contracts, |c| c.set_name_mode(mode));
+                true
+            }
+            Err(e) => {
+                web_sys::console::warn_1(
+                    &format!("The server's name mode was not heard: {}", e).into(),
+                );
+                false
+            }
+        }
+    }
+
+    /// The address of the stream for what is followed now, if anything is.
+    fn events_url(self) -> Option<String> {
+        let dirs = self.followed_dirs.get_untracked();
+        self.contracts
+            .with_untracked(|c| follow_set(c.cards(), &dirs, c.name_mode()))
+            .events_url()
+    }
+
+    /// The set's name mode.
+    fn name_mode(self) -> NameMode {
+        self.contracts.with_untracked(|c| c.name_mode())
+    }
+
+    /// Why the name rule refuses to follow this path, in the set's name mode.
+    fn refuses_to_follow(self, path: &str) -> Option<Refused> {
+        self.contracts
+            .with_untracked(|c| c.asks_rule(path))
+            .err()
     }
 
     /// Number a new fetch of `path`; only the newest number may land.
@@ -237,9 +314,14 @@ impl FollowSync {
     /// Re-list every followed directory (on every stream open): add cards for
     /// files that appeared while the stream was down, and prune exclusions
     /// whose files are gone. Cards are not adopted here; that only happens
-    /// when the user follows a directory.
+    /// when the user follows a directory. A directory the name rule refuses is
+    /// not listed: the server does not serve it, and its chip says why.
     fn relist_dirs(self) {
+        let mode = self.name_mode();
         for dir in self.followed_dirs.get_untracked() {
+            if dir_refusal(&dir, mode).is_some() {
+                continue;
+            }
             spawn_local(async move {
                 let (listing, errors) = collect_contracts_under(&dir).await;
                 if !errors.is_empty() {
@@ -267,9 +349,15 @@ impl FollowSync {
     /// Fetch each path and append a `ViaDir` card for it, in order, if it is
     /// still dir-controlled and no card answers to it once its text is in
     /// hand (so overlapping directories and racing events never duplicate).
+    ///
+    /// A path the name rule refuses is not fetched, and gets no card.
     async fn create_cards(self, paths: Vec<String>) {
         let mut fetched = Vec::new();
         for path in paths {
+            if let Some(refused) = self.refuses_to_follow(&path) {
+                report_refused(&path, &refused);
+                continue;
+            }
             match self.fetch_latest(&path).await {
                 Ok(Some(text)) => fetched.push((path, text)),
                 Ok(None) => {}
@@ -436,6 +524,10 @@ impl FollowSync {
     /// Follow from a server browser file row: follow the card that answers to
     /// the path if there is one, else load it as a new followed card.
     pub fn follow_file(self, path: String) {
+        if let Some(refused) = self.refuses_to_follow(&path) {
+            alert(&format!("Could not follow {}: {}", path, refused));
+            return;
+        }
         let existing = self
             .contracts
             .with_untracked(|c| c.answers_to(&path).cloned());
@@ -484,12 +576,17 @@ impl FollowSync {
     /// Follow a server directory: a `ViaDir` card for every contract under it,
     /// adopting the unfollowed card that answers to a path (with the discard
     /// confirm; Cancel leaves the card as it is and excludes it, so it is not
-    /// adopted behind the user's back later).
+    /// adopted behind the user's back later). A directory whose path the name
+    /// rule refuses is not followed, and the alert says the rule's sentence.
     pub fn follow_dir(self, dir: String) {
         let dir = normalize_dir(&dir);
         if self.followed_dirs.get_untracked().contains(&dir)
             || self.busy_dirs.get_untracked().contains(&dir)
         {
+            return;
+        }
+        if let Some(sentence) = dir_refusal(&dir, self.name_mode()) {
+            alert(&format!("Could not follow {}: {}", dir_label(&dir), sentence));
             return;
         }
         self.busy_dirs.update(|b| {
@@ -614,8 +711,14 @@ impl FollowSync {
 
     /// The card starts following `path`, which it answers to: the text is
     /// fetched, the user is asked if it differs, and the set does the rest.
+    /// A path the name rule refuses is not fetched: the alert says the rule's
+    /// sentence.
     async fn begin(self, contract_id: String, path: String) {
         let window = web_sys::window().expect("no global window exists");
+        if let Some(refused) = self.refuses_to_follow(&path) {
+            let _ = window.alert_with_message(&format!("Could not follow {}: {}", path, refused));
+            return;
+        }
         let text = match self.fetch_latest(&path).await {
             Ok(Some(text)) => text,
             Ok(None) => {
@@ -709,6 +812,12 @@ fn report_refused(path: &str, refused: &Refused) {
     web_sys::console::error_1(&format!("No card was made for {}: {}", path, refused).into());
 }
 
+/// Say something in an alert.
+fn alert(message: &str) {
+    let window = web_sys::window().expect("no global window exists");
+    let _ = window.alert_with_message(message);
+}
+
 /// The live stream and its handlers; dropping it closes the stream.
 struct Stream {
     source: EventSource,
@@ -733,14 +842,45 @@ struct Conn {
     backoff_ms: u32,
 }
 
+/// Open the stream of the follow set `conn` has, first or again: the server
+/// is asked its name mode, and then the stream is opened. With no answer
+/// about the mode no stream is opened: that is a connect that failed, and is
+/// tried again like one.
 fn open_stream(conn: Rc<RefCell<Conn>>, sync: FollowSync) {
-    let (generation, url) = {
+    let generation = {
+        let c = conn.borrow();
+        if c.url.is_none() {
+            return;
+        }
+        c.generation
+    };
+    spawn_local(async move {
+        // The server may have come back in another name mode. Heard here, a
+        // card following a path it no longer takes stops before the fetches
+        // of this open could remove it. Not heard, the mode the set has may
+        // not be the server's, so nothing is opened or fetched.
+        if !sync.hear_name_mode().await {
+            schedule_retry(conn, sync, generation);
+            return;
+        }
+        connect(conn, sync, generation);
+    });
+}
+
+/// Open the stream, unless the follow set moved on while the mode was asked.
+fn connect(conn: Rc<RefCell<Conn>>, sync: FollowSync, generation: u64) {
+    let url = {
         let c = conn.borrow();
         match c.url.clone() {
-            Some(url) => (c.generation, url),
-            None => return,
+            Some(url) if c.generation == generation => url,
+            _ => return,
         }
     };
+    // The mode just heard may have changed what is followed. The stream of
+    // the new follow set is the effect's to open: it runs for the change.
+    if sync.events_url().as_ref() != Some(&url) {
+        return;
+    }
 
     let source = match EventSource::new(&url) {
         Ok(source) => source,

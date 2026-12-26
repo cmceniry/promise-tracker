@@ -1,4 +1,5 @@
 use gloo_net::http::Request;
+use promise_tracker::contract_path::NameMode;
 
 /// Get the API base URL
 fn get_api_base_url() -> String {
@@ -94,6 +95,42 @@ pub async fn push_contract_to_server(contract_path: &str, content: &str) -> Resu
     }
 }
 
+/// Ask the server which name mode it is in (`GET /store`). An answer that
+/// names neither mode is an error: no mode was heard.
+pub async fn fetch_name_mode() -> Result<NameMode, String> {
+    let url = format!("{}/store", get_api_base_url());
+    match Request::get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+    {
+        Ok(response) if response.ok() => match response.text().await {
+            Ok(body) => name_mode_in(&body),
+            Err(e) => Err(format!("Failed to read response: {}", e)),
+        },
+        Ok(response) => Err(format!(
+            "Failed to ask the name mode: {} {}",
+            response.status(),
+            response.status_text()
+        )),
+        Err(e) => Err(format!("Network error: {}", e)),
+    }
+}
+
+/// The name mode an answer of `GET /store` names: `{"names":"lowercase"}` or
+/// `{"names":"as-written"}`. The object may say more. Anything else is no
+/// mode, and the error says what came.
+fn name_mode_in(body: &str) -> Result<NameMode, String> {
+    let names = match serde_json::from_str(body) {
+        Ok(serde_json::Value::Object(object)) => match object.get("names") {
+            Some(serde_json::Value::String(names)) => NameMode::parse(names),
+            _ => None,
+        },
+        _ => None,
+    };
+    names.ok_or_else(|| format!("The server's answer names no name mode: {}", body.trim()))
+}
+
 /// What a failed push says: the server's `error` from a JSON body, else the
 /// body's text, else the status line.
 fn failed_push_text(status: u16, status_text: &str, body: &str) -> String {
@@ -112,6 +149,40 @@ fn failed_push_text(status: u16, status_text: &str, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_store_answer_names_one_of_the_two_modes_and_anything_else_is_none() {
+        assert_eq!(
+            name_mode_in(r#"{"names":"lowercase"}"#),
+            Ok(NameMode::Lowercase)
+        );
+        assert_eq!(
+            name_mode_in(r#"{"names":"as-written"}"#),
+            Ok(NameMode::AsWritten)
+        );
+        // The object leaves room for more about the store.
+        assert_eq!(
+            name_mode_in("{\"links\": false, \"names\": \"as-written\"}\n"),
+            Ok(NameMode::AsWritten)
+        );
+        for body in [
+            "",
+            "lowercase",
+            r#""lowercase""#,
+            r#"{"names":"Lowercase"}"#,
+            r#"{"names":"uppercase"}"#,
+            r#"{"names":true}"#,
+            r#"{"name":"lowercase"}"#,
+            r#"["lowercase"]"#,
+            "<!DOCTYPE html><html></html>",
+        ] {
+            assert_eq!(
+                name_mode_in(body),
+                Err(format!("The server's answer names no name mode: {}", body)),
+                "{body:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_json_body_gives_its_error() {

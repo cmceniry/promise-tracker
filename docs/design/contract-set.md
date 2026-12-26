@@ -1,7 +1,7 @@
 # The loaded contract set
 
-**Status**: Built, but for the name mode, which waits for #76. #58 decided
-it; #59 and #61 to #64 built it
+**Status**: Built. #58 decided it; #59 and #61 to #64 built it, and #76 the
+name mode
 **Date**: 2026-12-25
 
 ## Goal
@@ -95,9 +95,13 @@ Both hold everywhere.
   stored. (The modal checked the trimmed name and stored the untrimmed one.)
 - **Names are compared as written.** Case is the name mode's business
   (below), not this rule's.
-- **The form of a filename is the name rule's** (`contract-store.md`, done
-  for the editor in #76). The set asks it and does not own it. Until #76 the
-  rule is `validate_filename`.
+- **The form of a filename is the name rule's** (`contract-store.md`, "The
+  name rule"). The set asks it, in the server's name mode (below), and does
+  not own it. Neither does `validate_filename` (`utils/validation.rs`): it
+  is `ContractPath::parse` of the trimmed name, and its sentence is the
+  reason's. So a name the server would serve can be saved in the editor, and
+  a name the editor accepts can be pushed. Since #76 nothing but the set
+  calls it.
 - **An empty filename takes nothing and is never taken.** A save with an
   empty name gets a random one (`save_edit`), so a stored card that has none
   gets a name the next time it is saved.
@@ -108,7 +112,11 @@ no longer compares `server_path` itself.
 
 A random name is tried until one is free. If none is after the tries, the
 set takes the first free of `name-2.yaml`, `name-3.yaml` and so on, as it
-does at load (below). It asks no clock.
+does at load (below). It asks no clock. A random name is one the rule
+accepts in both modes, and a number added to a name the rule accepts leaves
+it accepted; a test holds both. A number added to a name the rule refuses
+does not mend it: two stored cards named `Sub/A.yaml` load as `Sub/A.yaml`
+and `Sub/A-2.yaml`, each marked in lowercase mode (below).
 
 ## A name already taken
 
@@ -156,26 +164,103 @@ check saves a fetch; nothing rests on it (#63).
 ## The name mode
 
 Decided with the store (#71, `contract-store.md`), and built by #80 for the
-server and #76 for the editor. Until they land the set has no mode.
-Whichever of #61 and #76 lands second adds what follows.
+server and #76 for the editor.
 
 - The server is in one of two name modes, lowercase or as written, and says
-  which. The editor keeps the last mode it heard in the browser's storage,
-  and is in lowercase mode until it has heard one. The set is told the mode;
-  it does not ask for it.
-- In lowercase mode a new name, or a rename, with a capital is refused, in
-  the words the server uses (`contract-store.md`, "Which reason, and its
-  sentence"). The mode is shown where a name is typed.
-- A card that already has a capital in its filename or server path, with the
-  mode lowercase, is kept and marked. It is never renamed for this, and
-  never dropped.
+  which (`GET /store`). The editor keeps the last mode it heard in the
+  browser's storage, under the key `name_mode` and as the mode's name, and
+  is in lowercase mode until it has heard one. Anything else stored there is
+  none heard.
+- **The set holds the mode. It is told, and never asks**: `load` takes the
+  stored mode, `set_name_mode` a mode just heard, and `name_mode` reads it.
+  Every question of the rule is asked in it.
+- **A new name, or a rename, that the rule refuses is refused**, in the
+  words the server uses (`contract-store.md`, "Which reason, and its
+  sentence"): a capital in lowercase mode, and in either mode any other
+  reason the rule has, a space say.
+- **The mode is shown where a name is typed**: one line under the filename
+  field of the edit modal, while it can be edited, and in the upload dialog.
+  `This server takes lowercase names.` or `This server takes names as
+  written.`
+- **A card that already has a name the rule refuses is kept and marked.**
+  The name is its filename or its server path. It is never renamed for this,
+  and never dropped.
+  - The mark is a warning badge on the card, `not a server name`, with the
+    rule's sentence as its tooltip (`refused_name`: the sentence for the
+    filename, else for the server path). A card with no name has no mark.
   - Its text can be edited and saved under the name it has, and it counts in
-    the graph.
-  - A push, a follow, and a rename to another name with a capital are
-    refused. The set is what refuses, so a push asks the set where it goes
-    before it is sent.
-  - If it was following, it stops following and keeps its last text. It is
-    then no directory's card, so a `404` for its path does not remove it.
+    the graph. A save asks one question of a name, `check_name`: no name is
+    fine, the filename the card has is fine whatever the rule says, and any
+    other name is asked the rule and then who answers to it. The modal asks
+    the same as the name is typed, so a taken name shows under the field
+    too, and an emptied field shows no error.
+- **A push or a follow is refused by where it goes**, not by the card's
+  other name. A push asks the set where it goes before it is sent
+  (`push_path`): from the card, to the server path, else to the filename;
+  from the modal, to the name just saved. The set refuses when the rule
+  refuses that path. So a marked card renamed in the modal to a name the
+  rule accepts can be pushed from there, and then has no refused name left.
+  A follow asks the rule of the path first (`asks_rule`), and the alert says
+  the sentence.
+- **The card's buttons go by where they go too.** The mark shows for either
+  refused name; the buttons ask the set about the path they would use.
+  - When `push_path` from the card refuses, the card is not compared with
+    the server, which serves no such path. So it has no "differs" badge and
+    no push button. Otherwise it is compared and pushed as any card.
+  - The follow button is disabled, with the rule's sentence as its tooltip,
+    when the card is not following and `asks_rule` refuses its server path.
+    It never keeps a card from stopping.
+  - So a card named `A.yaml` that came from `a.yaml`, in lowercase mode, is
+    marked for its filename, and its buttons work: it is compared with
+    `a.yaml`, pushed to it, and can follow it. A card named `a.yaml` that
+    came from `Sub/A.yaml` is marked too; from the card it is not compared,
+    pushed or followed, and from the modal it is pushed to `a.yaml`.
+  - A compare that is still out when the card changes says nothing: each
+    run of the compare is numbered, and only the newest writes its answer.
+  The set refuses all the same, whoever asks.
+- **A following card's path is one the rule accepts.** The set holds this
+  at `load`, at `set_name_mode`, and in `start_following`, `add_followed`
+  and `add_from_server`: a card whose path is refused stops following, or
+  comes in not following. It keeps its text and its server path. It is then
+  no directory's card, so a `404` for its path does not remove it. Loading
+  does not report it in the strip. The card's mark says it while the name is
+  refused; a follower stopped for having no path, or one whose name the mode
+  heard next accepts ("One consequence", below), has no mark and no line.
+- **A followed directory whose path the rule refuses** stays in the list
+  and is not sent to the server or listed again. Its chip is grey, reads
+  `not followed`, and has the rule's sentence as its tooltip. Following such
+  a directory is refused with the sentence. The follow set holds only paths
+  the rule accepts (`follow.rs`, `follow_set`), since the server refuses the
+  whole query for one that it refuses (`follow-server-files.md`).
+- **When the mode is asked.** At load, and before every open of the event
+  stream, first or retry (`follow_sync.rs`). The editor stores the mode it
+  hears, tells the set, and only then fetches what is followed. So a card
+  that followed a path the server no longer takes has stopped following
+  before the fetch that would answer `404`. The mode is asked at no other
+  time: with nothing followed, a mode that changes under an open page is
+  noticed at the next load.
+- **Nothing followed is fetched, and no stream is opened, unless `/store`
+  answered just before.** An answer that fails, or names no mode, leaves the
+  mode as it is, and the mode the set has may then not be the server's: a
+  fetch in it could bring the `404` that removes a directory's card. So at
+  load there is no first fetch then, and before an open it is a connect
+  that failed: no stream, and another try with the stream's backoff. The
+  open that follows an answer fetches everything followed, as every open
+  does. The graph waits no longer than before, since its timeout runs from
+  the start: with no answer it draws the stored copies. A follow the user
+  starts fetches without asking again; a `404` there is an alert, and
+  removes nothing.
+- **Telling the set a mode says whether it is a new one.** `set_name_mode`
+  gives true when the mode changed, and the views are notified then: what
+  the set says of a name has changed, also where no card did. A mode the
+  set has changes nothing and notifies nobody, so hearing it before every
+  connect comes to rest.
+
+One consequence. A browser that has never heard a mode is in lowercase
+mode. On its first load against a server that takes names as written, a
+stored card following a name with a capital stops following before the
+answer comes, and has to be followed again. It keeps its text. The other
+way round would lose the text, so it is left so.
 
 ## The other rules
 
@@ -207,11 +292,13 @@ nothing to do is an ordinary answer there, not a refusal.
 | Operation | Does | Refuses |
 |---|---|---|
 | `add_blank(id, random, sims)` | a card with no text under a free random name, in every simulation | the id is taken |
-| `add_upload(id, name, text, sims)` | a card of that name and text, in every simulation | the name's form; the name is taken; the id is taken |
+| `add_upload(id, name, text, sims)` | a card of that name, trimmed, and text, in every simulation | the name's form, by the rule; the name is taken; the id is taken |
 | `add_from_graph(id, random, text, sim)` | a card under a free random name, in that one simulation | the id is taken |
-| `add_from_server(id, path, text, sims, follow)` | a card named `path` that came from `path`, in every simulation. `follow` is what following says it comes in as: `ViaDir` when a followed directory contains the path, else `Off` | the name is taken; the id is taken |
-| `save_edit(edit, random)` | `edit` is the id, the name and the text the modal returns. Sets the card's filename and text. An empty name becomes a free random one. Gives back the name saved under | the card is gone; it is followed; the name's form; the name is taken by another card |
-| `record_push(id, path)` | the card's server path, and nothing else | the card is gone; it is followed and `path` is not what it follows; another card answers to `path` |
+| `add_from_server(id, path, text, sims, follow)` | a card named `path` that came from `path`, in every simulation. `follow` is what following says it comes in as: `ViaDir` when a followed directory contains the path, else `Off`. At a path the rule refuses it comes in `Off` | the name is taken; the id is taken |
+| `save_edit(edit, random)` | `edit` is the id, the name and the text the modal returns. Sets the card's filename and text. An empty name becomes a free random one. Gives back the name saved under | the card is gone; it is followed; what `check_name` refuses: the form of a name that is not the card's own filename, and a name taken by another card |
+| `check_name(id, name)` | nothing: what a save would say of the name | the card is gone; the name's form, unless it is the card's own filename; the name is taken by another card |
+| `push_path(id, from)` | nothing: gives where a push of the card goes, from the card (`PushFrom::Card`) or from the modal (`PushFrom::Modal`) | the card is gone; the rule refuses the path |
+| `record_push(id, path)` | the card's server path, and nothing else | the card is gone; it is followed and `path` is not what it follows; the rule refuses `path`; another card answers to `path` |
 | `delete(id)` | removes the card | the card is gone |
 | `toggle_simulation(id, sim, sims)` | the card joins or leaves `sim` | the card is gone; `sim` is not in `sims` |
 | `drop_simulation(sim)` | takes a removed simulation out of every card | nothing |
@@ -224,23 +311,28 @@ The set takes any text and reads its error.
 
 | Operation | Does |
 |---|---|
-| `add_followed(id, path, text, sims, state)` | a card following `path` with the server's text, in every simulation. If a card answers to `path`, none is made |
-| `start_following(id, path, text, state)` | the card follows `path`: filename and server path become `path`, and the server's text lands. Nothing if the card is already following, or does not answer to `path` |
+| `add_followed(id, path, text, sims, state)` | a card following `path` with the server's text, in every simulation. If a card answers to `path`, none is made. At a path the rule refuses the card comes in with the text, not following |
+| `start_following(id, path, text, state)` | the card follows `path`: filename and server path become `path`, and the server's text lands. Nothing if the card is already following, does not answer to `path`, or the rule refuses `path` |
 | `stop_following(id)` | the card is an ordinary card again, with its text and server path |
 | `land_server_text(path, text)` | lands a refetched text on the card following `path`, keeping the last good one if it does not read |
 | `remove_vanished(path)` | drops the `ViaDir` card of a path the server no longer has |
 | `release_uncovered(dirs)` | `ViaDir` cards no followed directory contains become ordinary cards |
+| `set_name_mode(mode)` | the set is in `mode`. A card following a path the rule refuses in it stops following, with its text and server path. Says whether the mode is a new one |
 
 `add_followed` refuses an id the set has, like every operation that adds a
 card. Nobody asked, so following writes that refusal to the console.
 
 **Loading and reading**
 
-- `ContractSet::load(stored, new_id)` reads every stored card again
+- `ContractSet::load(stored, new_id, mode)` reads every stored card again
   (`recheck_stored`), puts right a list that breaks a rule, and gives back
-  what it changed (below).
+  what it changed (below). The set starts in `mode`, and a card following a
+  path the rule refuses in it stops following.
 - `cards()` is the list in order, `answers_to(name)` the card of a name, and
   `names()` every name a card answers to.
+- `name_mode()` is the mode the set was last told, `asks_rule(path)` what
+  the rule says of a path in it, and `refused_name(card)` why a card is
+  marked.
 
 **The twenty writes, and the operation each becomes**
 
@@ -279,7 +371,7 @@ the list, they share one. Each write still has its own test (#59).
 | the name is a card's filename | `A contract with filename "b.yaml" already exists.` |
 | the name is another card's server path | `"b.yaml" is the server file the contract "a.yaml" came from.` |
 | the card is followed | `"x.yaml" is following the server. Turn following off on the card to edit it.` |
-| the name's form | the name rule's own sentence, unchanged |
+| the name's form, or that of a path a push or a follow goes to | the name rule's own sentence, unchanged: the one the server gives |
 | no such simulation | `There is no simulation "F".` |
 | the id is in the set | `A contract with id "…" already exists.` |
 | the card is gone | `That contract is no longer loaded.` |
@@ -290,7 +382,9 @@ sentence.
 Where each is shown: the upload dialog in its alert, which keeps the second
 sentence it has ("Please rename the file or remove the existing contract.");
 the modal under its filename field; the server browser on its error line; a
-push where it reports a failed push. The rest are alerts.
+push where it reports a failed push (the modal on its error line, the card in
+its `Push failed:` alert). The rest are alerts; a refused follow says `Could
+not follow PATH:` before the sentence.
 
 ## A stored list that already breaks a rule
 
@@ -330,12 +424,6 @@ next load finds nothing to change. While the stored cards are held
 
 Dropped: *an alert*.
 
-**Known gap until #76.** `b-2.yaml` has a `-`, which `validate_filename`
-refuses today. A card renamed at load cannot be saved from the modal until
-it is renamed again, the same gap a card loaded from the server as
-`controller-manager.yaml` has now. #76 closes both. #61 does not wait for
-it.
-
 ## A write that lands after a wait
 
 Four writes look at the list, wait, and then write: an upload, a card loaded
@@ -348,6 +436,9 @@ the caller does not repeat it (#63).
 - After a push only the server path is written. The filename and the text
   are whatever the card has then: the modal calls `save_edit`, pushes, then
   calls `record_push`, as a push from the card does.
+- A push asks the set where it goes before it is sent (`push_path`), and
+  `record_push` asks the rule of that path again when it lands: the mode may
+  have been told while the push waited.
 - The simulations a new card joins are those there are at the write.
 
 ## The parts
@@ -359,12 +450,13 @@ the caller does not repeat it (#63).
 | #62 | the modal returns an edit (the id, the name, the text, and after a push the path) and builds no `Contract`. `save_edit` picks the name for an empty one |
 | #63 | the check at the write for the four writes above |
 | #64 | the list and `Contract`'s fields close; `Contract::new` and `with_default_sims` go; `follow-server-files.md` and AGENTS.md describe the set |
+| #76 | the name mode: the set is told it and asks the rule in it; `check_name`, `push_path`, `set_name_mode`; the mark, and the mode shown where a name is typed |
 
 **What #61 left.** Two things it was not the part for:
 
-- *The name mode.* #76 and #80 were open when #61 landed, so the set has no
-  mode: it refuses nothing for a capital, and marks no card. This still waits
-  for #76, which adds it ("The name mode", above).
+- *The name mode.* #76 and #80 were open when #61 landed, so the set had no
+  mode: it refused nothing for a capital, and marked no card. #76 added it
+  ("The name mode", above).
 - *Nobody is notified of a refused operation.* This holds since #64: `ask`
   (`cards_signal.rs`) notifies only when the operation was not refused.
   `land` runs one of following's and notifies only when it says it changed

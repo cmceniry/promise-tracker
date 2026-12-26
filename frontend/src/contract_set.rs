@@ -15,6 +15,10 @@
 //! - an id is used once, and so is a name: a name is taken if it is any
 //!   card's filename or server path ([`ContractSet::answers_to`]), and a card's
 //!   own names are not taken against it;
+//! - the form of a name is the name rule's, asked in the name mode the set
+//!   was told ([`ContractSet::set_name_mode`]): a new name the rule refuses is
+//!   refused, a card that has one keeps it, and nothing is pushed to or
+//!   followed at a path the rule refuses;
 //! - a card's error follows its text;
 //! - a followed card is not edited;
 //! - a new card joins every simulation, or the one the graph names.
@@ -25,6 +29,8 @@
 
 use std::collections::HashSet;
 use std::fmt;
+
+use promise_tracker::contract_path::NameMode;
 
 use crate::follow::{
     self, apply_server_text, begin_follow, end_follow, followed_card, Applied, ApplyMode,
@@ -60,7 +66,7 @@ pub enum Refused {
     ServerPathTaken { name: String, card: String },
     /// The card, of this filename, is following the server.
     Followed { card: String },
-    /// The name's form: the name rule's own sentence.
+    /// The name's form, or that of a path: the name rule's own sentence.
     NameForm(String),
     /// There is no simulation of this name.
     NoSuchSimulation { sim: String },
@@ -150,15 +156,6 @@ fn name_free(list: &[Contract], name: &str, own: Option<&str>) -> Result<(), Ref
             name: name.to_string(),
             card: card.filename.clone(),
         }),
-    }
-}
-
-/// Refuses a name the name rule refuses, in the rule's own sentence. The rule
-/// is `validate_filename` until the name mode comes (#76).
-fn name_form(name: &str) -> Result<(), Refused> {
-    match validate_filename(name) {
-        Some(sentence) => Err(Refused::NameForm(sentence)),
-        None => Ok(()),
     }
 }
 
@@ -254,6 +251,15 @@ pub struct Edit {
     pub text: String,
 }
 
+/// Where a push is asked from, which says where it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushFrom {
+    /// The card's button: to where the card came from, else to its filename.
+    Card,
+    /// The edit modal, after its save: to the card's filename.
+    Modal,
+}
+
 // ---------------------------------------------------------------------------
 // Loading
 // ---------------------------------------------------------------------------
@@ -306,12 +312,18 @@ impl fmt::Display for Repair {
 // The set
 // ---------------------------------------------------------------------------
 
-/// The loaded contracts, in card order. The list is private: it is read
-/// through [`cards`](ContractSet::cards), and changed by the operations below
-/// and nothing else.
+/// The loaded contracts, in card order, and the name mode they are held in.
+/// The list is private: it is read through [`cards`](ContractSet::cards), and
+/// changed by the operations below and nothing else.
+///
+/// The mode is the server's, as the set was last told it
+/// ([`load`](ContractSet::load), [`set_name_mode`](ContractSet::set_name_mode));
+/// the set never asks for it. A card that follows has a path the name rule
+/// accepts in that mode, always.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContractSet {
     cards: Vec<Contract>,
+    mode: NameMode,
 }
 
 impl ContractSet {
@@ -332,9 +344,16 @@ impl ContractSet {
     ///   stops following. When that path is the name the card is renamed from,
     ///   the rename's line says it all; otherwise each change has its line;
     /// - the later card of one id gets a new one, from `new_id`.
+    ///
+    /// `mode` is the name mode the set starts in. A card with a name the rule
+    /// refuses in it is kept as it is, under that name. One that was following
+    /// a path the rule refuses stops following, and keeps its text and its
+    /// server path; that is not reported here, the card says it
+    /// ([`refused_name`](ContractSet::refused_name)).
     pub fn load(
         stored: Vec<Contract>,
         new_id: &mut impl FnMut() -> String,
+        mode: NameMode,
     ) -> (ContractSet, Vec<Repair>) {
         let mut list = stored;
         follow::recheck_stored(&mut list);
@@ -400,7 +419,95 @@ impl ContractSet {
                 });
             }
         }
-        (ContractSet { cards: list }, repairs)
+        let mut set = ContractSet { cards: list, mode };
+        set.stop_following_refused_paths();
+        (set, repairs)
+    }
+
+    // The name mode
+
+    /// The name mode the set was last told.
+    pub fn name_mode(&self) -> NameMode {
+        self.mode
+    }
+
+    /// Tell the set the server's name mode. A card following a path the rule
+    /// refuses in it stops following, and keeps its text and its server path;
+    /// no card is renamed or dropped. True if the mode is another than the set
+    /// had: only then can a card have changed, or what the set says of a name.
+    pub fn set_name_mode(&mut self, mode: NameMode) -> bool {
+        if self.mode == mode {
+            return false;
+        }
+        self.mode = mode;
+        self.stop_following_refused_paths();
+        true
+    }
+
+    /// Holds the rule that a following card's path is one the name rule
+    /// accepts, after the cards or the mode came from outside.
+    fn stop_following_refused_paths(&mut self) {
+        let mode = self.mode;
+        for card in &mut self.cards {
+            let path = card.server_path.as_deref().unwrap_or("");
+            if card.follow != FollowState::Off && validate_filename(path, mode).is_some() {
+                end_follow(card);
+            }
+        }
+    }
+
+    /// Asks the name rule of a name or a path, in the set's mode: refused in
+    /// the rule's own sentence, which is the one the server gives. Following
+    /// asks this of a path before it fetches it.
+    pub fn asks_rule(&self, path: &str) -> Result<(), Refused> {
+        match validate_filename(path, self.mode) {
+            Some(sentence) => Err(Refused::NameForm(sentence)),
+            None => Ok(()),
+        }
+    }
+
+    /// Why the card is marked as having no server name: the rule's sentence
+    /// for its filename, else for where it came from. None for a card whose
+    /// names the rule accepts, and no name is not asked. Such a card is kept,
+    /// saved under the name it has and drawn; it is not pushed to that name or
+    /// followed at it.
+    pub fn refused_name(&self, card: &Contract) -> Option<String> {
+        [Some(card.filename.as_str()), card.server_path.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|name| !name.is_empty())
+            .find_map(|name| validate_filename(name, self.mode))
+    }
+
+    /// What a save would say of a name typed for the card: the one question
+    /// behind [`save_edit`](ContractSet::save_edit), and what the modal asks as
+    /// the name is typed. No name is fine: the set picks one. The filename the
+    /// card has is fine, whatever the rule says of it. Any other is asked the
+    /// rule, and then who answers to it.
+    pub fn check_name(&self, id: &str, name: &str) -> Result<(), Refused> {
+        let at = place_of(&self.cards, id)?;
+        let name = name.trim();
+        if name.is_empty() || name == self.cards[at].filename {
+            return Ok(());
+        }
+        self.asks_rule(name)?;
+        name_free(&self.cards, name, Some(id))
+    }
+
+    /// Where a push of the card goes, asked before it is sent: from the card,
+    /// to where it came from, else to its filename; from the modal, to its
+    /// filename, which the modal has just saved. Refused when the card is
+    /// gone, or when the rule refuses that path, whatever the card's other
+    /// name is. The same path is given to
+    /// [`record_push`](ContractSet::record_push) when the push has landed.
+    pub fn push_path(&self, id: &str, from: PushFrom) -> Result<String, Refused> {
+        let card = &self.cards[place_of(&self.cards, id)?];
+        let path = match (from, card.server_path.as_deref()) {
+            (PushFrom::Card, Some(path)) => path,
+            _ => card.filename.as_str(),
+        };
+        self.asks_rule(path)?;
+        Ok(path.to_string())
     }
 
     // Reading
@@ -443,7 +550,8 @@ impl ContractSet {
         Ok(())
     }
 
-    /// Add an uploaded file, in every simulation.
+    /// Add an uploaded file, in every simulation. The name is asked the rule,
+    /// and who answers to it; the trimmed name is what is stored.
     pub fn add_upload(
         &mut self,
         id: String,
@@ -452,7 +560,7 @@ impl ContractSet {
         sims: &[String],
     ) -> Result<(), Refused> {
         let name = name.trim();
-        name_form(name)?;
+        self.asks_rule(name)?;
         name_free(&self.cards, name, None)?;
         id_free(&self.cards, &id)?;
         let sims = joined(Joins::Every(sims));
@@ -477,8 +585,9 @@ impl ContractSet {
     }
 
     /// Add a card loaded from the server, named for its path, in every
-    /// simulation. `follow` is what following says it comes in as. The form of
-    /// the name is the server's, and is not asked.
+    /// simulation. `follow` is what following says it comes in as. The name is
+    /// the server's, so a path the rule refuses is no refusal: the card comes
+    /// in under it, and does not follow.
     pub fn add_from_server(
         &mut self,
         id: String,
@@ -492,13 +601,18 @@ impl ContractSet {
         id_free(&self.cards, &id)?;
         let mut card = Contract::with_text(id, path.to_string(), text, joined(Joins::Every(sims)));
         card.server_path = server_path_of(path);
-        card.follow = follow;
+        card.follow = match self.asks_rule(path) {
+            Ok(()) => follow,
+            Err(_) => FollowState::Off,
+        };
         self.cards.push(card);
         Ok(())
     }
 
     /// Save the modal's filename and text. An empty name becomes a free random
-    /// one. Gives the name saved under.
+    /// one. Gives the name saved under. Of the name it asks
+    /// [`check_name`](ContractSet::check_name) and nothing else, so a card
+    /// whose name the rule refuses is saved under the name it has.
     pub fn save_edit(
         &mut self,
         edit: Edit,
@@ -507,12 +621,11 @@ impl ContractSet {
         let Edit { id, name, text } = edit;
         let at = place_of(&self.cards, &id)?;
         not_followed(&self.cards[at])?;
+        self.check_name(&id, &name)?;
         let name = name.trim();
         let name = if name.is_empty() {
             free_random_name(&self.cards, random)
         } else {
-            name_form(name)?;
-            name_free(&self.cards, name, Some(&id))?;
             name.to_string()
         };
         let card = &mut self.cards[at];
@@ -522,18 +635,20 @@ impl ContractSet {
     }
 
     /// After a push, from the card or from the modal: where to, and nothing
-    /// else. The filename and the text are whatever the card has by then.
+    /// else. The filename and the text are whatever the card has by then. The
+    /// path is what [`push_path`](ContractSet::push_path) gave before the push
+    /// was sent, and is asked the rule again: the mode may have been told
+    /// while the push waited.
     pub fn record_push(&mut self, id: &str, path: &str) -> Result<(), Refused> {
         let at = place_of(&self.cards, id)?;
-        let path = server_path_of(path);
+        let path = path.trim();
         // A followed card is where it follows, and nowhere else.
-        if self.cards[at].server_path != path {
+        if self.cards[at].server_path.as_deref() != Some(path) {
             not_followed(&self.cards[at])?;
         }
-        if let Some(path) = &path {
-            name_free(&self.cards, path, Some(id))?;
-        }
-        self.cards[at].server_path = path;
+        self.asks_rule(path)?;
+        name_free(&self.cards, path, Some(id))?;
+        self.cards[at].server_path = Some(path.to_string());
         Ok(())
     }
 
@@ -582,7 +697,8 @@ impl ContractSet {
     /// Add a card following `path`, holding the server's text, in every
     /// simulation. If a card answers to `path` none is made, which is an
     /// ordinary answer: false. True if it was added. Refuses only an id the
-    /// list has.
+    /// list has. At a path the rule refuses the card comes in with the text,
+    /// and does not follow.
     pub fn add_followed(
         &mut self,
         id: String,
@@ -591,12 +707,16 @@ impl ContractSet {
         sims: &[String],
         state: FollowState,
     ) -> Result<bool, Refused> {
+        let path = path.trim();
         if answers_to(&self.cards, path).is_some() {
             return Ok(false);
         }
         id_free(&self.cards, &id)?;
         let mut card = followed_card(id, path, text, &[], state);
         card.sims = joined(Joins::Every(sims));
+        if self.asks_rule(path).is_err() {
+            end_follow(&mut card);
+        }
         self.cards.push(card);
         Ok(true)
     }
@@ -604,7 +724,8 @@ impl ContractSet {
     /// The card starts following `path`, with the server's text in hand: its
     /// filename and server path become `path`. Gives what landing the text did.
     /// None, and nothing done, if no card has the id, if the card follows
-    /// already, or if it does not answer to `path`.
+    /// already, if it does not answer to `path`, or if the rule refuses
+    /// `path`.
     pub fn start_following(
         &mut self,
         id: &str,
@@ -612,6 +733,7 @@ impl ContractSet {
         text: &str,
         state: FollowState,
     ) -> Option<Applied> {
+        self.asks_rule(path).ok()?;
         let card = card_mut(&mut self.cards, id)?;
         if card.follow != FollowState::Off || !is_named(card, path) {
             return None;
@@ -678,7 +800,39 @@ impl ContractSet {
 /// - **The trimmed name is the name**, and its form is the name rule's:
 ///   `the_trimmed_name_is_the_name`,
 ///   `the_form_of_a_name_is_asked_of_a_user_and_not_of_the_server`,
-///   `an_empty_name_is_saved_under_a_free_random_one`.
+///   `an_empty_name_is_saved_under_a_free_random_one`. What a save asks of a
+///   name is one question, which the modal asks as the name is typed:
+///   `a_typed_name_is_checked_as_a_save_would_check_it`.
+/// - **The name rule is the server's, asked in the name mode the set was
+///   told.** A name the server would serve is taken, saved under and pushed
+///   to: `a_name_the_server_would_serve_is_one_the_editor_takes`. A random
+///   name the set makes is accepted, and a number it adds leaves an accepted
+///   name accepted and a refused one refused:
+///   `the_names_the_set_makes_are_ones_the_rule_accepts`. A new name the rule
+///   refuses, for a capital in lowercase mode or for any other reason, is
+///   refused for an upload and for a rename, in the server's words:
+///   `a_new_name_the_rule_refuses_is_refused_in_the_servers_words`. A card
+///   that has such a name is kept at load, marked, saved under its name and
+///   drawn, and is refused a push, a follow and a rename to another such
+///   name:
+///   `a_card_whose_name_the_rule_refuses_is_kept_saved_and_drawn_and_not_pushed_or_followed`.
+///   A push is refused by where it goes, from the card and from the modal,
+///   and asks again when it lands; a card with a refused filename that came
+///   from an accepted path is pushed to that path from the card, and can
+///   follow it: `a_push_is_refused_by_where_it_goes`,
+///   `a_push_that_lands_asks_the_rule_again`.
+/// - **A following card's path is one the rule accepts.** At load, with its
+///   text kept, and the `404` for its path leaves it:
+///   `a_following_card_whose_path_the_rule_refuses_stops_following_and_keeps_its_text`.
+///   No path is no path to follow:
+///   `a_stored_card_that_follows_no_path_stops_following`.
+///   When the mode is told later:
+///   `a_card_following_a_capital_stops_when_the_server_is_heard_to_take_lowercase_names`.
+///   Telling the mode changes nothing else, and a mode the set has changes
+///   nothing at all:
+///   `telling_the_mode_changes_no_card_but_one_that_follows_a_refused_path`.
+///   Every way a card comes to follow:
+///   `no_way_in_makes_a_following_card_of_a_path_the_rule_refuses`.
 /// - **A card's error follows its text.** For every way a card is made:
 ///   `a_card_made_by_each_way_in_has_the_error_of_its_text`. A save and a push
 ///   that waited: their tests, above and below. Following's writes:
@@ -731,8 +885,14 @@ impl ContractSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::follow::in_graph;
     use crate::models::PendingServerCopy;
     use crate::utils::validate_contract_content;
+
+    /// The mode a browser is in until it has heard one, and the mode of every
+    /// set here that does not say another.
+    const LOWERCASE: NameMode = NameMode::Lowercase;
+    const AS_WRITTEN: NameMode = NameMode::AsWritten;
 
     const GOOD: &str = "kind: Agent\nname: a\n";
     const GOOD2: &str = "kind: Agent\nname: b\n";
@@ -764,7 +924,23 @@ mod tests {
 
     /// A set of these cards as they are, broken rules and all.
     fn set(cards: Vec<Contract>) -> ContractSet {
-        ContractSet { cards }
+        set_in(LOWERCASE, cards)
+    }
+
+    /// The same, in this name mode. No card is looked at: one may follow a
+    /// path the rule refuses, as no operation leaves it.
+    fn set_in(mode: NameMode, cards: Vec<Contract>) -> ContractSet {
+        ContractSet { cards, mode }
+    }
+
+    /// The rule's sentence for a name it refuses in this mode: what the server
+    /// says of it.
+    fn rule_says(name: &str, mode: NameMode) -> String {
+        validate_filename(name, mode).expect("the name rule refuses it")
+    }
+
+    fn form(name: &str, mode: NameMode) -> Refused {
+        Refused::NameForm(rule_says(name, mode))
     }
 
     fn ids(list: &[Contract]) -> Vec<&str> {
@@ -890,7 +1066,7 @@ mod tests {
         assert!(nameless.answers_to("  ").is_none());
         assert!(nameless.names().is_empty());
         // Two cards with no name break no rule.
-        let (loaded, repairs) = ContractSet::load(list.clone(), &mut counting());
+        let (loaded, repairs) = ContractSet::load(list.clone(), &mut counting(), LOWERCASE);
         assert_eq!(loaded.cards, list);
         assert_eq!(repairs, []);
     }
@@ -914,6 +1090,10 @@ mod tests {
         let from_server = list.add_from_server("4".into(), " e/f.yaml ", GOOD.into(), &sims, Off);
         assert_eq!(from_server, Ok(()));
         assert_eq!(list.record_push("3", " d.yaml "), Ok(()));
+        // A file that following found is no other: a card answers to it under
+        // its trimmed path, or it comes in under that.
+        assert_eq!(list.add_followed("5".into(), " e/f.yaml ", GOOD, &sims, ViaDir), Ok(false));
+        assert_eq!(list.add_followed("5".into(), " g/h.yaml\n", GOOD, &sims, ViaDir), Ok(true));
         assert_eq!(
             list.cards,
             [
@@ -921,6 +1101,7 @@ mod tests {
                 local("2", "c.yaml"),
                 card("3", "d.yaml", Some("d.yaml"), Off),
                 card("4", "e/f.yaml", Some("e/f.yaml"), Off),
+                card("5", "g/h.yaml", Some("g/h.yaml"), ViaDir),
             ]
         );
     }
@@ -928,27 +1109,564 @@ mod tests {
     #[test]
     fn the_form_of_a_name_is_asked_of_a_user_and_not_of_the_server() {
         let sims = strs(&["A"]);
-        let name = "Controller-Manager.yml";
-        let form = Refused::NameForm(validate_filename(name).expect("the name rule refuses it"));
+        // A name the rule refuses in either mode.
+        let name = "my notes.yml";
+        for mode in [LOWERCASE, AS_WRITTEN] {
+            let form = form(name, mode);
 
+            let mut list = set_in(mode, vec![local("1", "a.yaml")]);
+            let before = list.clone();
+            assert_eq!(
+                list.add_upload("2".into(), name, GOOD.into(), &sims),
+                Err(form.clone())
+            );
+            assert_eq!(
+                list.save_edit(edit("1", name, GOOD2), &mut unasked()),
+                Err(form.clone())
+            );
+            assert_eq!(list, before);
+
+            // A name from the server is the server's: the card comes in under
+            // it, and is not refused for it.
+            assert_eq!(list.add_from_server("3".into(), name, GOOD.into(), &sims, Off), Ok(()));
+            assert_eq!(list.add_followed("4".into(), "d/other one.yml", GOOD, &sims, Direct), Ok(true));
+            assert_eq!(filenames(&list.cards), ["a.yaml", name, "d/other one.yml"]);
+            // Such a card is saved under the name it has. (Until #76 it was
+            // not: the editor had a rule of its own.)
+            assert_eq!(
+                list.save_edit(edit("3", name, GOOD2), &mut unasked()),
+                Ok(name.to_string())
+            );
+            assert_eq!(list.cards[1].content, GOOD2);
+        }
+    }
+
+    #[test]
+    fn a_name_the_server_would_serve_is_one_the_editor_takes() {
+        let sims = strs(&["A"]);
+        // What the editor's own rule refused: `-`, `_`, a `.` inside, `.yml`.
+        let names = ["controller-manager.yaml", "sub/a_b.1.yml", "a.yaml/b.yml", "0.yaml"];
+        for mode in [LOWERCASE, AS_WRITTEN] {
+            let mut list = set_in(mode, vec![local("1", "a.yaml")]);
+            for (n, name) in names.into_iter().enumerate() {
+                let id = format!("up{n}");
+                assert_eq!(list.add_upload(id.clone(), name, GOOD.into(), &sims), Ok(()));
+                // Loaded from the server it would be the same card: it is
+                // saved under its name, renamed and renamed back,
+                assert_eq!(
+                    list.save_edit(edit(&id, name, GOOD2), &mut unasked()),
+                    Ok(name.to_string())
+                );
+                assert_eq!(list.check_name("1", name), Err(filename_taken(name)));
+                // and pushed to it.
+                assert_eq!(list.push_path(&id, PushFrom::Card), Ok(name.to_string()));
+                assert_eq!(list.record_push(&id, name), Ok(()));
+                assert_eq!(list.refused_name(list.answers_to(name).unwrap()), None);
+            }
+        }
+        // With a capital, in the mode that takes names as written.
+        let mut list = set_in(AS_WRITTEN, vec![]);
+        assert_eq!(list.add_upload("1".into(), "Sub/A.yaml", GOOD.into(), &sims), Ok(()));
+        assert_eq!(list.push_path("1", PushFrom::Modal), Ok("Sub/A.yaml".to_string()));
+    }
+
+    #[test]
+    fn the_names_the_set_makes_are_ones_the_rule_accepts() {
+        let sims = strs(&["A"]);
+        for mode in [LOWERCASE, AS_WRITTEN] {
+            let rule = |name: &str| validate_filename(name, mode);
+            let mut list = set_in(mode, vec![]);
+            // A random one, whatever the source gives: its least, its most and
+            // between.
+            for (n, random) in [0.0, 0.5, 0.999_999].into_iter().enumerate() {
+                assert_eq!(list.add_blank(format!("b{n}"), &mut || random, &sims), Ok(()));
+                let name = list.cards.last().unwrap().filename.clone();
+                assert_eq!(rule(&name), None, "{name:?}");
+            }
+            let mut random = spelling(&["qwertyui"]);
+            assert_eq!(list.add_from_graph("g".into(), &mut random, GOOD.into(), "A"), Ok(()));
+            assert_eq!(list.cards.last().unwrap().filename, "qwertyui.yaml");
+            let saved = list.save_edit(edit("g", "", GOOD), &mut spelling(&["asdfghjk"]));
+            assert_eq!(saved, Ok("asdfghjk.yaml".to_string()));
+            assert_eq!(rule("asdfghjk.yaml"), None);
+
+            // A numbered one: when no random name is free,
+            assert_eq!(list.add_blank("n".into(), &mut || 0.0, &sims), Ok(()));
+            let name = list.cards.last().unwrap().filename.clone();
+            assert_eq!(name, "aaaaaaaa-2.yaml");
+            assert_eq!(rule(&name), None);
+            // and at load, for the later card of one name.
+            let stored = vec![local("1", "sub/b.yml"), local("2", "sub/b.yml")];
+            let (loaded, _) = ContractSet::load(stored, &mut counting(), mode);
+            assert_eq!(loaded.cards[1].filename, "sub/b-2.yml");
+            assert_eq!(rule("sub/b-2.yml"), None);
+            // The number is put in a name the rule accepts, and leaves it so.
+            for accepted in ["a.yaml", "a.yml", "sub/deep/a-b_c.1.yaml", "a.yaml/b.yaml"] {
+                let numbered = numbered(accepted, |_| true);
+                assert_eq!(rule(&numbered), None, "{numbered:?}");
+            }
+        }
+        // A number does not mend a name the rule refuses: the later card of
+        // one such name is renamed like any other, and is marked like the
+        // first.
+        let stored = vec![local("1", "Sub/A.yaml"), local("2", "Sub/A.yaml")];
+        let (loaded, _) = ContractSet::load(stored, &mut counting(), LOWERCASE);
+        assert_eq!(filenames(&loaded.cards), ["Sub/A.yaml", "Sub/A-2.yaml"]);
+        for card in &loaded.cards {
+            assert!(loaded.refused_name(card).is_some(), "{card:#?}");
+        }
+    }
+
+    // The name mode
+
+    /// A name the rule refuses, the mode it is refused in, and a name of the
+    /// same kind that the mode accepts, to rename to.
+    const REFUSED: [(&str, NameMode); 3] = [
+        // A capital, where the server takes lowercase names.
+        ("Sub/A.yaml", LOWERCASE),
+        // Any other reason, in either mode: a space.
+        ("sub/a b.yaml", LOWERCASE),
+        ("Sub/a b.yaml", AS_WRITTEN),
+    ];
+
+    #[test]
+    fn a_new_name_the_rule_refuses_is_refused_in_the_servers_words() {
+        let sims = strs(&["A"]);
         let mut list = set(vec![local("1", "a.yaml")]);
         let before = list.clone();
-        assert_eq!(
-            list.add_upload("2".into(), name, GOOD.into(), &sims),
-            Err(form.clone())
+        // An upload, and a rename.
+        let capital = Refused::NameForm(
+            "'Sub/A.yaml' has a capital letter, and this server takes lowercase names".to_string(),
         );
         assert_eq!(
-            list.save_edit(edit("1", name, GOOD2), &mut unasked()),
-            Err(form.clone())
+            list.add_upload("2".into(), "Sub/A.yaml", GOOD.into(), &sims),
+            Err(capital.clone())
         );
+        assert_eq!(
+            list.save_edit(edit("1", "Sub/A.yaml", GOOD2), &mut unasked()),
+            Err(capital.clone())
+        );
+        assert_eq!(list.check_name("1", " Sub/A.yaml "), Err(capital));
         assert_eq!(list, before);
+        // The same names where the server takes them as written.
+        let mut list = set_in(AS_WRITTEN, vec![local("1", "a.yaml")]);
+        assert_eq!(list.add_upload("2".into(), "Sub/A.yaml", GOOD.into(), &sims), Ok(()));
+        assert_eq!(
+            list.save_edit(edit("1", "Sub/B.yaml", GOOD2), &mut unasked()),
+            Ok("Sub/B.yaml".to_string())
+        );
 
-        // A name from the server is the server's.
-        assert_eq!(list.add_from_server("3".into(), name, GOOD.into(), &sims, Off), Ok(()));
-        assert_eq!(list.add_followed("4".into(), "d/Other.yml", GOOD, &sims, Direct), Ok(true));
-        assert_eq!(filenames(&list.cards), ["a.yaml", name, "d/Other.yml"]);
-        // Such a card is not saved under that name: the gap #76 closes.
-        assert_eq!(list.save_edit(edit("3", name, GOOD2), &mut unasked()), Err(form));
+        // Every reason the rule has is refused the same way, in its sentence.
+        for (name, mode) in REFUSED {
+            let mut list = set_in(mode, vec![local("1", "a.yaml")]);
+            let before = list.clone();
+            let refusal = form(name, mode);
+            assert_eq!(refusal.to_string(), rule_says(name, mode));
+            assert_eq!(
+                list.add_upload("2".into(), name, GOOD.into(), &sims),
+                Err(refusal.clone()),
+                "{name:?}"
+            );
+            assert_eq!(
+                list.save_edit(edit("1", name, GOOD2), &mut unasked()),
+                Err(refusal),
+                "{name:?}"
+            );
+            assert_eq!(list, before);
+        }
+    }
+
+    #[test]
+    fn a_card_whose_name_the_rule_refuses_is_kept_saved_and_drawn_and_not_pushed_or_followed() {
+        for (name, mode) in REFUSED {
+            let refusal = form(name, mode);
+            // As stored: one named so that came from nowhere, one that came
+            // from the server under such a name and was renamed since, and
+            // one the rule has nothing against.
+            let from = name.replace(".yaml", "-from.yaml");
+            let came_from = form(&from, mode);
+            let stored = vec![
+                local("1", name),
+                card("2", "x.yaml", Some(&from), Off),
+                local("3", "z.yaml"),
+            ];
+            let (mut list, repairs) = ContractSet::load(stored.clone(), &mut counting(), mode);
+            // Kept: not dropped, not renamed, and nothing to report.
+            assert_eq!(list.cards, stored, "{name:?}");
+            assert_eq!(repairs, []);
+            // Marked, in the rule's sentence for the name it refuses; the
+            // third is not.
+            let marks: Vec<Option<String>> =
+                list.cards.iter().map(|c| list.refused_name(c)).collect();
+            assert_eq!(
+                marks,
+                [Some(rule_says(name, mode)), Some(rule_says(&from, mode)), None],
+                "{name:?}"
+            );
+
+            // Its text is saved under the name it has,
+            assert_eq!(list.check_name("1", name), Ok(()));
+            assert_eq!(
+                list.save_edit(edit("1", name, GOOD2), &mut unasked()),
+                Ok(name.to_string()),
+                "{name:?}"
+            );
+            assert_eq!(
+                list.cards[0],
+                Contract {
+                    content: GOOD2.to_string(),
+                    ..local("1", name)
+                }
+            );
+            // and it counts in the graph.
+            assert!(in_graph(&list.cards[0]) && in_graph(&list.cards[1]));
+
+            let before = list.clone();
+            // A rename to another name the rule refuses is refused, also to
+            // the refused name the card came from.
+            let other = name.replace(".yaml", "2.yaml");
+            assert_eq!(
+                list.save_edit(edit("1", &other, GOOD), &mut unasked()),
+                Err(form(&other, mode)),
+                "{other:?}"
+            );
+            assert_eq!(
+                list.save_edit(edit("2", &from, GOOD), &mut unasked()),
+                Err(came_from.clone())
+            );
+            // A push to the name is refused, before it is sent and when it
+            // lands, from the card and from the modal.
+            assert_eq!(list.push_path("1", PushFrom::Card), Err(refusal.clone()));
+            assert_eq!(list.push_path("1", PushFrom::Modal), Err(refusal.clone()));
+            assert_eq!(list.push_path("2", PushFrom::Card), Err(came_from.clone()));
+            assert_eq!(list.record_push("1", name), Err(refusal.clone()));
+            assert_eq!(list.record_push("2", &from), Err(came_from.clone()));
+            // So is a follow: following asks, and the set does not start one.
+            assert_eq!(list.asks_rule(name), Err(refusal));
+            assert_eq!(list.asks_rule(&from), Err(came_from));
+            assert_eq!(list.start_following("1", name, GOOD, Direct), None);
+            assert_eq!(list.start_following("2", &from, GOOD, ViaDir), None);
+            assert_eq!(list, before, "{name:?}");
+
+            // A rename to a name the rule accepts is a way out.
+            assert_eq!(
+                list.save_edit(edit("1", "renamed.yaml", GOOD), &mut unasked()),
+                Ok("renamed.yaml".to_string())
+            );
+            assert_eq!(list.refused_name(&list.cards[0]), None);
+            assert_the_rules_hold(&list.cards);
+        }
+
+        // A card with no name is not marked for having none.
+        let nameless = set(vec![local("1", "")]);
+        assert_eq!(nameless.refused_name(&nameless.cards[0]), None);
+    }
+
+    /// A card following `path`, which holds a server copy that did not read
+    /// beside its last good text; and the same card once it has stopped: it
+    /// keeps its name, that text and where it came from.
+    fn following_and_stopped(path: &str, follow: FollowState) -> (Contract, Contract) {
+        let mut following = Contract {
+            content: GOOD2.to_string(),
+            ..card("1", path, Some(path), follow)
+        };
+        following.pending = Some(PendingServerCopy {
+            text: BAD.to_string(),
+            err: validate_contract_content(BAD),
+        });
+        let stopped = Contract {
+            content: GOOD2.to_string(),
+            ..card("1", path, Some(path), Off)
+        };
+        (following, stopped)
+    }
+
+    #[test]
+    fn a_following_card_whose_path_the_rule_refuses_stops_following_and_keeps_its_text() {
+        // At load, in the mode the browser last heard: a capital where names
+        // are lowercase, or a name followed before the rule was asked of what
+        // is followed (#73).
+        for (path, mode) in REFUSED {
+            for follow in [Direct, ViaDir] {
+                let told = format!("{path:?} followed as {follow:?}");
+                let (following, stopped) = following_and_stopped(path, follow);
+                let other = card("2", "sub/ok.yaml", Some("sub/ok.yaml"), follow);
+                let stored = vec![following, other.clone()];
+
+                let (mut list, repairs) = ContractSet::load(stored, &mut counting(), mode);
+                assert_eq!(list.cards, [stopped.clone(), other.clone()], "{told}");
+                // No name or id was changed, so the strip has nothing: the
+                // card's mark says it.
+                assert_eq!(repairs, [], "{told}");
+                assert_eq!(list.refused_name(&list.cards[0]), Some(rule_says(path, mode)));
+                // The server answers 404 for its path, and the card stays: it
+                // is no directory's card. A text for the path lands nowhere.
+                assert!(!list.remove_vanished(path), "{told}");
+                assert!(!list.land_server_text(path, GOOD), "{told}");
+                assert_eq!(list.cards, [stopped, other], "{told}");
+                assert_the_rules_hold(&list.cards);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_card_that_follows_no_path_stops_following() {
+        // What only edited storage could hold: a card said to follow, with
+        // nowhere it came from. No path is one the rule refuses, in any mode,
+        // and nothing would ever be fetched for it.
+        for mode in [LOWERCASE, AS_WRITTEN] {
+            for follow in [Direct, ViaDir] {
+                let nowhere = card("1", "a.yaml", None, follow);
+                let blank = card("2", "b.yaml", Some("  "), follow);
+                let other = card("3", "sub/ok.yaml", Some("sub/ok.yaml"), follow);
+                let stored = vec![nowhere, blank, other.clone()];
+
+                let (list, repairs) = ContractSet::load(stored, &mut counting(), mode);
+                // Each is an ordinary card under its name, with its text.
+                assert_eq!(
+                    list.cards,
+                    [local("1", "a.yaml"), local("2", "b.yaml"), other],
+                    "{follow:?}"
+                );
+                assert_eq!(repairs, []);
+                // Its name is one the rule accepts, so it has no mark.
+                assert_eq!(list.refused_name(&list.cards[0]), None);
+                assert_the_rules_hold(&list.cards);
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_following_a_capital_stops_when_the_server_is_heard_to_take_lowercase_names() {
+        let path = "Sub/A.yaml";
+        for follow in [Direct, ViaDir] {
+            let (following, stopped) = following_and_stopped(path, follow);
+            let other = card("2", "sub/ok.yaml", Some("sub/ok.yaml"), follow);
+            let stored = vec![following.clone(), other.clone()];
+            // Where names are taken as written it follows, as stored.
+            let (mut list, _) = ContractSet::load(stored, &mut counting(), AS_WRITTEN);
+            assert_eq!(list.cards, [following, other.clone()]);
+            assert_eq!(list.refused_name(&list.cards[0]), None);
+
+            // The mode is told later: the server came back in lowercase mode.
+            assert!(list.set_name_mode(LOWERCASE));
+            assert_eq!(list.cards, [stopped.clone(), other.clone()], "{follow:?}");
+            assert!(list.refused_name(&list.cards[0]).is_some());
+            // The 404 the server now gives for the path removes no card.
+            assert!(!list.remove_vanished(path), "{follow:?}");
+            assert_eq!(list.cards, [stopped, other], "{follow:?}");
+            assert_the_rules_hold(&list.cards);
+        }
+    }
+
+    #[test]
+    fn telling_the_mode_changes_no_card_but_one_that_follows_a_refused_path() {
+        let cards = vec![
+            local("1", "Sub/A.yaml"),
+            card("2", "b.yaml", Some("Sub/B.yaml"), Off),
+            card("3", "sub/c.yaml", Some("sub/c.yaml"), ViaDir),
+            card("4", "Sub/D.yaml", Some("Sub/D.yaml"), Direct),
+        ];
+        let mut list = set_in(AS_WRITTEN, cards.clone());
+        assert_eq!(list.name_mode(), AS_WRITTEN);
+        // The mode it has: nothing changes, and nobody need be told.
+        assert!(!list.set_name_mode(AS_WRITTEN));
+        assert_eq!(list, set_in(AS_WRITTEN, cards.clone()));
+
+        assert!(list.set_name_mode(LOWERCASE));
+        assert_eq!(list.name_mode(), LOWERCASE);
+        // No card is renamed or dropped; the one that followed a capital
+        // stops.
+        assert_eq!(list.cards[..3], cards[..3]);
+        assert_eq!(list.cards[3], card("4", "Sub/D.yaml", Some("Sub/D.yaml"), Off));
+        // Heard again, it changes nothing: so hearing the mode before every
+        // connect comes to rest.
+        let settled = list.clone();
+        assert!(!list.set_name_mode(LOWERCASE));
+        assert_eq!(list, settled);
+
+        // Back as written, the names are accepted again. The card does not
+        // start following by itself.
+        assert!(list.set_name_mode(AS_WRITTEN));
+        assert_eq!(list.cards, settled.cards);
+        assert!(list.cards.iter().all(|c| list.refused_name(c).is_none()));
+        // With no card that follows, a new mode still says so: what the set
+        // says of a name has changed.
+        let mut local_only = set_in(AS_WRITTEN, vec![local("1", "Sub/A.yaml")]);
+        assert_eq!(local_only.refused_name(&local_only.cards[0]), None);
+        assert!(local_only.set_name_mode(LOWERCASE));
+        assert!(local_only.refused_name(&local_only.cards[0]).is_some());
+    }
+
+    #[test]
+    fn no_way_in_makes_a_following_card_of_a_path_the_rule_refuses() {
+        let sims = strs(&["A"]);
+        for (path, mode) in REFUSED {
+            let mut list = set_in(mode, vec![local("1", path), local("2", "z.yaml")]);
+            let before = list.clone();
+            // A card that answers to the path does not start following it,
+            for state in [Direct, ViaDir] {
+                assert_eq!(list.start_following("1", path, GOOD2, state), None, "{path:?}");
+            }
+            assert_eq!(list, before);
+
+            // a file that following found comes in with its text, and does
+            // not follow,
+            let found = path.replace(".yaml", "-found.yaml");
+            assert_eq!(list.add_followed("3".into(), &found, GOOD2, &sims, ViaDir), Ok(true));
+            assert_eq!(
+                list.cards[2],
+                Contract {
+                    content: GOOD2.to_string(),
+                    ..card("3", &found, Some(&found), Off)
+                },
+                "{found:?}"
+            );
+            // and neither does one loaded from the server browser under a
+            // followed directory.
+            let loaded = path.replace(".yaml", "-loaded.yaml");
+            assert_eq!(
+                list.add_from_server("4".into(), &loaded, GOOD.into(), &sims, ViaDir),
+                Ok(())
+            );
+            assert_eq!(list.cards[3], card("4", &loaded, Some(&loaded), Off), "{loaded:?}");
+
+            // So no card follows a path the rule refuses.
+            for c in &list.cards {
+                assert_eq!(c.follow, Off, "{c:#?}");
+            }
+            // A path the rule accepts is followed as ever.
+            assert_eq!(list.add_followed("5".into(), "sub/ok.yaml", GOOD, &sims, ViaDir), Ok(true));
+            assert_eq!(list.start_following("2", "z.yaml", GOOD, Direct), Some(Applied::Unchanged));
+            assert_eq!((list.cards[4].follow, list.cards[1].follow), (ViaDir, Direct));
+        }
+    }
+
+    #[test]
+    fn a_push_is_refused_by_where_it_goes() {
+        // The card came from `a.yaml`, and was renamed while names were taken
+        // as written.
+        let mut list = set(vec![card("1", "A.yaml", Some("a.yaml"), Off), local("2", "z.yaml")]);
+        let refusal = form("A.yaml", LOWERCASE);
+        // It is marked for its filename,
+        assert_eq!(list.refused_name(&list.cards[0]), Some(rule_says("A.yaml", LOWERCASE)));
+        // and where it came from is a path the rule accepts, so it can be
+        // followed there: it takes the server's name, and has no mark left.
+        assert_eq!(list.asks_rule("a.yaml"), Ok(()));
+        let mut follower = list.clone();
+        assert_eq!(
+            follower.start_following("1", "a.yaml", GOOD, Direct),
+            Some(Applied::Unchanged)
+        );
+        assert_eq!(follower.cards[0], card("1", "a.yaml", Some("a.yaml"), Direct));
+        assert_eq!(follower.refused_name(&follower.cards[0]), None);
+
+        // From the card it goes to where the card came from, which the rule
+        // accepts.
+        assert_eq!(list.push_path("1", PushFrom::Card), Ok("a.yaml".to_string()));
+        assert_eq!(list.record_push("1", "a.yaml"), Ok(()));
+        // From the modal it goes to the name just saved, which it refuses.
+        assert_eq!(
+            list.save_edit(edit("1", "A.yaml", GOOD2), &mut unasked()),
+            Ok("A.yaml".to_string())
+        );
+        assert_eq!(list.push_path("1", PushFrom::Modal), Err(refusal));
+        assert_eq!(list.cards[0].server_path.as_deref(), Some("a.yaml"));
+
+        // Renamed in the modal to a name the rule accepts, it is pushed from
+        // there,
+        let saved = list.save_edit(edit("1", "b.yaml", GOOD2), &mut unasked()).unwrap();
+        let path = list.push_path("1", PushFrom::Modal).unwrap();
+        assert_eq!((saved.as_str(), path.as_str()), ("b.yaml", "b.yaml"));
+        assert_eq!(list.record_push("1", &path), Ok(()));
+        // and has no name left that the rule refuses.
+        assert_eq!(
+            list.cards[0],
+            Contract {
+                content: GOOD2.to_string(),
+                ..card("1", "b.yaml", Some("b.yaml"), Off)
+            }
+        );
+        assert_eq!(list.refused_name(&list.cards[0]), None);
+
+        // The other way round: an accepted name, on a card that came from a
+        // name the rule refuses. The card's button would push to that name.
+        let mut list = set(vec![card("1", "b.yaml", Some("Sub/A.yaml"), Off)]);
+        assert_eq!(
+            list.push_path("1", PushFrom::Card),
+            Err(form("Sub/A.yaml", LOWERCASE))
+        );
+        let path = list.push_path("1", PushFrom::Modal).unwrap();
+        assert_eq!(list.record_push("1", &path), Ok(()));
+        assert_eq!(list.cards, [card("1", "b.yaml", Some("b.yaml"), Off)]);
+        assert_eq!(list.refused_name(&list.cards[0]), None);
+
+        // A card that came from nowhere goes to its filename, from either.
+        let list = set(vec![local("1", "c.yaml"), local("2", "")]);
+        assert_eq!(list.push_path("1", PushFrom::Card), Ok("c.yaml".to_string()));
+        assert_eq!(list.push_path("1", PushFrom::Modal), Ok("c.yaml".to_string()));
+        // One with no name goes nowhere, and one that is gone is gone.
+        assert_eq!(list.push_path("2", PushFrom::Card), Err(form("", LOWERCASE)));
+        assert_eq!(list.push_path("gone", PushFrom::Card), Err(Refused::Gone));
+    }
+
+    #[test]
+    fn a_push_that_lands_asks_the_rule_again() {
+        let mut list = set_in(AS_WRITTEN, vec![local("1", "Sub/A.yaml"), local("2", "b.yaml")]);
+        // Asked before the push is sent, the path is accepted.
+        let path = list.push_path("1", PushFrom::Card).unwrap();
+        assert_eq!(path, "Sub/A.yaml");
+        // While it waits the server is heard to take lowercase names.
+        assert!(list.set_name_mode(LOWERCASE));
+        let before = list.clone();
+        assert_eq!(list.record_push("1", &path), Err(form("Sub/A.yaml", LOWERCASE)));
+        assert_eq!(list, before);
+        // The other card's push lands as ever.
+        assert_eq!(list.record_push("2", "b.yaml"), Ok(()));
+        // A push to no path is refused: it is no path.
+        assert_eq!(list.record_push("2", "  "), Err(form("", LOWERCASE)));
+        assert_eq!(list.cards[1], card("2", "b.yaml", Some("b.yaml"), Off));
+    }
+
+    #[test]
+    fn a_typed_name_is_checked_as_a_save_would_check_it() {
+        // The first came from `sub/a.yaml`; the second has a name the rule
+        // refuses.
+        let list = set(vec![
+            card("1", "b.yaml", Some("sub/a.yaml"), Off),
+            local("2", "Old Name.yaml"),
+            card("3", "f.yaml", Some("f.yaml"), Direct),
+        ]);
+        let taken = filename_taken("b.yaml");
+        let came_from = server_path_taken("sub/a.yaml", "b.yaml");
+        let rows: [(&str, &str, Result<(), Refused>); 12] = [
+            // No name: the set picks one at the save.
+            ("1", "", Ok(())),
+            ("1", "   ", Ok(())),
+            // The name the card has, whatever the rule says of it.
+            ("1", "b.yaml", Ok(())),
+            ("2", " Old Name.yaml ", Ok(())),
+            // Where the card came from: its own name too.
+            ("1", "sub/a.yaml", Ok(())),
+            // Any other is asked the rule,
+            ("1", "c-d_e.yml", Ok(())),
+            ("1", "C.yaml", Err(form("C.yaml", LOWERCASE))),
+            ("2", "Old Name2.yaml", Err(form("Old Name2.yaml", LOWERCASE))),
+            ("1", "notes.txt", Err(form("notes.txt", LOWERCASE))),
+            // and then who answers to it.
+            ("2", "b.yaml", Err(taken)),
+            ("2", " sub/a.yaml", Err(came_from)),
+            ("gone", "c.yaml", Err(Refused::Gone)),
+        ];
+        for (id, name, said) in rows {
+            assert_eq!(list.check_name(id, name), said, "{id}: {name:?}");
+            // A save says the same of the name, where it gets that far.
+            let mut saved = list.clone();
+            let save = saved.save_edit(edit(id, name, GOOD), &mut spelling(&["cccccccc"]));
+            assert_eq!(save.err(), said.err(), "{id}: {name:?}");
+        }
+        // A followed card is not edited, which is not about the name.
+        assert_eq!(list.check_name("3", "g.yaml"), Ok(()));
     }
 
     #[test]
@@ -1144,7 +1862,7 @@ mod tests {
                 |mut list| {
                     // A third stored card, of the name.
                     list.cards.push(local("3", NAME));
-                    let (list, repairs) = ContractSet::load(list.cards, &mut counting());
+                    let (list, repairs) = ContractSet::load(list.cards, &mut counting(), LOWERCASE);
                     assert_eq!(repairs.len(), 1, "{repairs:?}");
                     (list, None)
                 },
@@ -1210,7 +1928,7 @@ mod tests {
                 ..CardParts::default()
             };
             let (mut list, _) =
-                ContractSet::load(vec![stored.card(), unread.card()], &mut counting());
+                ContractSet::load(vec![stored.card(), unread.card()], &mut counting(), LOWERCASE);
 
             let random = &mut spelling(&["aaaaaaaa", "bbbbbbbb"]);
             assert_eq!(list.add_blank("3".into(), random, &sims), Ok(()));
@@ -1247,8 +1965,12 @@ mod tests {
             followed("x.yaml").to_string(),
             "\"x.yaml\" is following the server. Turn following off on the card to edit it."
         );
-        // The name rule's own sentence, unchanged.
-        let sentence = validate_filename("B.yaml").expect("the name rule refuses it");
+        // The name rule's own sentence, unchanged: the one the server gives.
+        let sentence = rule_says("b c.yaml", AS_WRITTEN);
+        assert_eq!(
+            sentence,
+            "' ' is not allowed in a contract path, only a-z, A-Z, 0-9, '-', '_' and '.'"
+        );
         assert_eq!(Refused::NameForm(sentence.clone()).to_string(), sentence);
         let no_such = Refused::NoSuchSimulation {
             sim: "F".to_string(),
@@ -1303,8 +2025,7 @@ mod tests {
         let id_taken = Refused::IdTaken {
             id: "1".to_string(),
         };
-        let sentence = validate_filename("B.yaml").expect("the name rule refuses it");
-        let form = Refused::NameForm(sentence);
+        let form = form("b c.yaml", LOWERCASE);
         let no_such = Refused::NoSuchSimulation {
             sim: "F".to_string(),
         };
@@ -1322,7 +2043,7 @@ mod tests {
             ),
             (
                 "add_upload, the name's form",
-                |c| c.add_upload("9".into(), "B.yaml", GOOD2.into(), &sims()).err(),
+                |c| c.add_upload("9".into(), "b c.yaml", GOOD2.into(), &sims()).err(),
                 form.clone(),
             ),
             (
@@ -1367,8 +2088,8 @@ mod tests {
             ),
             (
                 "save_edit, the name's form",
-                |c| c.save_edit(edit("1", "B.yaml", GOOD2), &mut unasked()).err(),
-                form,
+                |c| c.save_edit(edit("1", "b c.yaml", GOOD2), &mut unasked()).err(),
+                form.clone(),
             ),
             (
                 "save_edit, a filename",
@@ -1399,6 +2120,26 @@ mod tests {
                 "record_push, a server path",
                 |c| c.record_push("1", "d.yaml").err(),
                 came_from,
+            ),
+            (
+                "record_push, the path's form",
+                |c| c.record_push("1", "b c.yaml").err(),
+                form.clone(),
+            ),
+            (
+                "push_path, no such card",
+                |c| c.push_path("9", PushFrom::Card).err(),
+                Refused::Gone,
+            ),
+            (
+                "check_name, the name's form",
+                |c| c.check_name("1", "b c.yaml").err(),
+                form.clone(),
+            ),
+            (
+                "asks_rule, the path's form",
+                |c| c.asks_rule("b c.yaml").err(),
+                form,
             ),
             ("delete, no such card", |c| c.delete("9").err(), Refused::Gone),
             (
@@ -2131,10 +2872,10 @@ mod tests {
             card("3", "d/e.yaml", Some("d/e.yaml"), ViaDir),
             card("4", "f.yaml", Some("f.yaml"), Direct),
         ];
-        let (loaded, repairs) = ContractSet::load(list.clone(), &mut counting());
+        let (loaded, repairs) = ContractSet::load(list.clone(), &mut counting(), LOWERCASE);
         assert_eq!(loaded.cards, list);
         assert_eq!(repairs, []);
-        let (loaded, repairs) = ContractSet::load(vec![], &mut counting());
+        let (loaded, repairs) = ContractSet::load(vec![], &mut counting(), LOWERCASE);
         assert!(loaded.cards.is_empty() && repairs.is_empty());
     }
 
@@ -2153,7 +2894,7 @@ mod tests {
             text: GOOD2.to_string(),
             err: "an old error".to_string(),
         });
-        let (loaded, repairs) = ContractSet::load(vec![stale, unread, parked], &mut counting());
+        let (loaded, repairs) = ContractSet::load(vec![stale, unread, parked], &mut counting(), LOWERCASE);
         assert_eq!(loaded.cards[0], local("1", "a.yaml"));
         assert_eq!(loaded.cards[1].err, validate_contract_content(BAD));
         assert!(!loaded.cards[1].err.is_empty());
@@ -2175,7 +2916,7 @@ mod tests {
             // A server path of spaces is none.
             card("3", "c.yaml", Some("   "), Off),
         ];
-        let (loaded, repairs) = ContractSet::load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting(), LOWERCASE);
         assert_eq!(
             loaded.cards,
             [
@@ -2188,7 +2929,7 @@ mod tests {
 
         // A name is compared once it is trimmed.
         let list = vec![local("1", "a.yaml"), local("2", " a.yaml")];
-        let (loaded, repairs) = ContractSet::load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting(), LOWERCASE);
         assert_eq!(filenames(&loaded.cards), ["a.yaml", "a-2.yaml"]);
         assert_eq!(repairs.len(), 1);
     }
@@ -2206,7 +2947,7 @@ mod tests {
             card("4", "d.yaml", Some("e.yaml"), Off),
             local("5", "e.yaml"),
         ];
-        let (loaded, repairs) = ContractSet::load(list.clone(), &mut counting());
+        let (loaded, repairs) = ContractSet::load(list.clone(), &mut counting(), LOWERCASE);
         // No card is dropped, and the earlier card keeps what both claim.
         assert_eq!(
             loaded.cards,
@@ -2233,7 +2974,7 @@ mod tests {
         assert_each_name_once(&loaded.cards);
 
         // Once: the list as put right has nothing to change.
-        let (again, repairs) = ContractSet::load(loaded.cards.clone(), &mut counting());
+        let (again, repairs) = ContractSet::load(loaded.cards.clone(), &mut counting(), LOWERCASE);
         assert_eq!(again, loaded);
         assert_eq!(repairs, []);
     }
@@ -2247,7 +2988,7 @@ mod tests {
             local("x", "d.yaml"),
         ];
         // The first id the source gives is a later card's, and is passed by.
-        let (loaded, repairs) = ContractSet::load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting(), LOWERCASE);
         assert_eq!(ids(&loaded.cards), ["x", "n2", "n1", "n3"]);
         assert_eq!(filenames(&loaded.cards), ["a.yaml", "b.yaml", "c.yaml", "d.yaml"]);
         let new_id = |name: &str| Repair::NewId {
@@ -2267,7 +3008,7 @@ mod tests {
             // It follows a file that an earlier card is named for.
             card("4", "e.yaml", Some("d.yaml"), Direct),
         ];
-        let (loaded, repairs) = ContractSet::load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting(), LOWERCASE);
         // The name and the text stay; the card stops following.
         assert_eq!(
             loaded.cards,
@@ -2296,7 +3037,7 @@ mod tests {
             card("1", "d/b.yaml", Some("d/b.yaml"), Off),
             card("2", "d/b.yaml", Some("d/b.yaml"), Off),
         ];
-        let (loaded, repairs) = ContractSet::load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting(), LOWERCASE);
         // Renamed, and no longer linked: the rename is what is said.
         assert_eq!(
             loaded.cards,
@@ -2323,7 +3064,7 @@ mod tests {
             // Its name is the first card's, and it came from where the second did.
             card("3", "b.yaml", Some("c.yaml"), Off),
         ];
-        let (loaded, repairs) = ContractSet::load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting(), LOWERCASE);
         assert_eq!(
             loaded.cards,
             [
@@ -2349,7 +3090,7 @@ mod tests {
             text: BAD.to_string(),
             err: validate_contract_content(BAD),
         });
-        let (loaded, repairs) = ContractSet::load(vec![local("1", "b.yaml"), following], &mut counting());
+        let (loaded, repairs) = ContractSet::load(vec![local("1", "b.yaml"), following], &mut counting(), LOWERCASE);
         // It keeps its last text; its name is no longer the server's, so its
         // server path and the server copy that did not read go.
         assert_eq!(loaded.cards, [local("1", "b.yaml"), local("2", "b-2.yaml")]);
@@ -2367,7 +3108,7 @@ mod tests {
             local("1", "b.yaml"),
             card("2", "b.yaml", Some("c.yaml"), ViaDir),
         ];
-        let (loaded, repairs) = ContractSet::load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting(), LOWERCASE);
         assert_eq!(loaded.cards[1], card("2", "b-2.yaml", Some("c.yaml"), Off));
         assert!(matches!(repairs[..], [Repair::Renamed { was_following: true, .. }]));
     }
@@ -2376,7 +3117,7 @@ mod tests {
     fn a_number_another_card_answers_to_is_passed_by() {
         // Three cards of one name.
         let three = vec![local("1", "b.yaml"), local("2", "b.yaml"), local("3", "b.yaml")];
-        let (loaded, _) = ContractSet::load(three, &mut counting());
+        let (loaded, _) = ContractSet::load(three, &mut counting(), LOWERCASE);
         assert_eq!(filenames(&loaded.cards), ["b.yaml", "b-2.yaml", "b-3.yaml"]);
 
         // `b-2.yaml` is a later card's name, and `b-3.yaml` is where a later
@@ -2388,7 +3129,7 @@ mod tests {
             card("4", "x.yaml", Some("b-3.yaml"), Off),
             local("5", "b.yaml"),
         ];
-        let (loaded, repairs) = ContractSet::load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting(), LOWERCASE);
         assert_eq!(
             filenames(&loaded.cards),
             ["b.yaml", "b-4.yaml", "b-2.yaml", "x.yaml", "b-5.yaml"]
@@ -2402,7 +3143,7 @@ mod tests {
             local("1", "b.yaml"),
             card("2", "b.yaml", Some("b-2.yaml"), Off),
         ];
-        let (loaded, _) = ContractSet::load(list, &mut counting());
+        let (loaded, _) = ContractSet::load(list, &mut counting(), LOWERCASE);
         assert_eq!(loaded.cards[1], card("2", "b-2.yaml", Some("b-2.yaml"), Off));
     }
 
@@ -2415,7 +3156,7 @@ mod tests {
             ("notes", "notes-2"),
             ("b.yaml.txt", "b.yaml.txt-2"),
         ] {
-            let (loaded, repairs) = ContractSet::load(vec![local("1", name), local("2", name)], &mut counting());
+            let (loaded, repairs) = ContractSet::load(vec![local("1", name), local("2", name)], &mut counting(), LOWERCASE);
             assert_eq!(filenames(&loaded.cards), [name, renamed]);
             assert_eq!(
                 repairs,
@@ -2432,7 +3173,7 @@ mod tests {
     fn a_card_renamed_and_given_a_new_id_has_both_lines() {
         // The same card stored twice.
         let list = vec![local("x", "b.yaml"), local("x", "b.yaml")];
-        let (loaded, repairs) = ContractSet::load(list, &mut counting());
+        let (loaded, repairs) = ContractSet::load(list, &mut counting(), LOWERCASE);
         assert_eq!(loaded.cards, [local("x", "b.yaml"), local("n1", "b-2.yaml")]);
         // The second names the card as the page now shows it.
         assert_eq!(

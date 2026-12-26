@@ -5,7 +5,7 @@ use crate::components::{ContractCarder, ContractGrapher, HeldStrip, RepairedStri
 use crate::contract_set::{Contract, ContractSet, Repair};
 use crate::follow_sync::FollowSync;
 use crate::models::generate_id;
-use crate::utils::stored::{load, save, HeldLists, StoredList};
+use crate::utils::stored::{load, load_name_mode, save, HeldLists, StoredList};
 
 const CONTRACTS: StoredList = StoredList {
     key: "contracts",
@@ -27,9 +27,11 @@ const FOLLOW_EXCLUSIONS: StoredList = StoredList {
 /// Load contracts from localStorage, through the set: each is read again
 /// (its stored error is what the build that saved it said), and a list that
 /// breaks a rule of the set is put right. Gives what was changed with it.
+/// The set starts in the name mode the server last said, lowercase if it has
+/// said none; following asks the server again (`follow_sync.rs`).
 fn load_contracts(held: HeldLists) -> (ContractSet, Vec<Repair>) {
     let stored: Vec<Contract> = load(held, CONTRACTS, vec![]);
-    ContractSet::load(stored, &mut generate_id)
+    ContractSet::load(stored, &mut generate_id, load_name_mode())
 }
 
 #[component]
@@ -55,8 +57,9 @@ pub fn App() -> impl IntoView {
     // Not stored: the list as put right is what is saved from here on.
     let repairs = RwSignal::new(repairs);
 
-    // Following server files: fetches followed cards now and keeps the event
-    // stream open while anything is followed. Cards reach it through context.
+    // Following server files: asks the server its name mode, fetches followed
+    // cards and keeps the event stream open while anything is followed. Cards
+    // reach it through context.
     let followed_dirs = RwSignal::new(load(held, FOLLOWED_DIRS, vec![]));
     let follow_exclusions = RwSignal::new(load(held, FOLLOW_EXCLUSIONS, vec![]));
     let dirs_held = held.with_untracked(|h| h.iter().any(|h| h.list == FOLLOWED_DIRS));

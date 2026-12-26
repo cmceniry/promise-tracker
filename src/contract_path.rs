@@ -54,6 +54,14 @@ impl NameMode {
         }
     }
 
+    /// The mode of a name [`as_str`](NameMode::as_str) gives, as a client
+    /// reads what a server told it. Any other text names no mode.
+    pub fn parse(name: &str) -> Option<NameMode> {
+        [NameMode::Lowercase, NameMode::AsWritten]
+            .into_iter()
+            .find(|mode| mode.as_str() == name)
+    }
+
     /// The letters a name may hold, as the sentence of a refused character
     /// lists them.
     fn letters(self) -> &'static str {
@@ -432,6 +440,16 @@ mod tests {
     fn a_mode_has_a_name() {
         assert_eq!(NameMode::Lowercase.as_str(), "lowercase");
         assert_eq!(NameMode::AsWritten.as_str(), "as-written");
+    }
+
+    #[test]
+    fn a_mode_is_read_back_from_its_name_and_from_nothing_else() {
+        for mode in [NameMode::Lowercase, NameMode::AsWritten] {
+            assert_eq!(NameMode::parse(mode.as_str()), Some(mode));
+        }
+        for text in ["", "Lowercase", "as written", "as-written ", "\"lowercase\""] {
+            assert_eq!(NameMode::parse(text), None, "{:?}", text);
+        }
     }
 
     fn sentence(path: &str) -> String {
