@@ -11,12 +11,13 @@ use axum::{
 };
 use futures_util::StreamExt;
 use promise_tracker::contract_path::{ContractPath, DirPath, NameMode, NotAPath};
+use promise_tracker_store::{DirectoryEntry, EntryType, Refused};
 use std::convert::Infallible;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 
 use crate::static_files::serve_static_or_proxy;
-use crate::storage::{DirectoryEntry, EntryType, Refused, Storage};
+use crate::storage::Storage;
 use crate::validation::{validate_contract, ReportedProblem};
 use crate::watch::{BadQuery, FollowSet, WatchManager};
 
@@ -35,10 +36,10 @@ pub struct AppState {
 impl AppState {
     /// Must be called inside a Tokio runtime (the watcher spawns a task).
     pub fn new(storage: Storage, dev_mode: bool, dev_server_url: String) -> anyhow::Result<Self> {
-        let base_dir = storage.base_dir().to_path_buf();
+        let store = storage.store().clone();
         let names = storage.name_mode();
         let storage = Arc::new(tokio::sync::RwLock::new(storage));
-        let watcher = WatchManager::new(storage.clone(), base_dir)?;
+        let watcher = WatchManager::new(storage.clone(), store)?;
         Ok(Self {
             storage,
             names,
@@ -429,26 +430,38 @@ async fn static_file_handler(State(state): State<AppState>, uri: Uri) -> Respons
 /// GET /events?file=<path>&dir=<path> - Server-sent events for followed
 /// contracts. Each debounced batch of file changes is one event whose data is
 /// `{"added": [...], "changed": [...], "removed": [...]}`.
+///
+/// A query that is not taken is answered with the reason alone, as plain
+/// text: a path the name rule refuses, one with a link at it or on the way
+/// to it, or one the disk failed at.
 async fn follow_events(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
+    let not_taken = |status: StatusCode, reason: String| {
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from(reason))
+            .unwrap()
+    };
     let follow = match FollowSet::from_query(query.as_deref().unwrap_or(""), state.names) {
         Ok(follow) => follow,
         Err(bad) => {
-            // The reason alone, as plain text.
             let status = match &bad {
                 BadQuery::Refused(refused) => refused_status(refused, Way::Follow),
                 BadQuery::UnknownParameter(_) => StatusCode::BAD_REQUEST,
             };
-            return Response::builder()
-                .status(status)
-                .header(header::CONTENT_TYPE, "text/plain")
-                .body(Body::from(bad.to_string()))
-                .unwrap();
+            return not_taken(status, bad.to_string());
         }
     };
 
     // The subscription lives inside the stream, so the watches are released
     // when the client disconnects and axum drops the response body.
-    let events = state.watcher.subscribe(follow).await.map(|batch| {
+    let subscription = match state.watcher.subscribe(follow).await {
+        Ok(subscription) => subscription,
+        Err(refused) => {
+            return not_taken(refused_status(&refused, Way::Follow), refused.to_string());
+        }
+    };
+    let events = subscription.map(|batch| {
         let data = serde_json::to_string(&batch).unwrap_or_default();
         Ok::<_, Infallible>(Event::default().data(data))
     });
@@ -797,6 +810,35 @@ mod tests {
         }
     }
 
+    /// A directory closed to whoever is not root, and opened again when this
+    /// is dropped: an assertion that fails meanwhile leaves nothing behind
+    /// that cannot be deleted.
+    #[cfg(unix)]
+    struct Closed(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Closed {
+        /// `None` for whoever may read it all the same (root): the test has
+        /// nothing to show there.
+        fn new(path: std::path::PathBuf) -> Option<Closed> {
+            let closed = Closed(path);
+            closed.set(0o000);
+            std::fs::read_dir(&closed.0).is_err().then_some(closed)
+        }
+
+        fn set(&self, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode));
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            self.set(0o755);
+        }
+    }
+
     /// What `PUT /contracts/{path}` answers over `dir`.
     async fn put(
         dir: &BaseDir,
@@ -1127,6 +1169,129 @@ mod tests {
         }
     }
 
+    /// What `GET /events` answers `query`.
+    async fn follow(state: &AppState, query: &str) -> (StatusCode, String, String) {
+        let response = follow_events(State(state.clone()), RawQuery(Some(query.to_string()))).await;
+        let status = response.status();
+        let content_type = response.headers().get(header::CONTENT_TYPE).unwrap();
+        let content_type = content_type.to_str().unwrap().to_string();
+        // A stream that was taken has no end to read to.
+        if status == StatusCode::OK {
+            return (status, content_type, String::new());
+        }
+        parts(response).await
+    }
+
+    /// `docs/design/contract-store.md`, "Links": the tree the store's own
+    /// test has, asked through the handlers. No kind of link is there.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn get_and_the_follow_query_follow_no_link() {
+        use std::os::unix::fs::symlink;
+
+        let dir = BaseDir::new("get-links");
+        let outside = BaseDir::new("get-links-outside");
+        std::fs::create_dir(dir.0.join("real")).unwrap();
+        std::fs::write(dir.0.join("real/inside.yaml"), READABLE).unwrap();
+        std::fs::write(dir.0.join("plain.yaml"), READABLE).unwrap();
+        std::fs::write(outside.0.join("secret.yaml"), READABLE).unwrap();
+        // To a file and to a directory inside the base directory, out of it,
+        // one that loops and a broken one.
+        symlink("plain.yaml", dir.0.join("linkfile.yaml")).unwrap();
+        symlink("real", dir.0.join("linkdir")).unwrap();
+        symlink(outside.0.join("secret.yaml"), dir.0.join("out.yaml")).unwrap();
+        symlink(&outside.0, dir.0.join("outdir")).unwrap();
+        symlink("..", dir.0.join("real/loop")).unwrap();
+        symlink("nowhere.yaml", dir.0.join("broken.yaml")).unwrap();
+        let state = state(&dir);
+
+        let known = state.storage.read().await.list_contracts();
+        let known: Vec<&str> = known.iter().map(|path| path.as_str()).collect();
+        assert_eq!(known, ["plain.yaml", "real/inside.yaml"]);
+
+        let links = [
+            ("linkfile.yaml", "linkfile.yaml"),
+            ("linkdir", "linkdir"),
+            ("linkdir/inside.yaml", "linkdir"),
+            ("out.yaml", "out.yaml"),
+            ("outdir", "outdir"),
+            ("outdir/secret.yaml", "outdir"),
+            ("real/loop", "real/loop"),
+            ("real/loop/plain.yaml", "real/loop"),
+            ("real/loop/real/inside.yaml", "real/loop"),
+            ("broken.yaml", "broken.yaml"),
+        ];
+        for (path, link) in links {
+            assert_nothing_there(&state, path).await;
+
+            // The follow query is refused, of a file and of a directory.
+            let sentence = format!("'{}' is a link", link);
+            let mut queries = vec![format!("dir={}", path)];
+            if path.ends_with(".yaml") {
+                queries.push(format!("file={}&dir=real", path));
+            }
+            for query in queries {
+                let (status, content_type, body) = follow(&state, &query).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{}", query);
+                assert_eq!(content_type, "text/plain");
+                assert_eq!(body, sentence);
+            }
+        }
+
+        // No listing shows one.
+        let listing = list_contracts(State(state.clone()), HeaderMap::new()).await;
+        let (status, _, body) = parts(listing.into_response()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            r#"[{"name":"plain.yaml","type":"contract"},{"name":"real","type":"directory"}]"#
+        );
+        let (status, _, body) = get_from(&state, "real", HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, r#"[{"name":"inside.yaml","type":"contract"}]"#);
+
+        // What is really there is served, and followed. So is a path with
+        // nothing there, or with a file on the way: it is not watched.
+        let (status, _, body) = get_from(&state, "real/inside.yaml", HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK, "{}", body);
+        for query in ["file=real/inside.yaml&dir=real", "dir=nope", "file=plain.yaml/x.yaml"] {
+            let (status, content_type, _) = follow(&state, query).await;
+            assert_eq!(status, StatusCode::OK, "{}", query);
+            assert_eq!(content_type, "text/event-stream");
+        }
+    }
+
+    /// `docs/design/contract-store.md`, "Refusals": the disk failing is a
+    /// refusal of the follow query too.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn the_follow_query_answers_500_when_the_disk_fails() {
+        let dir = BaseDir::new("follow-disk");
+        std::fs::create_dir_all(dir.0.join("closed/sub")).unwrap();
+        std::fs::write(dir.0.join("closed/sub/a.yaml"), READABLE).unwrap();
+        std::fs::write(dir.0.join("b.yaml"), READABLE).unwrap();
+        let state = state(&dir);
+        let Some(_closed) = Closed::new(dir.0.join("closed")) else {
+            return;
+        };
+
+        for query in [
+            "dir=closed/sub",
+            "file=closed/sub/a.yaml",
+            "file=b.yaml&dir=closed/sub",
+        ] {
+            let (status, content_type, body) = follow(&state, query).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{}: {}", query, body);
+            assert_eq!(content_type, "text/plain");
+            assert!(body.starts_with("Failed to look at 'closed/sub': "), "{}", body);
+            // Where the base directory is stays the server's own.
+            for base in [dir.0.clone(), dir.0.canonicalize().unwrap()] {
+                assert!(!body.contains(base.to_str().unwrap()), "{}", body);
+            }
+            assert!(state.watcher.watched().is_empty(), "{}", query);
+        }
+    }
+
     #[test]
     fn a_refusal_has_one_status_for_each_way_in() {
         let refusals = [
@@ -1138,11 +1303,11 @@ mod tests {
             assert_eq!(refused_status(refused, Way::Put), StatusCode::BAD_REQUEST);
             assert_eq!(refused_status(refused, Way::Get), StatusCode::NOT_FOUND);
         }
-        // The follow query is refused for a name, and nothing else so far.
-        assert_eq!(
-            refused_status(&refusals[0], Way::Follow),
-            StatusCode::BAD_REQUEST
-        );
+        // The follow query is refused for a name and for a link. A file on
+        // the way it takes, and watches nothing.
+        for refused in &refusals[..2] {
+            assert_eq!(refused_status(refused, Way::Follow), StatusCode::BAD_REQUEST);
+        }
         let disk = Refused::Disk(anyhow::anyhow!("disk full"));
         for way in [Way::Put, Way::Follow, Way::Get] {
             assert_eq!(refused_status(&disk, way), StatusCode::INTERNAL_SERVER_ERROR);
@@ -1156,7 +1321,6 @@ mod tests {
 
         let dir = BaseDir::new("links");
         let outside = BaseDir::new("links-outside");
-        // Made after the scan, which would enter the links in the map.
         let state = state(&dir);
         std::fs::create_dir(dir.0.join("real")).unwrap();
         std::fs::write(dir.0.join("real/in.yaml"), "inside").unwrap();

@@ -1,473 +1,128 @@
-use anyhow::{Context, Result};
-use promise_tracker::contract_path::{ContractPath, DirPath, NameMode, NotAPath};
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::fmt;
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use anyhow::Result;
+use promise_tracker::contract_path::{ContractPath, DirPath, NameMode};
+use promise_tracker_store::{DirectoryEntry, Found, Refused, Store, There};
+use std::collections::BTreeSet;
+use std::path::Path;
 use tracing::warn;
 
-/// Type of directory entry
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EntryType {
-    Directory,
-    Contract,
-}
-
-/// A directory entry (contract or subdirectory)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DirectoryEntry {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub entry_type: EntryType,
-}
-
-/// Storage manager for contracts stored in the file system
+/// The contracts the server serves: the contract store, and over it the set
+/// of contract paths known to be there.
 ///
-/// What is a contract path is the core's one rule (`contract_path`): every
-/// call takes a path that has been through it, and every name on disk is
-/// asked it before it is scanned or listed.
+/// The store reads and writes the disk, and follows no link
+/// (`promise_tracker_store`). What is a contract path is the core's one rule
+/// (`contract_path`): every call takes a path that has been through it.
+///
+/// The set is what the startup walk found, kept in step with the disk by the
+/// watcher, by `GET` and by `PUT`. A contract is served only when it is in
+/// the set.
 pub struct Storage {
-    base_dir: PathBuf,
-    /// The name mode, fixed when the storage is made.
-    names: NameMode,
-    contracts: HashMap<ContractPath, PathBuf>, // relative_path -> absolute_path
+    store: Store,
+    contracts: BTreeSet<ContractPath>,
 }
 
-/// Write `content` to `path`, making the file if there is none. On Unix this
-/// fails when `path` is a link, so one put there after it was looked at is not
-/// written through.
-fn write_no_follow(path: &Path, content: &str) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
-    options.open(path)?.write_all(content.as_bytes())
-}
-
-/// Why a request was refused. Its `Display` is the reason alone; a handler
-/// gives it a status and puts its own words before it.
-#[derive(Debug)]
-pub enum Refused {
-    /// The name is not a contract path, or not a directory path.
-    NotAPath(NotAPath),
-    /// The path named is a link. Nothing was made or written.
-    Link(String),
-    /// The path named is on the way to the contract and is not a directory.
-    /// Nothing was made or written.
-    NotADirectory(String),
-    /// The disk failed.
-    Disk(anyhow::Error),
-}
-
-impl fmt::Display for Refused {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Refused::NotAPath(reason) => write!(f, "{}", reason),
-            Refused::Link(path) => write!(f, "'{}' is a link", path),
-            Refused::NotADirectory(path) => write!(f, "'{}' is not a directory", path),
-            Refused::Disk(error) => write!(f, "{}", error),
-        }
-    }
-}
-
-impl From<anyhow::Error> for Refused {
-    fn from(error: anyhow::Error) -> Self {
-        Refused::Disk(error)
-    }
-}
-
-/// Something on disk a scan did not take, and why.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PassedBy {
-    /// Where it is, from the base directory, as the disk spells it.
-    pub path: String,
-    pub reason: NotAPath,
-}
-
-/// Whether passing by `name`, at `path` on disk, for `reason` is said. The
-/// rule answers for a directory and for a file (`NotAPath::is_said_of`);
-/// nothing is said of what is neither, or is not there.
-pub(crate) fn is_said(reason: &NotAPath, name: &str, path: &Path) -> bool {
-    // Asked first as of a directory, the most that is ever said, so that a
-    // hidden name costs no look at the disk.
-    if !reason.is_said_of(name, true) {
-        return false;
-    }
-    let is_directory = path.is_dir();
-    (is_directory || path.is_file()) && reason.is_said_of(name, is_directory)
-}
-
-/// Where `path` (relative) is on disk.
-fn on_disk(base_dir: &Path, path: &str) -> PathBuf {
-    if path.is_empty() {
-        base_dir.to_path_buf()
-    } else {
-        base_dir.join(path)
-    }
-}
-
-/// Where `path` really lives, or `None` when it does not resolve (a broken
-/// symlink) or resolves outside the base directory.
-///
-/// `base_dir` must already be canonical, which `Storage::new` guarantees.
-pub(crate) fn resolve_within(path: &Path, base_dir: &Path) -> Option<PathBuf> {
-    let canonical = path.canonicalize().ok()?;
-    canonical.starts_with(base_dir).then_some(canonical)
-}
-
-/// Canonical path of every directory passed through on the way to `relative`,
-/// starting at the base directory and ending at `relative` itself.
-///
-/// Symlinks make a directory reachable in more than one shape - `sub/loop -> ..`,
-/// or a pair of sibling directories linking to each other - so a loop is a path
-/// whose target already appears earlier in this chain.
-fn canonical_chain(base_dir: &Path, relative: &DirPath) -> Vec<PathBuf> {
-    let mut chain = vec![base_dir.to_path_buf()];
-
-    let mut current = base_dir.to_path_buf();
-    for segment in relative.as_str().split('/').filter(|segment| !segment.is_empty()) {
-        current.push(segment);
-        match current.canonicalize() {
-            Ok(canonical) => {
-                chain.push(canonical.clone());
-                current = canonical;
-            }
-            Err(_) => break,
-        }
-    }
-
-    chain
-}
-
-/// One scan of a directory and everything below it.
-struct Scan<'a> {
-    base_dir: &'a Path,
-    names: NameMode,
-    /// The canonical path of every directory on the way down to the one
-    /// being scanned. A symlink resolving to one of those closes a loop and
-    /// is skipped; a symlink to a directory elsewhere in the tree is not a
-    /// loop and is scanned under its own name, so listings and loads agree
-    /// on it.
-    visiting: HashSet<PathBuf>,
-    found: HashMap<ContractPath, PathBuf>,
-    passed_by: Vec<PassedBy>,
-}
-
-impl Scan<'_> {
-    /// Recursively scan `dir` for contracts. Every name is asked the rule: one
-    /// it refuses is neither taken nor gone into.
-    fn directory(&mut self, dir: &DirPath) -> Result<()> {
-        // Backstop for a chain of symlinked diamonds, which multiplies paths
-        // without ever repeating one on the way down.
-        const MAX_DEPTH: usize = 64;
-        let current_dir = on_disk(self.base_dir, dir.as_str());
-        if self.visiting.len() > MAX_DEPTH {
-            warn!("Skipping directory nested deeper than {}: {:?}", MAX_DEPTH, current_dir);
-            return Ok(());
-        }
-
-        let entries = std::fs::read_dir(&current_dir)
-            .with_context(|| format!("Failed to read directory: {:?}", current_dir))?;
-
-        for entry in entries {
-            let entry = entry.context("Failed to read directory entry")?;
-            let path = entry.path();
-
-            // A name that is not text reads with a character the rule refuses.
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let child = match dir.child(&name, self.names) {
-                Ok(child) => child,
-                Err(reason) => {
-                    if is_said(&reason, &name, &path) {
-                        let path = if dir.is_root() {
-                            name.to_string()
-                        } else {
-                            format!("{}/{}", dir, name)
-                        };
-                        self.passed_by.push(PassedBy { path, reason });
-                    }
-                    continue;
-                }
-            };
-
-            let Some(canonical) = resolve_within(&path, self.base_dir) else {
-                // Only symlinks can fail to resolve or land outside the base
-                // directory, and either case is worth saying out loud once.
-                if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
-                    warn!(
-                        "Skipping symlink that is broken or points outside the base directory: {:?}",
-                        path
-                    );
-                }
-                continue;
-            };
-
-            if path.is_dir() {
-                if !self.visiting.insert(canonical.clone()) {
-                    warn!("Skipping symlink that loops back on itself: {:?}", path);
-                    continue;
-                }
-                self.directory(&child)?;
-                self.visiting.remove(&canonical);
-            } else if path.is_file() {
-                if let Ok(contract) = child.as_contract() {
-                    self.found.insert(contract, path);
-                }
-            }
-        }
-
-        Ok(())
+/// A refusal as an error, for the calls that give one.
+fn error(refused: Refused) -> anyhow::Error {
+    match refused {
+        Refused::Disk(error) => error,
+        refused => anyhow::anyhow!("{}", refused),
     }
 }
 
 impl Storage {
-    /// Create a new Storage instance with the given base directory
+    /// Open the store on the given base directory and walk it for contracts.
     ///
-    /// Logs, once each, what the scan passed by for its name.
+    /// Logs, once each, what the walk passed by: a link, a name the rule
+    /// refuses, a directory nested too deep.
     pub fn new(base_dir: impl AsRef<Path>) -> Result<Self> {
-        let base_dir = base_dir
-            .as_ref()
-            .canonicalize()
-            .context("Failed to canonicalize base directory")?;
-
-        if !base_dir.is_dir() {
-            anyhow::bail!("Base directory is not a directory: {:?}", base_dir);
-        }
-
-        let mut storage = Storage {
-            base_dir: base_dir.clone(),
-            names: NameMode::AsWritten,
-            contracts: HashMap::new(),
-        };
-
-        for passed in storage.scan_directory()? {
+        let store = Store::open(base_dir, NameMode::AsWritten)?;
+        let walked = store.walk(&DirPath::root()).map_err(error)?;
+        for passed in &walked.passed_by {
             warn!("Passing by '{}': {}", passed.path, passed.reason);
         }
-        Ok(storage)
+        Ok(Storage {
+            store,
+            contracts: walked.contracts.into_iter().collect(),
+        })
+    }
+
+    /// The store underneath.
+    pub fn store(&self) -> &Store {
+        &self.store
     }
 
     /// The name mode every path given to this storage is parsed in.
     pub fn name_mode(&self) -> NameMode {
-        self.names
-    }
-
-    /// Scan the base directory recursively for contracts, and give back what
-    /// was passed by for its name, in path order. Nothing of that is logged
-    /// here; the caller says it.
-    pub fn scan_directory(&mut self) -> Result<Vec<PassedBy>> {
-        let mut scan = Scan {
-            base_dir: &self.base_dir,
-            names: self.names,
-            visiting: HashSet::from([self.base_dir.clone()]),
-            found: HashMap::new(),
-            passed_by: Vec::new(),
-        };
-        let scanned = scan.directory(&DirPath::root());
-        let Scan {
-            found,
-            mut passed_by,
-            ..
-        } = scan;
-        self.contracts = found;
-        scanned?;
-        passed_by.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(passed_by)
+        self.store.name_mode()
     }
 
     /// List contents of a directory (non-recursive)
     /// Returns a list of directory entries with their types
     ///
-    /// An entry whose name the rule refuses is left out, and nothing is said
-    /// of it: every listing would say it again.
+    /// An entry that is a link, or whose name the rule refuses, is left out,
+    /// and nothing is said of it: every listing would say it again.
     pub fn list_directory(&self, dir: &DirPath) -> Result<Vec<DirectoryEntry>> {
-        let target_dir = on_disk(&self.base_dir, dir.as_str());
-
-        // Ensure the path is within base_dir for security
-        let canonical_target = target_dir
-            .canonicalize()
-            .context("Failed to canonicalize target directory")?;
-
-        if !canonical_target.starts_with(&self.base_dir) {
-            anyhow::bail!("Path is outside base directory");
+        match self.store.list(dir).map_err(error)? {
+            Some(entries) => Ok(entries),
+            None => anyhow::bail!("Path is not a directory: '{}'", dir),
         }
-
-        if !canonical_target.is_dir() {
-            anyhow::bail!("Path is not a directory: {:?}", canonical_target);
-        }
-
-        // Everything walked through to get here. A client following listings
-        // must never be handed an entry that leads back into this chain.
-        let chain = canonical_chain(&self.base_dir, dir);
-
-        if chain[..chain.len().saturating_sub(1)].contains(&canonical_target) {
-            anyhow::bail!("Symlink loop detected at: {:?}", canonical_target);
-        }
-
-        let mut entries = Vec::new();
-        let dir_entries = std::fs::read_dir(&canonical_target)
-            .with_context(|| format!("Failed to read directory: {:?}", canonical_target))?;
-
-        for entry in dir_entries {
-            let entry = entry.context("Failed to read directory entry")?;
-            let path = entry.path();
-
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let Ok(child) = dir.child(&name, self.names) else {
-                continue;
-            };
-
-            // Resolve rather than lstat, so a symlinked contract or directory
-            // is listed exactly as the scanner registers it. Broken links and
-            // links out of the tree drop out here.
-            let Some(canonical) = resolve_within(&path, &self.base_dir) else {
-                continue;
-            };
-
-            // A link back into the chain closes a loop. Leaving it out beats
-            // offering a directory that errors the moment it is opened.
-            if chain.contains(&canonical) {
-                continue;
-            }
-
-            let metadata = std::fs::metadata(&path).context("Failed to read entry metadata")?;
-
-            if metadata.is_dir() {
-                entries.push(DirectoryEntry {
-                    name: name.to_string(),
-                    entry_type: EntryType::Directory,
-                });
-            } else if metadata.is_file() && child.as_contract().is_ok() {
-                entries.push(DirectoryEntry {
-                    name: name.to_string(),
-                    entry_type: EntryType::Contract,
-                });
-            }
-        }
-
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(entries)
     }
 
     /// Get all contract paths, sorted - kept for backward compatibility
     pub fn list_contracts(&self) -> Vec<ContractPath> {
-        let mut contracts: Vec<ContractPath> = self.contracts.keys().cloned().collect();
-        contracts.sort();
-        contracts
+        self.contracts.iter().cloned().collect()
     }
 
     /// Load a contract by its path
     pub fn load_contract(&self, contract: &ContractPath) -> Result<String> {
-        let absolute_path = self
-            .contracts
-            .get(contract)
-            .ok_or_else(|| anyhow::anyhow!("Contract not found: {}", contract))?;
-
-        std::fs::read_to_string(absolute_path)
-            .with_context(|| format!("Failed to read contract file: {:?}", absolute_path))
+        if !self.contracts.contains(contract) {
+            anyhow::bail!("Contract not found: {}", contract);
+        }
+        match self.store.get(&contract.as_dir()).map_err(error)? {
+            Found::Contract(text) => Ok(text),
+            _ => anyhow::bail!("Contract not found: {}", contract),
+        }
     }
 
     /// Save a contract to the file system
     /// Creates directories as needed, and never goes through a link
     pub fn save_contract(&mut self, contract: &ContractPath, content: &str) -> Result<(), Refused> {
-        let look = |path: &Path| match std::fs::symlink_metadata(path) {
-            Ok(found) => Ok(Some(found)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(Refused::Disk(
-                anyhow::Error::new(e).context(format!("Failed to look at: {:?}", path)),
-            )),
-        };
-
-        // Look at each directory on the way, then the file, before making
-        // anything: a refusal leaves nothing behind. One at a time, so a way
-        // too long for the disk stops at the first name it will not take.
-        let mut missing_dirs = Vec::new();
-        for dir in contract.dir().way_down() {
-            let path = on_disk(&self.base_dir, dir);
-            match look(&path)? {
-                Some(found) if found.is_symlink() => {
-                    return Err(Refused::Link(dir.to_string()));
-                }
-                Some(found) if !found.is_dir() => {
-                    return Err(Refused::NotADirectory(dir.to_string()));
-                }
-                Some(_) => {}
-                None => missing_dirs.push(path),
-            }
-        }
-        let target_path = on_disk(&self.base_dir, contract.as_str());
-        if look(&target_path)?.is_some_and(|found| found.is_symlink()) {
-            return Err(Refused::Link(contract.to_string()));
-        }
-
-        for dir in missing_dirs {
-            std::fs::create_dir(&dir)
-                .with_context(|| format!("Failed to create directory: {:?}", dir))?;
-        }
-
-        // Write the file
-        write_no_follow(&target_path, content)
-            .with_context(|| format!("Failed to write contract file: {:?}", target_path))?;
-
-        // Update the contracts map
-        self.contracts.insert(contract.clone(), target_path);
-
+        self.store.write(contract, content)?;
+        self.contracts.insert(contract.clone());
         Ok(())
-    }
-
-    /// The canonical base directory every contract path is relative to.
-    pub fn base_dir(&self) -> &Path {
-        &self.base_dir
     }
 
     /// True when `contract` is in the path map.
     pub fn knows_contract(&self, contract: &ContractPath) -> bool {
-        self.contracts.contains_key(contract)
+        self.contracts.contains(contract)
     }
 
-    /// True when `contract` is a file on disk the scanner would accept:
-    /// it resolves inside the base directory (so a symlink out is refused).
+    /// True when a file is at `contract`, with no link at it or on the way
+    /// to it. One look at each segment and nothing read, so a contract that
+    /// is not text is there.
     pub fn contract_exists(&self, contract: &ContractPath) -> bool {
-        let path = on_disk(&self.base_dir, contract.as_str());
-        path.is_file() && resolve_within(&path, &self.base_dir).is_some()
+        matches!(self.store.look(&contract.as_dir()), Ok(There::File))
     }
 
     /// Add `contract` to the path map. Returns false if already there.
     pub fn register_contract(&mut self, contract: &ContractPath) -> bool {
-        if self.contracts.contains_key(contract) {
-            return false;
-        }
-        let path = on_disk(&self.base_dir, contract.as_str());
-        self.contracts.insert(contract.clone(), path);
-        true
+        self.contracts.insert(contract.clone())
     }
 
     /// Drop `contract` from the path map. Returns false if it was not there.
     pub fn forget_contract(&mut self, contract: &ContractPath) -> bool {
-        self.contracts.remove(contract).is_some()
+        self.contracts.remove(contract)
     }
 
-    /// True when `contract` names a contract the startup scan would have
-    /// registered had it existed then: a file on disk that resolves inside
-    /// the base directory and is not reached through a symlink loop.
+    /// True when `contract` may join the path map: a file is there, as
+    /// `contract_exists` says. With no link followed that is what the
+    /// startup walk would have found had it been there then, but for a
+    /// contract in a directory nested deeper than 64, which a walk does not
+    /// go into and this takes.
     pub fn is_scannable_contract(&self, contract: &ContractPath) -> bool {
-        if !self.contract_exists(contract) {
-            return false;
-        }
-        let dir = contract.dir();
-        if dir.is_root() {
-            return true;
-        }
-        // The scanner never walks through a directory twice on one way down.
-        let chain = canonical_chain(&self.base_dir, &dir);
-        let mut seen = HashSet::new();
-        chain.len() == dir.way_down().count() + 1 && chain.into_iter().all(|c| seen.insert(c))
+        self.contract_exists(contract)
     }
 
-    /// Add `contract` to the path map if the scanner would have found it.
+    /// Add `contract` to the path map if the walk would have found it.
     /// The map only follows the disk while something watches the file's
     /// directory, so a file created at any other time is picked up here.
     /// Returns whether the contract is now in the map.
@@ -484,25 +139,35 @@ impl Storage {
     /// Drop every contract below directory `dir` (all of them for the base
     /// directory), returning their paths.
     pub fn forget_contracts_under(&mut self, dir: &DirPath) -> Vec<ContractPath> {
-        let gone: Vec<ContractPath> = self
-            .contracts
-            .keys()
-            .filter(|contract| dir.is_above(contract))
-            .cloned()
-            .collect();
-        for contract in &gone {
-            self.contracts.remove(contract);
-        }
-        gone
+        self.forget_under(dir, |_, _| true)
     }
 
     /// Drop contracts below directory `dir` that are no longer on disk,
-    /// returning their paths.
+    /// returning their paths. One walk of `dir` says what is there; a
+    /// contract the walk does not give is looked at by its own name before
+    /// it is dropped. The walk gives the disk's spelling only, and until
+    /// #80's guard a contract may be known under another one, where the
+    /// file system does not tell case apart.
     pub fn forget_missing_under(&mut self, dir: &DirPath) -> Vec<ContractPath> {
+        let Some(on_disk) = self.on_disk_under(dir) else {
+            return Vec::new();
+        };
+        self.forget_under(dir, |storage, contract| {
+            on_disk.binary_search(contract).is_err() && !storage.contract_exists(contract)
+        })
+    }
+
+    /// Drop the contracts below `dir` that `is_gone` holds for, returning
+    /// their paths, sorted.
+    fn forget_under(
+        &mut self,
+        dir: &DirPath,
+        is_gone: impl Fn(&Storage, &ContractPath) -> bool,
+    ) -> Vec<ContractPath> {
         let gone: Vec<ContractPath> = self
             .contracts
-            .keys()
-            .filter(|contract| dir.is_above(contract) && !self.contract_exists(contract))
+            .iter()
+            .filter(|contract| dir.is_above(contract) && is_gone(self, contract))
             .cloned()
             .collect();
         for contract in &gone {
@@ -511,53 +176,37 @@ impl Storage {
         gone
     }
 
-    /// Scan directory `dir` the way startup does and add any contracts the
-    /// path map does not have yet, returning their paths. What the scan
-    /// passes by for its name is not said here: this runs on every subscribe
-    /// and for every directory the watcher sees change.
+    /// Walk directory `dir` the way startup does and add any contracts the
+    /// path map does not have yet, returning their paths. What the walk
+    /// passes by is not said here: this runs on every subscribe and for
+    /// every directory the watcher sees change.
     pub fn scan_new_under(&mut self, dir: &DirPath) -> Vec<ContractPath> {
-        let path = on_disk(&self.base_dir, dir.as_str());
-        let Some(canonical) = resolve_within(&path, &self.base_dir) else {
-            return Vec::new();
-        };
-        if !canonical.is_dir() {
-            return Vec::new();
-        }
-
-        // Seed the loop guard with the way down to `dir`, exactly as the full
-        // scan would have arrived here; a `dir` that closes a loop is skipped.
-        let chain = canonical_chain(&self.base_dir, dir);
-        if chain[..chain.len().saturating_sub(1)].contains(&canonical) {
-            return Vec::new();
-        }
-
-        let mut scan = Scan {
-            base_dir: &self.base_dir,
-            names: self.names,
-            visiting: chain.into_iter().collect(),
-            found: HashMap::new(),
-            passed_by: Vec::new(),
-        };
-        if let Err(e) = scan.directory(dir) {
-            warn!("Failed to scan {:?} for new contracts: {}", path, e);
-        }
-        let found = scan.found;
-
-        let mut added = Vec::new();
-        for (contract, path) in found {
-            if !self.contracts.contains_key(&contract) {
-                self.contracts.insert(contract.clone(), path);
-                added.push(contract);
-            }
-        }
-        added.sort();
+        let mut added = self.on_disk_under(dir).unwrap_or_default();
+        added.retain(|contract| self.contracts.insert(contract.clone()));
         added
+    }
+
+    /// The contract paths one walk finds under `dir`, sorted: none of them
+    /// when a link is on the way to `dir`, for nothing is there. `None`, with
+    /// a warning, when the disk failed, so what is there is not known.
+    fn on_disk_under(&self, dir: &DirPath) -> Option<Vec<ContractPath>> {
+        match self.store.walk(dir) {
+            Ok(walked) => Some(walked.contracts),
+            Err(Refused::Disk(e)) => {
+                warn!("Failed to scan '{}' for contracts: {}", dir, e);
+                None
+            }
+            Err(_) => Some(Vec::new()),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use promise_tracker::contract_path::NotAPath;
+    use promise_tracker_store::{PassedBy, Reason};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -644,118 +293,15 @@ mod tests {
         let names = listed(&storage, "");
 
         assert_eq!(names, vec!["plain".to_string(), "visible.yaml".to_string()]);
+
+        // Only a directory is listed.
+        assert!(storage.list_directory(&directory("visible.yaml")).is_err());
+        assert!(storage.list_directory(&directory("nope")).is_err());
     }
 
     #[cfg(unix)]
     fn symlink(original: impl AsRef<Path>, link: impl AsRef<Path>) {
         std::os::unix::fs::symlink(original, link).expect("create symlink");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn symlinks_are_scanned_and_listed_alike() {
-        let dir = TempDir::new();
-        dir.write("real/inside.yaml", "kind: Agent\n");
-        dir.write("plain.yaml", "kind: Agent\n");
-        symlink("real", dir.0.join("linkdir"));
-        symlink("plain.yaml", dir.0.join("linkfile.yaml"));
-
-        let storage = Storage::new(&dir.0).expect("storage");
-
-        // The scanner reaches contracts through both links...
-        assert_eq!(
-            known(&storage),
-            vec![
-                "linkdir/inside.yaml".to_string(),
-                "linkfile.yaml".to_string(),
-                "plain.yaml".to_string(),
-                "real/inside.yaml".to_string(),
-            ]
-        );
-
-        // ...and the listing shows the same links, rather than hiding entries
-        // that are nonetheless loadable.
-        let names = listed(&storage, "");
-        assert_eq!(
-            names,
-            vec![
-                "linkdir".to_string(),
-                "linkfile.yaml".to_string(),
-                "plain.yaml".to_string(),
-                "real".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn symlink_loop_is_walked_once_and_refused_by_listings() {
-        let dir = TempDir::new();
-        dir.write("sub/x.yaml", "kind: Agent\n");
-        symlink("..", dir.0.join("sub/loop"));
-
-        let storage = Storage::new(&dir.0).expect("storage");
-
-        // Without the visited set this registers the same file once per level
-        // the platform is willing to resolve.
-        assert_eq!(known(&storage), vec!["sub/x.yaml".to_string()]);
-
-        // The loop entry is left out of the listing, so a client walking the
-        // tree is never offered the way back in...
-        let names = listed(&storage, "sub");
-        assert_eq!(names, vec!["x.yaml".to_string()]);
-
-        // ...and asking for it directly is refused too.
-        assert!(storage.list_directory(&directory("sub/loop")).is_err());
-        assert!(storage.list_directory(&directory("sub/loop/sub")).is_err());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn mutually_linked_directories_terminate() {
-        // Neither link points at an ancestor of itself, so only tracking the
-        // descent path catches this: a/to_b/to_a/to_b/... is walkable forever.
-        let dir = TempDir::new();
-        dir.write("a/x.yaml", "kind: Agent\n");
-        dir.write("b/y.yaml", "kind: Agent\n");
-        symlink(dir.0.join("b"), dir.0.join("a/to_b"));
-        symlink(dir.0.join("a"), dir.0.join("b/to_a"));
-
-        let storage = Storage::new(&dir.0).expect("storage");
-
-        assert_eq!(
-            known(&storage),
-            vec![
-                "a/to_b/y.yaml".to_string(),
-                "a/x.yaml".to_string(),
-                "b/to_a/x.yaml".to_string(),
-                "b/y.yaml".to_string(),
-            ]
-        );
-
-        // The second hop back is where the loop closes, so it is neither
-        // listed nor reachable.
-        let names = listed(&storage, "a/to_b");
-        assert_eq!(names, vec!["y.yaml".to_string()]);
-        assert!(storage.list_directory(&directory("a/to_b/to_a")).is_err());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn symlinks_out_of_the_tree_and_broken_links_are_skipped() {
-        let dir = TempDir::new();
-        dir.write("base/ok.yaml", "kind: Agent\n");
-        dir.write("outside/secret.yaml", "kind: Agent\n");
-        symlink(dir.0.join("outside/secret.yaml"), dir.0.join("base/escape.yaml"));
-        symlink(dir.0.join("outside"), dir.0.join("base/escapedir"));
-        symlink("nowhere.yaml", dir.0.join("base/broken.yaml"));
-
-        let storage = Storage::new(dir.0.join("base")).expect("storage");
-
-        assert_eq!(known(&storage), vec!["ok.yaml".to_string()]);
-
-        let names = listed(&storage, "");
-        assert_eq!(names, vec!["ok.yaml".to_string()]);
     }
 
     #[test]
@@ -793,33 +339,33 @@ mod tests {
         dir.write(".hidden dir/inside.yaml", "kind: Agent\n");
         dir.write("notes.txt", "x");
         dir.write("my notes.txt", "x");
+        // A link is passed by too, and said.
+        #[cfg(unix)]
+        symlink("ok.yaml", dir.0.join("sub/linked.yaml"));
 
         let mut storage = Storage::new(&dir.0).expect("storage");
         assert_eq!(known(&storage), vec!["ok.yaml", "sub/ok.yml"]);
         assert_eq!(listed(&storage, ""), vec!["ok.yaml", "sub"]);
         assert_eq!(listed(&storage, "sub"), vec!["ok.yml"]);
 
-        // The scan gives back what it passed by; `Storage::new` logs it.
-        let character = |c| NotAPath::Character(c);
-        let passed_by = storage.scan_directory().expect("scan");
+        // The walk gives back what it passed by; `Storage::new` logs it.
+        let passed_by = |path: &str, reason| PassedBy {
+            path: path.to_string(),
+            reason,
+        };
+        let character = |c| Reason::Name(NotAPath::Character(c));
+        let walked = storage.store().walk(&DirPath::root()).expect("walk");
         assert_eq!(
-            passed_by,
+            walked.passed_by,
             vec![
-                PassedBy {
-                    path: "a b.yaml".to_string(),
-                    reason: character(' '),
-                },
-                PassedBy {
-                    path: "my docs".to_string(),
-                    reason: character(' '),
-                },
-                PassedBy {
-                    path: "sub/c+d.yml".to_string(),
-                    reason: character('+'),
-                },
+                passed_by("a b.yaml", character(' ')),
+                passed_by("my docs", character(' ')),
+                passed_by("sub/c+d.yml", character('+')),
+                #[cfg(unix)]
+                passed_by("sub/linked.yaml", Reason::Link),
             ]
         );
-        assert_eq!(known(&storage), vec!["ok.yaml", "sub/ok.yml"]);
+        assert_eq!(walked.contracts, storage.list_contracts());
 
         // A later scan for the watcher takes no more than startup did.
         assert!(storage.scan_new_under(&DirPath::root()).is_empty());
@@ -828,19 +374,41 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn adoption_refuses_symlinks_out_and_loops() {
+    fn a_link_is_not_adopted_of_any_kind() {
         let dir = TempDir::new();
         dir.write("base/sub/x.yaml", "kind: Agent\n");
         dir.write("outside/secret.yaml", "kind: Agent\n");
         let mut storage = Storage::new(dir.0.join("base")).expect("storage");
 
+        // To a file and to a directory inside the base directory, out of it,
+        // one that loops and a broken one.
+        symlink("sub/x.yaml", dir.0.join("base/inside.yaml"));
+        symlink("sub", dir.0.join("base/linked"));
         symlink(dir.0.join("outside/secret.yaml"), dir.0.join("base/escape.yaml"));
+        symlink(dir.0.join("outside"), dir.0.join("base/away"));
         symlink("..", dir.0.join("base/sub/loop"));
+        symlink("nowhere.yaml", dir.0.join("base/broken.yaml"));
         dir.write("base/sub/y.yaml", "kind: Agent\n");
 
-        assert!(!storage.adopt_contract(&contract("escape.yaml")));
-        assert!(!storage.adopt_contract(&contract("sub/loop/sub/y.yaml")));
+        for link in [
+            "inside.yaml",
+            "linked/x.yaml",
+            "escape.yaml",
+            "away/secret.yaml",
+            "sub/loop/sub/y.yaml",
+            "broken.yaml",
+        ] {
+            let link = contract(link);
+            assert!(!storage.contract_exists(&link), "{}", link);
+            assert!(!storage.is_scannable_contract(&link), "{}", link);
+            assert!(!storage.adopt_contract(&link), "{}", link);
+        }
         assert!(storage.adopt_contract(&contract("sub/y.yaml")));
+
+        // Nor does a later scan take one.
+        assert!(storage.scan_new_under(&DirPath::root()).is_empty());
+        assert!(storage.scan_new_under(&directory("linked")).is_empty());
+        assert_eq!(known(&storage), vec!["sub/x.yaml", "sub/y.yaml"]);
     }
 
     #[test]
@@ -868,21 +436,163 @@ mod tests {
         );
     }
 
+    /// The walk gives the disk's spelling. A contract known under another
+    /// one, where the file system does not tell case apart, is not missing
+    /// until its file is.
+    #[test]
+    fn a_contract_known_under_another_spelling_is_missing_when_its_file_is() {
+        let dir = TempDir::new();
+        dir.write("sub/b.yaml", "kind: Agent\n");
+        let mut storage = Storage::new(&dir.0).expect("storage");
+        let other = contract("SUB/b.yaml");
+        if !storage.adopt_contract(&other) {
+            println!("this file system tells case apart: the test does not apply");
+            return;
+        }
+        assert!(storage.forget_missing_under(&DirPath::root()).is_empty());
+        assert!(storage.forget_missing_under(&directory("SUB")).is_empty());
+        assert_eq!(known(&storage), vec!["SUB/b.yaml", "sub/b.yaml"]);
+
+        std::fs::remove_file(dir.0.join("sub/b.yaml")).unwrap();
+        assert_eq!(
+            storage.forget_missing_under(&DirPath::root()),
+            vec![other, contract("sub/b.yaml")]
+        );
+    }
+
     #[test]
     #[cfg(unix)]
-    fn a_write_does_not_follow_a_link() {
+    fn a_contract_or_a_directory_that_became_a_link_is_missing() {
         let dir = TempDir::new();
-        dir.write("real.yaml", "kept");
-        symlink("real.yaml", dir.0.join("link.yaml"));
-        symlink("nowhere.yaml", dir.0.join("dangling.yaml"));
+        dir.write("a.yaml", "kind: Agent\n");
+        dir.write("b.yaml", "kind: Agent\n");
+        dir.write("sub/c.yaml", "kind: Agent\n");
+        dir.write("elsewhere/c.yaml", "kind: Agent\n");
+        let mut storage = Storage::new(&dir.0).expect("storage");
 
-        let read = |name| std::fs::read_to_string(dir.0.join(name)).unwrap();
-        assert!(write_no_follow(&dir.0.join("link.yaml"), "new").is_err());
-        assert!(write_no_follow(&dir.0.join("dangling.yaml"), "new").is_err());
-        assert_eq!(read("real.yaml"), "kept");
-        assert!(!dir.0.join("nowhere.yaml").exists());
+        std::fs::remove_file(dir.0.join("a.yaml")).unwrap();
+        symlink("b.yaml", dir.0.join("a.yaml"));
+        std::fs::remove_dir_all(dir.0.join("sub")).unwrap();
+        symlink("elsewhere", dir.0.join("sub"));
 
-        write_no_follow(&dir.0.join("real.yaml"), "new").unwrap();
-        assert_eq!(read("real.yaml"), "new");
+        assert!(storage.load_contract(&contract("a.yaml")).is_err());
+        assert!(storage.load_contract(&contract("sub/c.yaml")).is_err());
+        assert_eq!(
+            storage.forget_missing_under(&directory("sub")),
+            vec![contract("sub/c.yaml")]
+        );
+        assert_eq!(
+            storage.forget_missing_under(&DirPath::root()),
+            vec![contract("a.yaml")]
+        );
+        assert_eq!(known(&storage), vec!["b.yaml", "elsewhere/c.yaml"]);
+    }
+
+    #[test]
+    fn a_contract_that_is_not_text_is_there() {
+        let dir = TempDir::new();
+        dir.write("sub/ok.yaml", "kind: Agent\n");
+        let mut storage = Storage::new(&dir.0).expect("storage");
+        std::fs::write(dir.0.join("sub/bad.yaml"), [0xff, 0xfe]).unwrap();
+
+        let bad = contract("sub/bad.yaml");
+        assert!(storage.contract_exists(&bad));
+        assert!(storage.is_scannable_contract(&bad));
+        assert!(storage.adopt_contract(&bad));
+        // It is there, and it does not read.
+        assert!(storage.load_contract(&bad).is_err());
+        assert!(storage.forget_missing_under(&directory("sub")).is_empty());
+
+        // A directory at a contract path, and a file on the way, are not.
+        dir.write("sub/dir.yaml/in.yaml", "kind: Agent\n");
+        assert!(!storage.contract_exists(&contract("sub/dir.yaml")));
+        assert!(!storage.contract_exists(&contract("sub/ok.yaml/in.yaml")));
+        assert!(!storage.contract_exists(&contract("sub/nope.yaml")));
+    }
+
+    /// A directory closed to whoever is not root, and opened again when this
+    /// is dropped: an assertion that fails meanwhile leaves nothing behind
+    /// that cannot be deleted.
+    #[cfg(unix)]
+    struct Closed(PathBuf);
+
+    #[cfg(unix)]
+    impl Closed {
+        /// `None` for whoever may read it all the same (root): the test has
+        /// nothing to show there.
+        fn new(path: PathBuf) -> Option<Closed> {
+            let closed = Closed(path);
+            closed.set(0o000);
+            std::fs::read_dir(&closed.0).is_err().then_some(closed)
+        }
+
+        fn set(&self, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode));
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            self.set(0o755);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_rescan_that_cannot_read_a_directory_changes_nothing() {
+        let dir = TempDir::new();
+        dir.write("sub/a.yaml", "kind: Agent\n");
+        dir.write("sub/closed/b.yaml", "kind: Agent\n");
+        let mut storage = Storage::new(&dir.0).expect("storage");
+
+        dir.write("sub/new.yaml", "kind: Agent\n");
+        std::fs::remove_file(dir.0.join("sub/a.yaml")).unwrap();
+        let Some(closed) = Closed::new(dir.0.join("sub/closed")) else {
+            return;
+        };
+
+        // The walk fails whole: what is there is not known, so nothing is
+        // taken and nothing forgotten.
+        for under in [directory("sub"), DirPath::root(), directory("sub/closed")] {
+            assert!(storage.scan_new_under(&under).is_empty(), "{}", under);
+            assert!(storage.forget_missing_under(&under).is_empty(), "{}", under);
+        }
+        assert_eq!(known(&storage), vec!["sub/a.yaml", "sub/closed/b.yaml"]);
+
+        // Once it can be read, a rescan catches up.
+        drop(closed);
+        assert_eq!(
+            storage.scan_new_under(&directory("sub")),
+            vec![contract("sub/new.yaml")]
+        );
+        assert_eq!(
+            storage.forget_missing_under(&directory("sub")),
+            vec![contract("sub/a.yaml")]
+        );
+    }
+
+    #[test]
+    fn a_scan_adds_what_the_map_does_not_have() {
+        let dir = TempDir::new();
+        dir.write("a.yaml", "kind: Agent\n");
+        dir.write("sub/b.yaml", "kind: Agent\n");
+        let mut storage = Storage::new(&dir.0).expect("storage");
+
+        dir.write("sub/deep/d.yaml", "kind: Agent\n");
+        dir.write("sub/c.yaml", "kind: Agent\n");
+        dir.write("e.yaml", "kind: Agent\n");
+        assert_eq!(
+            storage.scan_new_under(&directory("sub")),
+            vec![contract("sub/c.yaml"), contract("sub/deep/d.yaml")]
+        );
+        assert!(storage.scan_new_under(&directory("sub")).is_empty());
+        assert!(storage.scan_new_under(&directory("nope")).is_empty());
+        assert!(storage.scan_new_under(&directory("a.yaml")).is_empty());
+        assert_eq!(
+            storage.scan_new_under(&DirPath::root()),
+            vec![contract("e.yaml")]
+        );
     }
 }

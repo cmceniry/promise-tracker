@@ -24,6 +24,7 @@ promise-tracker/
 ├── src/           # Core library - domain logic (Tracker, Agent, Behavior, Resolution)
 ├── api/           # REST API server (Axum + Tokio, port 8080)
 ├── cli/           # Command-line interface
+├── store/         # Contract store: the files on disk, one walk, no link followed
 ├── frontend/      # Leptos web UI (WASM, compiles with Trunk)
 ├── samples/       # Sample contract YAML files (local only; not tracked in git)
 ├── examples/      # Larger example contracts (e.g. kubernetes/)
@@ -180,7 +181,8 @@ just test-page        # Test what the page draws, in headless Chrome
   - `GET /contracts` - list the base directory (JSON, or HTML for browsers)
   - `GET /contracts/{path}` - a contract's YAML, or a subdirectory listing.
     The path is asked the one name rule (`contract_path.rs`); one it
-    refuses is 404, as if nothing were there
+    refuses, or with a link at it or on the way, is 404, as if nothing
+    were there
   - `PUT /contracts/{path}` - read (`contract::read`) and save a contract.
     The path is asked the same rule: `/`-separated segments of
     `a-z A-Z 0-9 - _ .`, none empty or starting with `.`, ending in `.yaml`
@@ -194,7 +196,8 @@ just test-page        # Test what the page draws, in headless Chrome
   - `GET /events?file=<path>&file=<path>&dir=<path>` - Server-Sent Events for
     followed contracts (`file`/`dir` repeatable; paths relative to
     `--base-dir` and asked the same rule, a `dir` as a directory path, so
-    `dir=sub/` is refused, 400; `dir=` alone follows the whole base dir).
+    `dir=sub/` is refused, 400; `dir=` alone follows the whole base dir;
+    a path with a link at it or on the way is refused, 400).
     One event per ~200 ms debounced batch, data:
     `{"added":[...],"changed":[...],"removed":[...]}` (sorted relative paths;
     `added` only for files under a followed `dir`). No history replay:
@@ -204,10 +207,17 @@ just test-page        # Test what the page draws, in headless Chrome
 - Use following via http://localhost:8080 with `just run-dev`; the API serves
   `/events` itself (Trunk's :3000 proxy for it is best-effort only).
 - The contract store (#70) is decided in `docs/design/contract-store.md`
-  and built in parts (#73 to #77, #80): one name rule (built: a name on
-  disk it refuses is not scanned, listed, served or followed), one walk, no
-  link followed, no path map. Read it before changing `storage.rs`,
-  `watch.rs` or the CLI's walk; the endpoints above are as the code is now.
+  and built in parts. Built: the name rule, and the crate `store/`
+  (`promise_tracker_store`), whose `Store` is the one thing that finds,
+  reads and writes the server's contract files: `get`, `write`, `walk`
+  (`list` until #75), and for the watcher `look`, `passed_by` and
+  `directory_on_disk`. It follows no link, and
+  asks the rule of every name on disk: a link or a refused name is not
+  scanned, listed, served or followed, and the startup log and the watcher say
+  `Passing by 'PATH': REASON`. `api`'s `Storage` is the path map over it
+  until #75. Left: #75 (no path map), #80, #76, #77. Read the doc before
+  changing `store/`, `storage.rs` or `watch.rs`; the endpoints above are as
+  the code is now.
 - Static file serving for frontend
 - Dev mode proxies to Trunk server (port 3000)
 
@@ -261,6 +271,10 @@ instance bases, non-ground wants, declared variables that can be anything,
 dependency loops, and goals not resolved in full. A goal kept but not looked
 at in full is printed as `note: …` and does not fail the run. The CLI reads
 files through `contract::read` and only formats what it returns.
+A file or directory named with `-f` is taken as given, whatever it is called.
+A directory is walked with the store's walk: inside it a dot-name, a link
+and a name the rule refuses are passed by, with
+`warning: PATH: passed by: REASON` on stderr for a link or a refused name.
 `--mark-bound` wraps substituted values in `<>` (see
 `docs/design/self-and-open-variables.md`). `--fold-alternatives` leaves out
 offers that are not kept where another offer keeps the same behavior (see
@@ -335,6 +349,7 @@ Run tests:
 cargo test                    # All workspace tests
 cargo test -p promise_tracker # Core library only
 cargo test -p api             # API tests only
+cargo test -p promise_tracker_store # The contract store only
 just test-page                # The page, in headless Chrome
 ```
 

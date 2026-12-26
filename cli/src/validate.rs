@@ -15,6 +15,7 @@ pub fn command(parameters: &Parameters) {
         Ok(todo) => todo,
         Err(e) => cli::abort(e),
     };
+    todo.warn_passed_by(&mut std::io::stderr());
     let found = validate(
         &todo.sorted(),
         &mut std::io::stdout(),

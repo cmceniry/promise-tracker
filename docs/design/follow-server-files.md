@@ -23,8 +23,11 @@ This is a base API server capability, not a server mode. There is no flag.
   path and of a `dir` as a directory path; `dir=` alone is the base
   directory. A path the rule refuses is `400`, with the rule's sentence as
   plain text. A trailing `/` is refused, so `dir=sub/` is no longer trimmed.
-  It is decided that the query is also refused when a link is in the way
-  (`contract-store.md`, "Refusals"); #74 builds that.
+  The query is also refused when a link is at a path it names or on the way
+  to one: `400`, with `'PATH' is a link` as plain text, and no watch is
+  taken (`contract-store.md`, "Refusals"). If the disk fails at a path it
+  names, the query is `500`, and no watch is taken. A path with nothing
+  there is taken, and not watched.
 - The browser opens one shared stream and **reconnects whenever its follow
   set changes**. On every connect/reconnect the browser refetches everything
   it follows (via the existing `GET /contracts/*path`), so the stream never
@@ -47,9 +50,27 @@ This is a base API server capability, not a server mode. There is no flag.
   - Followed **directory** → recursive watch. What is a contract under it is
     what the store's walk finds (`contract-store.md`): `.yaml`/`.yml` files
     whose names the name rule accepts, with hidden entries and every link
-    passed by. A watch is taken on a real directory only.
-    - *Until #74 lands*, a symlink is still followed if it resolves inside
-      the base dir, by the scan and by a watch.
+    passed by.
+  - A watch is taken on a real directory only, with no link on the way to
+    it: the store says where it is, as the disk spells it
+    (`directory_on_disk`).
+  - A link is skipped. One that appears under a watched directory reports
+    nothing, and the log says `Passing by 'PATH': it is a link`. A contract
+    or a directory that a link takes the place of is reported as `removed`.
+  - `notify` is configured not to follow links, so where it walks a
+    recursive watch itself (inotify on Linux, kqueue) it goes into no linked
+    directory. FSEvents on a Mac ignores the setting and reports by real
+    path. Where the debouncer keeps a file-id cache to stitch renames (on a
+    Mac and on Windows; on Linux it keeps none), the cache's own walk of a
+    watched tree still follows links and stats what it finds. It reads no
+    contract and takes no watch.
+  - *Until #80 lands*, where the file system does not tell case apart, a
+    directory can be followed under two spellings (`dir=sub` and
+    `dir=SUB`). The operating system would not tell two watches on it
+    apart, so the watcher keeps one watch for the directory, with both
+    names. Each subscriber hears of a change under the name it asked by,
+    and one leaving takes nothing from the other. #80's guard refuses the
+    other spelling.
 - Watches are **shared and reference-counted** across connected clients and
   dropped when the last subscriber disconnects.
 - The store keeps no path map, and every read looks at the disk
@@ -76,9 +97,8 @@ This is a base API server capability, not a server mode. There is no flag.
   ending in `.yaml` or `.yml`. A name on disk is asked it too, so a file or
   directory it refuses, for a space say, is not listed, served or followed.
   `PUT` refuses to write over a link, or under a link or a file (#72).
-  - *Until #74 lands*, what reads the disk still follows a link: a contract
-    reached through a link inside the base dir is listed, served and
-    followed.
+  Nothing that reads the disk follows a link either (#74): a contract
+  reached through one is not listed, served or followed.
 
 ## Frontend
 

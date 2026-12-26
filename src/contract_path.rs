@@ -137,6 +137,12 @@ impl ContractPath {
             None => DirPath::root(),
         }
     }
+
+    /// The same path as a directory path, which every contract path is: what
+    /// to ask with when the name cannot say which of the two is there.
+    pub fn as_dir(&self) -> DirPath {
+        DirPath(self.0.clone())
+    }
 }
 
 /// A path that names a directory, relative to the base directory. The empty
@@ -493,6 +499,10 @@ mod tests {
         // A directory named as a contract is not above itself.
         assert!(!dir("a.yaml").is_above(&contract("a.yaml")));
         assert!(dir("a.yaml").is_above(&contract("a.yaml/b.yaml")));
+
+        let both = contract("sub/a.yaml").as_dir();
+        assert_eq!(both, dir("sub/a.yaml"));
+        assert_eq!(both.as_contract(), Ok(contract("sub/a.yaml")));
 
         assert_eq!(contract("sub/b.yml").to_string(), "sub/b.yml");
         assert_eq!(dir("sub").to_string(), "sub");

@@ -22,6 +22,7 @@ COPY src/ src/
 COPY api/ api/
 COPY cli/ cli/
 COPY frontend/ frontend/
+COPY store/ store/
 
 # Build frontend WASM bundle
 WORKDIR /build/frontend

@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 promise_tracker = { path = "../" }
+promise_tracker_store = { path = "../store" }
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
@@ -22,9 +23,6 @@ notify = "8"
 notify-debouncer-full = "0.7.0"
 futures-util = "0.3"
 form_urlencoded = "1"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [dev-dependencies]
 headless_chrome = "1.0"

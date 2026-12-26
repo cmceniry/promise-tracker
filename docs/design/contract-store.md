@@ -1,7 +1,7 @@
 # The contract store
 
-**Status**: Decided (issue #71). #72 and #73 are built; #74 to #77 and #80
-build the rest
+**Status**: Decided (issue #71). #72, #73 and #74 are built; #75 to #77 and
+#80 build the rest
 **Date**: 2026-12-25 (the owner's decisions are of 2026-12-05)
 
 ## Goal
@@ -22,7 +22,7 @@ small interface, not only the fixes.
 ## Why
 
 This is the code as it stood when the decisions were made (5713ba8). Each
-part below changes its share of it; #72 and #73 have landed.
+part below changes its share of it; #72, #73 and #74 have landed.
 
 What counted as a contract path, and how a directory was walked, was decided
 where each caller stood. Nine ways in (the startup scan, the listing's
@@ -180,7 +180,19 @@ write over or through one is an error. Support may come back much later
   follow a link (`O_NOFOLLOW` on Unix). No more than that: the store does
   not defend against a directory being swapped for a link between the look
   and the write. #72 built this.
-- The watcher takes a watch on a real directory only.
+- A read is the same. Each segment on the way is looked at without
+  following, and a contract is opened so that the last step does not follow
+  a link. The store does not defend against a directory swapped for a link
+  between the look and the read either.
+- The watcher takes a watch on a real directory only. `notify` is configured
+  not to follow links (`follow_symlinks` off), so where it walks a recursive
+  watch itself (inotify on Linux, kqueue) it goes into no linked directory.
+  FSEvents on a Mac ignores the setting and reports by real path, so the
+  setting is not under test on a Mac.
+- One thing still goes through a link. Where the debouncer keeps a file-id
+  cache to stitch renames (on a Mac and on Windows; on Linux it keeps
+  none), the cache's own walk of a watched tree follows links and stats
+  what it finds. It reads no contract and takes no watch.
 
 Why: the server will be reached from beyond localhost, and a write through a
 link goes wherever the link points. Following a link safely when reading was
@@ -274,7 +286,8 @@ browser's storage, and is in lowercase mode until it has heard one (#76;
 ## The interface
 
 `Store` is opened on a base directory with a name mode, and answers three
-calls. It keeps no path map and reads the disk each time.
+calls. It keeps no path map and reads the disk each time. Opening it is the
+one place a link is resolved: the base directory's own.
 
 - **`get(&DirPath)`** looks at a path once and gives one of three things:
   `Found::Contract(text)`, `Found::Directory(entries)` or `Found::Nothing`.
@@ -290,6 +303,40 @@ calls. It keeps no path map and reads the disk each time.
 - **`walk(&DirPath)`** gives the contract paths under a directory, sorted,
   and beside them what it passed by and why (below). The startup scan, the
   watcher and the CLI call it; a listing is the same code, one level deep.
+
+Until #75 there is a fourth, `list(&DirPath)`: the directory half of `get`
+alone. It gives the entries when a directory is there, and reads no file
+when one is not. `api`'s `Storage` lists with it, so that a contract asked
+for as a directory is not read only to be dropped.
+
+Three smaller calls are for the watcher, which hears of paths from the
+operating system and not from a walk (#74):
+
+- **`look(&DirPath)`** says what is at a path, and reads nothing: no
+  file's text and no directory's listing, only a look at each segment on
+  the way that does not follow. It gives `There::Nothing`, `There::File` (a
+  file at a contract path, whether or not it reads) or `There::Directory`,
+  and refuses a link as `get` does. `get` is built on it. The watcher asks
+  it whether the contract an event names is there, and whether a watched
+  directory still is. That must cost no listing and no read, however many
+  contracts one directory holds.
+- **`directory_on_disk(&DirPath)`** says where a directory is, as the disk
+  spells it, or that none is there. It is the one call that hands out a
+  path below the base directory, and it is asked only when a watch is
+  taken. It goes down as `look` does and refuses a link as `look` does. For
+  each segment it reads the listing of the directory above and takes the
+  name as listed: the name asked for when it is listed, else the one name
+  that differs from it only in the case of ASCII letters, else the name as
+  asked. So where the file system does not tell case apart, `sub` and `SUB`
+  give one path, and the watcher takes one watch for the directory. A
+  directory on the way that may be gone through and not listed gives no
+  spelling, and the segment in it stays as asked, so it can still be
+  followed. It resolves nothing: there is no `canonicalize` in it.
+- **`passed_by(&str)`** says what a walk would say of one path as the disk
+  spells it: the first thing on the way to it, or at it, that is a link or
+  has a name the rule refuses, if a walk says so (below). An event may name
+  a path the rule refuses, which no other call takes. So what the watcher
+  says is decided where the walk decides it.
 
 `get` adopts nothing. A file made while nothing watched it is served because
 every read looks at the disk.
@@ -339,6 +386,11 @@ turn it into a status in one place (#77).
 | nothing there | n/a | `404` |
 | the disk failed | `500` | `500` |
 
+- When the disk fails, the sentence says what was being done, to which
+  path from the base directory, and what the disk said:
+  `Failed to look at 'sub/closed': Permission denied (os error 13)`. It
+  never says where the base directory is. `PUT` puts
+  `Failed to save contract: ` before it.
 - For `PUT` the sentence is `Cannot save contract: REASON`, in the three
   forms `PUT` answers in (`contract-reading.md` §8). The follow query answers
   the reason alone, as plain text.
@@ -371,22 +423,34 @@ A walk passes by, and does not go into:
 | a `.yaml` or `.yml` file, or a directory, whose name the rule refuses: a character, or a capital in lowercase mode | a warning that names it |
 | a directory nested deeper than 64 | a warning, as before |
 
+Each name is asked in that order. So a hidden link is passed by without a
+word, and a link whose name the rule refuses is said as a link. A directory
+is nested deeper than 64 when its path has more than 64 segments.
+
 The walk does not log. It gives back what it passed by, each with its
 reason, beside the contract paths, and the caller says it:
 
-- **The server, at start**: the startup log prints each once.
+- **The server, at start**: the startup log prints each once, as a warning:
+  `Passing by 'PATH': REASON`.
 - **The server's watcher**: when an event arrives for something that is
-  there and is a link or a refused name, under a watched directory. A file
-  saved often under a refused name is logged on each save.
-- **The CLI**: stderr, once per run.
+  there and is a link or a refused name, under a watched directory, in the
+  same sentence. A file saved often under a refused name is logged on each
+  save. What the watcher's own walks pass by is not said again.
+- **The CLI**: stderr, once per run: `warning: PATH: passed by: REASON`,
+  where `PATH` starts with the directory as it was named.
 - A listing says nothing, or every `GET` of a directory would repeat it.
+
+`REASON` is the rule's sentence for a refused name (above), `it is a link`
+for a link, and `it is nested deeper than 64 directories`.
 
 ## The CLI
 
 - What is named on the command line is taken as given: a file whatever it is
   called, and a directory even if it is a dot-directory or a link.
 - Inside a directory it walks, a link, a dot-name and a name the rule
-  refuses are passed by. It uses the store's walk, on the directory named.
+  refuses are passed by. It uses the store's walk, on the directory named:
+  the directory is opened as a store of its own, so its own name, and the
+  way to it, are not asked anything.
 - The walk always asks the rule as written. The CLI has no name mode and
   needs no guard: it reads each file under the spelling its directory lists.
 - It reads its files in sorted order, as before. A directory that cannot be
@@ -410,7 +474,7 @@ reason, beside the contract paths, and the caller says it:
 | #71 | these decisions |
 | #72 | `PUT` refuses what is not a contract name, and never writes through a link (built first, in `api/src/storage.rs`, for `PUT` alone) |
 | #73 | the rule in the core, with the table as its test; every way in asks it; names on disk are asked too (built, with one mode) |
-| #74 | the crate and the one walk; no link is followed; the CLI uses it |
+| #74 | the crate and the one walk; no link is followed; the CLI uses it (built) |
 | #80 | the name mode, the guard, `--lowercase-names`, `GET /store` |
 | #75 | the map goes; the watcher remembers what it watches; `added` for a new file |
 | #76 | the editor asks the rule, in the server's mode |
@@ -419,11 +483,30 @@ reason, beside the contract paths, and the caller says it:
 #73 is built with one mode, as written: `NameMode` has that one case and
 `NotAPath` the first four. #80 adds lowercase and its refusal. #73 also gave
 the server `Refused`, with the cases there are so far, and the one function
-that gives a refusal its status (`api/src/server.rs`); #77 finishes both. The
-startup scan and the watcher say the names they pass by. Until #74, the CLI
-passes a refused file by without a word and still walks into a directory
-whatever its name, a dot-directory included; and a link is still followed
-when reading.
+that gives a refusal its status (`api/src/server.rs`); #77 finishes both.
+
+#74 is built. The crate is `store/`, and `Refused` lives there. `Store` has
+the three calls, `list`, and the three for the watcher. Nothing that reads
+or writes
+follows a link: the startup walk, a listing, `GET`, `PUT`, the follow query,
+the watcher and the CLI's walk all go through it. The startup log, the
+watcher and the CLI say what is passed by. A watch is taken only where the
+store says a real directory is, at the path the store gives for it.
+
+What is left:
+
+- #75: `api`'s `Storage` still keeps the path map over the store, with the
+  nine methods, and a contract is served only when it is in the map. The
+  watcher has no memory of its own yet.
+- #80: the name mode and the guard. Until then, where the file system does
+  not tell case apart, a directory can still be followed under two
+  spellings. The watcher keeps one watch for it with both names, each with
+  its own counts, so `Root::names` did not become a single count. The guard
+  refuses the other spelling, and then a watched directory has one name.
+- #76: the editor.
+- #77: `GET`'s statuses by the table. Until then `GET` answers the plain
+  `404` for everything it does not serve, a contract that cannot be read
+  included.
 
 Until a part lands, the code is as the part's issue describes it, and
 `follow-server-files.md` says which of its lines still describe the old way.

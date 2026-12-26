@@ -93,11 +93,11 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "headless_chrome",
- "libc",
  "mime_guess",
  "notify",
  "notify-debouncer-full",
  "promise_tracker",
+ "promise_tracker_store",
  "reqwest",
  "rust-embed",
  "serde",
@@ -401,6 +401,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "promise_tracker",
+ "promise_tracker_store",
  "schemars",
  "serde_json",
 ]
@@ -2081,6 +2082,18 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "promise_tracker_store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "promise_tracker",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
