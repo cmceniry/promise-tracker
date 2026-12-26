@@ -1,7 +1,7 @@
 # The contract store
 
-**Status**: Decided (issue #71). #72, #73 and #74 are built; #75 to #77 and
-#80 build the rest
+**Status**: Decided (issue #71). #72, #73, #74 and #80 are built; #75 to #77
+build the rest
 **Date**: 2026-12-25 (the owner's decisions are of 2026-12-05)
 
 ## Goal
@@ -22,7 +22,7 @@ small interface, not only the fixes.
 ## Why
 
 This is the code as it stood when the decisions were made (5713ba8). Each
-part below changes its share of it; #72, #73 and #74 have landed.
+part below changes its share of it; #72, #73, #74 and #80 have landed.
 
 What counted as a contract path, and how a directory was walked, was decided
 where each caller stood. Nine ways in (the startup scan, the listing's
@@ -92,7 +92,8 @@ own as well: axum's `Path` had decoded the string before they did.
 
 ### In code
 
-- `NameMode { Lowercase, AsWritten }`.
+- `NameMode { Lowercase, AsWritten }`. `as_str()` is the name a client is
+  told: `lowercase` or `as-written`.
 - `ContractPath::parse(text, mode)` and `DirPath::parse(text, mode)` give the
   path or the reason it is not one. Both are pure.
 - A value of one of those types is the only thing the store's calls accept,
@@ -100,6 +101,12 @@ own as well: axum's `Path` had decoded the string before they did.
 - The reason is a type, `NotAPath`, with a case for each of: an empty
   segment, a hidden segment, a character outside the rule, the extension, a
   capital in lowercase mode.
+- A capital letter is its own case, `Capital`, and never a character outside
+  the rule. The character's case holds the mode it was asked in, for the
+  letters its sentence lists.
+- A walk builds its paths a name at a time (`DirPath::child`). A capital in
+  the name is refused with the directory and the name, so the sentence names
+  the path from the base directory, as it does for a path a client sends.
 
 ### Which reason, and its sentence
 
@@ -161,6 +168,7 @@ As directory paths, where they differ:
 | `sub/`, `/sub`, `a//b` | refused: empty segment | the same |
 | `.git`, `sub/.cache`, `.`, `..`, `sub/..` | refused: hidden | the same |
 | `my docs` | refused: character | the same |
+| `Sub/`, `Sub/.cache`, `My docs` | refused: empty segment, hidden, character | the same, not capital |
 
 ## Links
 
@@ -226,23 +234,73 @@ tell case apart inside a container whose own file system does, so the parent
 is the wrong side of the mount.
 
 1. Take the first entry of the base directory, in name order, whose name has
-   an ASCII letter. Hidden names and links count, and nothing is followed.
-   Change the case of its name (to capitals if it has a lowercase letter,
-   else to lowercase) and ask for that spelling.
-   - Nothing answers: the file system tells case apart. **As written.**
+   an ASCII letter. Hidden names and links count, but for another server's
+   probe file (a name starting `.promise-tracker-probe-`, below), and
+   nothing is followed. Change the case of its name (to capitals if it has a
+   lowercase letter, else to lowercase) and ask for that spelling, with the
+   entry asked for under its own name before and after.
+   - The entry itself does not answer, before or after: it went after it was
+     listed, and what its other spelling did says nothing. List the
+     directory and choose again, at most 8 times. A directory that never
+     holds still is step 3.
+   - Nothing answers, and the three lookups say the same a second time: the
+     file system tells case apart. **As written.** (Said once and not
+     twice, the directory is listed again, as above.)
    - Something answers, and the listing holds that spelling as well: two
      entries, so it tells case apart. **As written.**
    - Something answers, and the listing does not hold that spelling: one
-     entry answered to both. **Lowercase.**
+     entry answered to both. **Lowercase.** It is believed when the three
+     lookups say the same a second time and a listing taken after them
+     still holds the entry and not that spelling. Otherwise the other
+     spelling may be a second entry made since the first listing, and the
+     directory is listed again, as above. A second entry made and removed
+     faster than these lookups can still be read as one; that errs to
+     lowercase, and the next start finds out again.
 2. If no entry has a letter (an empty directory among them), write a hidden
    probe file, `.promise-tracker-probe-<pid>`, ask for its name in capitals,
    and remove it. It answers: **lowercase**. It does not: **as written**.
 3. If neither can be done (the directory cannot be listed, or the probe
-   cannot be written), the mode is **lowercase**.
+   cannot be written, or it kept changing), the mode is **lowercase**.
+
+An entry that is listed and then gone must not be read as "nothing answers":
+on a file system that does not tell case apart, that would give as written,
+the fault the mode is there to remove. It happened as #80 was first built:
+two servers started at once on an empty directory each saw the other's probe
+file, and 3 starts in 184 found the wrong mode. So a probe file is never the
+entry chosen, and an entry is believed only while it is there. Asking for the
+entry once, after its other spelling, was not enough: with a file made and
+removed in a loop, 2 starts in 300 still caught it gone for the one lookup
+and back for the next. So it is asked before and after, and "nothing
+answers" is believed only when it is said twice; with that, none in 600.
 
 This needs no file identity (no inode), only a listing and a lookup, so it
 is the same on every platform. The probe is hidden so that a walk and the
 watcher pass it by without a word.
+
+In code this is the store's `find_name_mode(base_dir)`, which gives the mode
+and why (#80). Which entry is asked about, and under which spelling, is a
+function of the listing alone (`spelling_to_ask_for`), and what the three
+lookups come to is a function of what they said (`what_the_lookups_say`),
+each with its own test. The loop over them takes the disk as three questions
+(`settle_name_mode`), so its test has a disk whose entries go. A name that
+is not text is not asked about. The probe is made only if nothing is at its
+name, so it is written over nothing and through nothing.
+
+The server asks it once, at start, unless `--lowercase-names` is given, and
+logs the mode with why:
+
+- `Contract names: lowercase (--lowercase-names)`
+- `Contract names: lowercase ('Cargo.toml' also answers to 'CARGO.TOML' in the base directory)`
+- `Contract names: as written ('cargo.toml' does not answer to 'CARGO.TOML' in the base directory)`
+- `Contract names: as written ('A.YAML' and 'a.yaml' are both in the base directory)`
+- `Contract names: lowercase (a probe file in the base directory answers to its name in capitals)`,
+  or `as written (… does not answer …)`
+- `Contract names: lowercase (could not find out: REASON)`, where the reason
+  for a directory that never held still is
+  `the base directory kept changing while it was looked at`
+
+`Storage::new` is given the mode and does not find it, so a test says which
+mode it runs in and does not depend on the machine's file system.
 
 ### The guard
 
@@ -253,8 +311,9 @@ answers `a.yaml` with a file listed as `A.yaml`. So in both modes:
 **A request reaches a file or directory only when its parent's listing holds
 that exact spelling.** This is asked of every segment of the path that is
 there, directories on the way included. It costs one directory listing for
-each segment, on each request. A segment that is not there under any
-spelling is simply not there, and a write may make it.
+each segment that is there, read once for each request ("What it costs",
+below). A segment that is not there under any spelling is simply not there,
+and a write may make it.
 
 When the disk finds a segment under a spelling its directory does not list,
 the request is refused, and the answer names the spelling on disk:
@@ -265,6 +324,116 @@ sentence is `'sub/a.yaml' is not spelled that way on disk`.
 
 A walk and a listing need no guard: they give the spellings the directory
 lists.
+
+**Where it runs (#80).** On every request, and on everything the watcher is
+told:
+
+- `Store::reach` is a look at each segment and the guard. `get`, `list` and
+  `directory_on_disk` are built on it, and `write` asks the same of every
+  segment of the way that is there, the file included, before it makes
+  anything. So `GET`, `PUT` and the follow query, when it subscribes, are
+  guarded.
+- The watcher asks `reach` too: of every path an event names, and of a
+  watched directory an event names. The disk does not always name a path as
+  it lists it. After a rename that changes only the case of a name
+  (`mv ok.yaml OK.yaml`, where the file system does not tell case apart) an
+  event names the old spelling, and the old spelling still answers. As #80
+  was first built the watcher only looked, for the cost of a listing an
+  event; a follower then heard `changed` for `ok.yaml`, and its `GET` was
+  refused. So the watcher asks as a request does, and the cost is met
+  another way (below).
+- `passed_by` is not guarded and reads no listing. It says what a walk would
+  say of a name the disk gave.
+- `walk` is not guarded where it starts. Its callers give it a directory
+  they have just reached.
+
+**What it costs.** A listing for each segment that is there. A caller with
+many paths to ask about at once does not pay that for each: `Store::asking()`
+gives an `Asking`, one run of questions, which holds the listing of each
+directory it has had to read, as a set of names, for as long as it lives.
+There is one for each request (`reach`, `get`, `list` and
+`directory_on_disk` on the `Store` are each a run of one question), one for
+a subscription's whole follow set and one more to bring the path map in line
+once its watches are taken, one for each batch of events, and one for
+reading every contract at start. So a directory's listing is read once per
+request, per batch and at start, and twice per subscribe, however many names
+in it are asked about.
+
+An `Asking` is never kept across requests, subscriptions or batches. A
+listing it holds may be stale for the length of one run and no longer.
+Within a run, a name the disk finds that a held listing does not have (as
+asked, or in one other spelling) has that listing read once more before
+anything is said of it.
+
+Measured on a Mac, in a release build, with 3000 contracts in one directory:
+the server starts in 0.2 s, subscribing to all 3000 as `file=` takes 0.07 s,
+a burst that rewrites all 3000 is reported in 0.6 s, and one `GET` takes
+3.8 ms, of which the listing of 3000 names is 2.4 ms. Before there was a
+guard a `GET` took 0.25 ms; that is its price. As #80 was first built, with
+a listing read for every question, the start took 8 s and the subscribe 9 s.
+
+**What a follower hears of a rename in case alone**, where the file system
+does not tell case apart:
+
+- `mv ok.yaml OK.yaml`: `removed: ["ok.yaml"]`, for whoever follows the file
+  or a directory above it. It is never `changed`. As written, whoever
+  follows a directory above hears `added: ["OK.yaml"]` when the disk names
+  the new spelling in an event, which a Mac does; nothing is put in a name's
+  place when it does not. In lowercase mode `OK.yaml` is passed by, with the
+  warning.
+- `mv low Low`: `removed` for every contract known under `low/`, to whoever
+  follows the base directory, `low` or a file in it. A file made in `Low/`
+  afterwards is never reported under `low/`.
+
+So the path map holds no spelling the watcher has been told the disk no
+longer has. It is told of a rename only where a watch covers the directory
+renamed, and that was so before the guard for any rename (`mv low tmp`):
+
+- Whoever follows only something deeper (`dir=low/deep`, or a file there)
+  hears nothing of `mv low Low`. A `GET` then answers with the guard's
+  sentence, and the map keeps the old spelling until a subscribe or an
+  event covers it.
+- Whoever follows only `low`, or a file in it, hears nothing of the rename
+  back (`mv Low low`): the contracts stay removed for that follower until
+  each is touched, or it subscribes again.
+
+**A path that is not a contract path reaches no file, and nothing is said
+of one there.** The store passes by a file that is not at a contract path
+without a word (`notes.txt`), so the guard says nothing of how one is
+spelled: with `Notes.txt` on disk,
+`GET /contracts/notes.txt` is the plain not-found, as it is for `Notes.txt`,
+and a follow of `dir=notes.txt` is taken and watches nothing, as for any
+path with no directory at it. Such a file on the way to a path
+(`notes.txt/x.yaml`) is the same. The directories on the way are still
+asked about, and so is a file at a contract path. This goes by the path
+asked, not by the name on disk: `up.yaml` is a contract path, so with
+`UP.YAML` on disk it is answered with the spelling, though a walk passes
+`UP.YAML` by without a word. `PUT` needs that refusal.
+
+**The comparison** is one function of a spelling and a listing
+(`Listing::spelling_of`), which says one of three things: the listing holds
+the name as asked, it holds one other name that differs only in the case of
+ASCII letters, or it holds no one such name (none, or several). The name as
+asked is looked up in a set; the other spellings are looked for only when
+that misses. The last of the three is the `not spelled that way` sentence.
+It arises where the file system folds more than ASCII: a file named with the
+Kelvin sign answers to `k.yaml` on a Mac, and to `K.yaml` on a Mac volume
+that does tell case apart. There the guard refuses a name that was served
+before it: the one case, with the directory that cannot be listed, where a
+file system that tells case apart serves less than it did.
+
+**A link is said before a spelling.** `reach` looks at each segment first,
+and that refuses a link at the path or on the way, so a path through a link
+says only that it is a link. `write` says a link, and a file in the way, before a
+spelling.
+
+**A directory that cannot be listed.** One that may be gone into and not
+listed gives the guard nothing to compare a spelling with. A request for
+something that is there in it is refused as a failure of the disk:
+`Failed to list 'xo': Permission denied (os error 13)`. A look still sees
+through it, and a path in it with nothing there is still simply not there.
+The owner decided this on 2026-12-25; it undoes the last fix of #74, by
+which a follow below such a directory was taken.
 
 #71 put this as "in as-written mode one guard remains". It has to run in
 lowercase mode as well, or a file with a capital would be served under its
@@ -289,7 +458,8 @@ browser's storage, and is in lowercase mode until it has heard one (#76;
 calls. It keeps no path map and reads the disk each time. Opening it is the
 one place a link is resolved: the base directory's own.
 
-- **`get(&DirPath)`** looks at a path once and gives one of three things:
+- **`get(&DirPath)`** reaches a path once (below) and gives one of three
+  things:
   `Found::Contract(text)`, `Found::Directory(entries)` or `Found::Nothing`.
   It takes the wider of the two path types because the name cannot say which
   it will find. A file is given only when the path is a contract path too:
@@ -309,29 +479,41 @@ alone. It gives the entries when a directory is there, and reads no file
 when one is not. `api`'s `Storage` lists with it, so that a contract asked
 for as a directory is not read only to be dropped.
 
-Three smaller calls are for the watcher, which hears of paths from the
+Under those is **`reach(&DirPath)`** (#80): a look at each segment on the
+way that does not follow, and the guard. It says what is at a path:
+`There::Nothing`, `There::File` (a file at a contract path, whether or not
+it reads) or `There::Directory`. It refuses a link, and it refuses the path
+when a segment of it that is there is not in the listing of the directory
+above it under the spelling asked (`Refused::Spelling`). It reads no file,
+and one listing for each segment that is there. `get` reaches its path
+once, and `GET` asks `get` once: the contract it is given goes into the path
+map from that one answer, so no other spelling of a name enters the map.
+
+**`asking()`** gives an `Asking`, a run of questions that shares its
+listings ("What it costs", above), with `reach`, `get` and
+`directory_on_disk` as the `Store` has them. The watcher asks one for each
+batch and each subscription, and the start asks one for every contract it
+reads. `listings_read()` counts, for a test.
+
+`look` is private to the store (#80): what is at a path by a look at each
+segment, with no listing read and so no guard. A walk starts with it, of a
+directory its caller has reached, and it is what `reach` says of the base
+directory. The store's test `a_look_reads_no_listing` pins that it reads
+none. Until the watcher asked the guard it was the third of the watcher's
+calls; nothing outside the store asks it now.
+
+Two smaller calls are for the watcher, which hears of paths from the
 operating system and not from a walk (#74):
 
-- **`look(&DirPath)`** says what is at a path, and reads nothing: no
-  file's text and no directory's listing, only a look at each segment on
-  the way that does not follow. It gives `There::Nothing`, `There::File` (a
-  file at a contract path, whether or not it reads) or `There::Directory`,
-  and refuses a link as `get` does. `get` is built on it. The watcher asks
-  it whether the contract an event names is there, and whether a watched
-  directory still is. That must cost no listing and no read, however many
-  contracts one directory holds.
-- **`directory_on_disk(&DirPath)`** says where a directory is, as the disk
-  spells it, or that none is there. It is the one call that hands out a
-  path below the base directory, and it is asked only when a watch is
-  taken. It goes down as `look` does and refuses a link as `look` does. For
-  each segment it reads the listing of the directory above and takes the
-  name as listed: the name asked for when it is listed, else the one name
-  that differs from it only in the case of ASCII letters, else the name as
-  asked. So where the file system does not tell case apart, `sub` and `SUB`
-  give one path, and the watcher takes one watch for the directory. A
-  directory on the way that may be gone through and not listed gives no
-  spelling, and the segment in it stays as asked, so it can still be
-  followed. It resolves nothing: there is no `canonicalize` in it.
+- **`directory_on_disk(&DirPath)`** says where a directory is, or that none
+  is there. It is the one call that hands out a path below the base
+  directory, and it is asked only when a watch is taken. It reaches the
+  directory as a request does, so a link is refused, and so is a spelling
+  the disk does not have: where the file system does not tell case apart,
+  `sub` is given its path and `SUB` is refused. It puts nothing in a name's
+  place: the path given is the one asked for, which is the disk's. So a
+  watched directory has one name. It resolves nothing: there is no
+  `canonicalize` in it.
 - **`passed_by(&str)`** says what a walk would say of one path as the disk
   spells it: the first thing on the way to it, or at it, that is a link or
   has a name the rule refuses, if a walk says so (below). An event may name
@@ -365,10 +547,11 @@ anyway; elsewhere it was what the startup scan saw.
   `changed`. The editor treats the two alike (`frontend/src/follow.rs`,
   `plan_event`). A directly followed file that comes back is still
   `changed`.
-- The nine methods that kept the map (`knows_contract`, `contract_exists`,
-  `register_contract`, `forget_contract`, `is_scannable_contract`,
-  `adopt_contract`, `forget_contracts_under`, `forget_missing_under`,
-  `scan_new_under`), `scan_directory` and `list_contracts` go (#75).
+- The methods that keep the map (`knows_contract`, `register_contract`,
+  `forget_contract`, `forget_contracts_under`, `forget_missing_under`,
+  `scan_new_under`) and `list_contracts` go (#75). Three more went with #80,
+  when `GET` and the watcher came to ask the store what is at a path:
+  `contract_exists`, `is_scannable_contract` and `adopt_contract`.
 
 ## Refusals
 
@@ -398,7 +581,10 @@ turn it into a status in one place (#77).
   `Contract not found: REASON`. Every other `404` is the plain
   `Contract not found: PATH`, so the server does not describe what it passes
   by. (Before, the plain one read
-  `Contract not found: Contract not found: PATH`.)
+  `Contract not found: Contract not found: PATH`.) #80 built the two that
+  say why. Until #77 `GET` answers the plain `404` where the table has
+  `500` too: a contract that cannot be read, and a path below a directory
+  that cannot be listed.
 - `GET` of a directory is refused by the same table: a hidden directory
   answers as one that is not there.
 - `PUT` refuses what is not a contract name as well as text that is not a
@@ -406,10 +592,12 @@ turn it into a status in one place (#77).
 - The follow query asks the rule of each `file` (a contract path) and each
   `dir` (a directory path; `dir=` alone is the base directory). A trailing
   `/` is refused, so `dir=sub/` is no longer trimmed; the editor never sends
-  one. When it subscribes, each path is looked up on disk: a link in the way
-  or another spelling is `400`. A path that is not there is accepted, as
-  before, and so is a followed file whose directory is missing; it is not
-  watched. A link that appears later under a watch is passed by.
+  one. When it subscribes, each path is reached on disk (`Store::reach`): a
+  link in the way or another spelling is `400`, a failure of the disk is
+  `500`, and no watch is taken for any of the set. A path that is not there
+  is accepted, as before, and so is a followed file whose directory is
+  missing; it is not watched. A link that appears later under a watch is
+  passed by.
 
 ## Saying what is passed by
 
@@ -475,38 +663,45 @@ for a link, and `it is nested deeper than 64 directories`.
 | #72 | `PUT` refuses what is not a contract name, and never writes through a link (built first, in `api/src/storage.rs`, for `PUT` alone) |
 | #73 | the rule in the core, with the table as its test; every way in asks it; names on disk are asked too (built, with one mode) |
 | #74 | the crate and the one walk; no link is followed; the CLI uses it (built) |
-| #80 | the name mode, the guard, `--lowercase-names`, `GET /store` |
+| #80 | the name mode, the guard, `--lowercase-names`, `GET /store` (built) |
 | #75 | the map goes; the watcher remembers what it watches; `added` for a new file |
 | #76 | the editor asks the rule, in the server's mode |
 | #77 | one refusal type and one place for statuses; the docs and AGENTS.md describe the store |
 
-#73 is built with one mode, as written: `NameMode` has that one case and
-`NotAPath` the first four. #80 adds lowercase and its refusal. #73 also gave
-the server `Refused`, with the cases there are so far, and the one function
-that gives a refusal its status (`api/src/server.rs`); #77 finishes both.
+#73 was built with one mode, as written; #80 added lowercase and its
+refusal. #73 also gave the server `Refused`, with the cases there are so
+far, and the one function that gives a refusal its status
+(`api/src/server.rs`); #77 finishes both.
 
 #74 is built. The crate is `store/`, and `Refused` lives there. `Store` has
-the three calls, `list`, and the three for the watcher. Nothing that reads
-or writes
-follows a link: the startup walk, a listing, `GET`, `PUT`, the follow query,
+the three calls, `list`, and those for the watcher. Nothing that reads or
+writes follows a link: the startup walk, a listing, `GET`, `PUT`, the follow query,
 the watcher and the CLI's walk all go through it. The startup log, the
 watcher and the CLI say what is passed by. A watch is taken only where the
 store says a real directory is, at the path the store gives for it.
 
+#80 is built. The rule has its second mode, and the server is in one from
+its start: `--lowercase-names`, or what `find_name_mode` finds in the base
+directory. `GET /store` says which. The guard is `Store::reach`, under
+`get`, `list`, `directory_on_disk` and `write`, with `Refused::Spelling` for
+what it refuses, and the watcher asks it of what an event names. A run of
+questions shares its listings (`Asking`). `PUT`, `GET` and the follow query
+answer the two refusals about case as the table has them. A watched
+directory has one name: the watcher's `Root` holds it with one pair of
+counts, and `Storage::forget_missing_under` forgets what the walk does not
+give. `look` is private to the store.
+
 What is left:
 
 - #75: `api`'s `Storage` still keeps the path map over the store, with the
-  nine methods, and a contract is served only when it is in the map. The
-  watcher has no memory of its own yet.
-- #80: the name mode and the guard. Until then, where the file system does
-  not tell case apart, a directory can still be followed under two
-  spellings. The watcher keeps one watch for it with both names, each with
-  its own counts, so `Root::names` did not become a single count. The guard
-  refuses the other spelling, and then a watched directory has one name.
-- #76: the editor.
+  six methods. `GET` serves what the store's `get` gives and puts the
+  contract in the map; the watcher reports against the map, and has no
+  memory of its own yet.
+- #76: the editor. It does not read `GET /store` yet, and asks the rule as
+  written.
 - #77: `GET`'s statuses by the table. Until then `GET` answers the plain
-  `404` for everything it does not serve, a contract that cannot be read
-  included.
+  `404` for everything it does not serve but the two refusals about case,
+  a contract that cannot be read included.
 
 Until a part lands, the code is as the part's issue describes it, and
 `follow-server-files.md` says which of its lines still describe the old way.

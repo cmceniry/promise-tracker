@@ -25,9 +25,12 @@ This is a base API server capability, not a server mode. There is no flag.
   plain text. A trailing `/` is refused, so `dir=sub/` is no longer trimmed.
   The query is also refused when a link is at a path it names or on the way
   to one: `400`, with `'PATH' is a link` as plain text, and no watch is
-  taken (`contract-store.md`, "Refusals"). If the disk fails at a path it
-  names, the query is `500`, and no watch is taken. A path with nothing
-  there is taken, and not watched.
+  taken (`contract-store.md`, "Refusals"). So is a path that is on disk
+  under another spelling, where the file system does not tell case apart:
+  `400`, with `'SUB' is spelled 'sub' on disk`. If the disk fails at a path
+  it names, the query is `500`, and no watch is taken; a directory on the
+  way that cannot be listed is such a failure. A path with nothing there is
+  taken, and not watched.
 - The browser opens one shared stream and **reconnects whenever its follow
   set changes**. On every connect/reconnect the browser refetches everything
   it follows (via the existing `GET /contracts/*path`), so the stream never
@@ -52,8 +55,8 @@ This is a base API server capability, not a server mode. There is no flag.
     whose names the name rule accepts, with hidden entries and every link
     passed by.
   - A watch is taken on a real directory only, with no link on the way to
-    it: the store says where it is, as the disk spells it
-    (`directory_on_disk`).
+    it, reached under the spelling the disk has for it: the store says
+    where it is (`directory_on_disk`).
   - A link is skipped. One that appears under a watched directory reports
     nothing, and the log says `Passing by 'PATH': it is a link`. A contract
     or a directory that a link takes the place of is reported as `removed`.
@@ -64,13 +67,23 @@ This is a base API server capability, not a server mode. There is no flag.
     Mac and on Windows; on Linux it keeps none), the cache's own walk of a
     watched tree still follows links and stats what it finds. It reads no
     contract and takes no watch.
-  - *Until #80 lands*, where the file system does not tell case apart, a
-    directory can be followed under two spellings (`dir=sub` and
-    `dir=SUB`). The operating system would not tell two watches on it
-    apart, so the watcher keeps one watch for the directory, with both
-    names. Each subscriber hears of a change under the name it asked by,
-    and one leaving takes nothing from the other. #80's guard refuses the
-    other spelling.
+  - Where the file system does not tell case apart, a directory or a file
+    followed under another spelling than the disk's (`dir=SUB`, with `sub`
+    on disk) is refused when it is subscribed to (`contract-store.md`, "The
+    guard"). So a watched directory has one name. What an event names is
+    asked the same way, once for each batch: a contract is reported under
+    the spelling its directory lists, and under no other.
+  - A rename that changes only the case of a name, on such a file system:
+    `mv ok.yaml OK.yaml` is `removed` for `ok.yaml`, to whoever follows the
+    file or a directory above it, and `mv low Low` is `removed` for every
+    contract known under `low/`. Whoever follows a directory above hears
+    `added` for the new spelling when the disk names it in an event, as a
+    Mac does, unless the server is in lowercase mode, where a name with a
+    capital is passed by. Nothing is reported under the old spelling
+    afterwards. As with any rename of a directory, it is heard only where
+    a watch covers the directory renamed: a follower of something deeper
+    alone (`dir=low/deep`) hears nothing of `mv low Low`, and a follower of
+    `low` alone hears nothing of the rename back.
 - Watches are **shared and reference-counted** across connected clients and
   dropped when the last subscriber disconnects.
 - The store keeps no path map, and every read looks at the disk
@@ -84,8 +97,8 @@ This is a base API server capability, not a server mode. There is no flag.
     not silent.
   - A new file saved with `PUT` under a followed directory is `added`.
   - *Until #75 lands*, the server keeps a path map instead: it is updated
-    for anything the watcher observes, `GET` adopts any path the startup
-    scan would have accepted, each new subscription reconciles its followed
+    for anything the watcher observes, `GET` puts in it a contract it
+    serves, each new subscription reconciles its followed
     files and directories with the disk, a removed directory reports the
     contracts the map knew under it, and a file saved with `PUT` is
     `changed`.
@@ -98,7 +111,10 @@ This is a base API server capability, not a server mode. There is no flag.
   directory it refuses, for a space say, is not listed, served or followed.
   `PUT` refuses to write over a link, or under a link or a file (#72).
   Nothing that reads the disk follows a link either (#74): a contract
-  reached through one is not listed, served or followed.
+  reached through one is not listed, served or followed. The server is in
+  one of the two name modes from its start (#80): in lowercase mode the rule
+  has no `A-Z`, and in both a path is reached only under the spelling its
+  directory lists. `GET /store` says which mode it is.
 
 ## Frontend
 

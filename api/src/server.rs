@@ -11,7 +11,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use promise_tracker::contract_path::{ContractPath, DirPath, NameMode, NotAPath};
-use promise_tracker_store::{DirectoryEntry, EntryType, Refused};
+use promise_tracker_store::{DirectoryEntry, EntryType, Found, Refused};
 use std::convert::Infallible;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
@@ -185,12 +185,30 @@ fn get_nothing_there(wants_html: bool, path: &str) -> Response {
     get_error(wants_html, StatusCode::NOT_FOUND, message)
 }
 
-/// What `GET` answers for a `path` the name rule refuses: the same sentence
-/// as for nothing there, so the server does not describe what it passes by.
-fn get_refused(wants_html: bool, path: &str, reason: NotAPath) -> Response {
-    let message = format!("Contract not found: {}", path);
-    let status = refused_status(&Refused::NotAPath(reason), Way::Get);
-    get_error(wants_html, status, message)
+/// What `GET` answers for a `path` that is refused. The two reasons about
+/// case say why: a capital in lowercase mode, and another spelling on disk.
+/// Every other one has the same sentence as for nothing there, so the server
+/// does not describe what it passes by.
+fn get_refused(wants_html: bool, path: &str, refused: &Refused) -> Response {
+    let message = match refused {
+        Refused::NotAPath(NotAPath::Capital(_)) | Refused::Spelling { .. } => {
+            format!("Contract not found: {}", refused)
+        }
+        _ => format!("Contract not found: {}", path),
+    };
+    get_error(wants_html, refused_status(refused, Way::Get), message)
+}
+
+/// GET /store - Which name mode the server is in, as JSON whatever `Accept`
+/// names: `{"names":"lowercase"}` or `{"names":"as-written"}`. The object
+/// leaves room for more about the store.
+async fn get_store(State(state): State<AppState>) -> Response {
+    let body = serde_json::json!({ "names": state.names.as_str() });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
 }
 
 /// Render directory listing as HTML
@@ -416,6 +434,7 @@ pub fn create_router(state: AppState) -> Router {
             get(get_contract).put(put_contract),
         )
         .route("/events", get(follow_events))
+        .route("/store", get(get_store))
         .layer(cors_layer)
         // Fallback to static files for non-API routes
         .fallback(static_file_handler)
@@ -433,7 +452,7 @@ async fn static_file_handler(State(state): State<AppState>, uri: Uri) -> Respons
 ///
 /// A query that is not taken is answered with the reason alone, as plain
 /// text: a path the name rule refuses, one with a link at it or on the way
-/// to it, or one the disk failed at.
+/// to it, one spelled another way on disk, or one the disk failed at.
 async fn follow_events(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
     let not_taken = |status: StatusCode, reason: String| {
         Response::builder()
@@ -519,6 +538,13 @@ async fn list_contracts(State(state): State<AppState>, headers: HeaderMap) -> im
 /// name rule as a directory path: the name alone cannot say whether it is a
 /// directory or a contract. A file is served only when the path is a contract
 /// path too.
+///
+/// The store is then asked once what the path holds (`Store::get`): it
+/// reaches the path on disk, reading the listing of each directory on the way
+/// once, and gives the listing or the text, or why it is refused. Only a
+/// capital in lowercase mode and another spelling on disk are answered with
+/// their reason; every other refusal, a failure of the disk among them, is
+/// the plain not-found until #77.
 async fn get_contract(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
@@ -528,50 +554,51 @@ async fn get_contract(
 
     let dir = match DirPath::parse(&contract_id, state.names) {
         Ok(dir) => dir,
-        Err(reason) => return get_refused(wants_html, &contract_id, reason),
+        Err(reason) => {
+            return get_refused(wants_html, &contract_id, &Refused::NotAPath(reason));
+        }
     };
     let contract = dir.as_contract().ok();
 
-    // The path map follows the disk only while a watch covers the file, so a
-    // contract created at any other time is listed but not yet in the map.
-    if let Some(contract) = &contract {
-        let adoptable = {
-            let storage = state.storage.read().await;
-            !storage.knows_contract(contract) && storage.is_scannable_contract(contract)
-        };
-        if adoptable {
-            state.storage.write().await.adopt_contract(contract);
-        }
-    }
-
-    let storage = state.storage.read().await;
-
-    // First, check if it's a directory
-    if let Ok(entries) = storage.list_directory(&dir) {
-        // It's a directory, return the listing
-        if wants_html {
-            let current_path = (!dir.is_root()).then(|| dir.as_str());
-            let html = render_directory_html(&entries, current_path);
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                .body(Body::from(html))
-                .unwrap();
-        } else {
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::to_string(&entries).unwrap()))
-                .unwrap();
-        }
-    }
-
-    // Otherwise, try to load it as a contract file
-    let Some(contract) = contract else {
-        return get_nothing_there(wants_html, &contract_id);
+    let (found, is_known) = {
+        let storage = state.storage.read().await;
+        let is_known = contract
+            .as_ref()
+            .is_some_and(|contract| storage.knows_contract(contract));
+        (storage.store().get(&dir), is_known)
     };
-    match storage.load_contract(&contract) {
-        Ok(content) => {
+    let found = match found {
+        Ok(found) => found,
+        Err(Refused::Disk(_)) => return get_nothing_there(wants_html, &contract_id),
+        Err(refused) => return get_refused(wants_html, &contract_id, &refused),
+    };
+
+    match (found, contract) {
+        (Found::Directory(entries), _) => {
+            if wants_html {
+                let current_path = (!dir.is_root()).then(|| dir.as_str());
+                let html = render_directory_html(&entries, current_path);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                    .body(Body::from(html))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&entries).unwrap()))
+                    .unwrap()
+            }
+        }
+        (Found::Contract(content), Some(contract)) => {
+            // The path map follows the disk only while a watch covers the
+            // file, so a contract made at any other time is not yet in it.
+            // It goes in from this one answer: the path was reached, so no
+            // other spelling of a contract's name enters the map.
+            if !is_known {
+                state.storage.write().await.register_contract(&contract);
+            }
             if wants_html {
                 let html = render_contract_html(contract.as_str(), &content);
                 Response::builder()
@@ -587,8 +614,8 @@ async fn get_contract(
                     .unwrap()
             }
         }
-        // Not in the map, or not read: either way it is not served.
-        Err(_) => get_nothing_there(wants_html, &contract_id),
+        // Nothing there, or a file that is not a contract.
+        _ => get_nothing_there(wants_html, &contract_id),
     }
 }
 
@@ -621,7 +648,8 @@ async fn put_contract(
                 Err(reason) => return put_refused(form, &Refused::NotAPath(reason)),
             };
 
-            // Save the contract
+            // Save the contract. The store refuses a link in the way, and a
+            // path that is on disk under another spelling.
             let mut storage = state.storage.write().await;
             match storage.save_contract(&contract, &content) {
                 Ok(_) => {
@@ -821,8 +849,13 @@ mod tests {
         /// `None` for whoever may read it all the same (root): the test has
         /// nothing to show there.
         fn new(path: std::path::PathBuf) -> Option<Closed> {
+            Closed::to(path, 0o000)
+        }
+
+        /// The same, closed to `mode`, which takes its listing away.
+        fn to(path: std::path::PathBuf, mode: u32) -> Option<Closed> {
             let closed = Closed(path);
-            closed.set(0o000);
+            closed.set(mode);
             std::fs::read_dir(&closed.0).is_err().then_some(closed)
         }
 
@@ -850,7 +883,13 @@ mod tests {
     }
 
     fn state(dir: &BaseDir) -> AppState {
-        AppState::new(Storage::new(&dir.0).unwrap(), false, String::new()).unwrap()
+        state_in(dir, NameMode::AsWritten)
+    }
+
+    /// A server over `dir` that takes names in `mode`, as the switch or the
+    /// file system would have it.
+    fn state_in(dir: &BaseDir, mode: NameMode) -> AppState {
+        AppState::new(Storage::new(&dir.0, mode).unwrap(), false, String::new()).unwrap()
     }
 
     /// The same, from a server already running.
@@ -1016,6 +1055,387 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(content_type, "text/html; charset=utf-8");
         assert_eq!(body, render_error_html(StatusCode::NOT_FOUND, &sentence));
+    }
+
+    /// `GET` answers that `path` is not found for `reason`, in both of its
+    /// forms: the two refusals about case say why.
+    async fn assert_not_found_for(state: &AppState, path: &str, reason: &str) {
+        let sentence = format!("Contract not found: {}", reason);
+
+        let (status, content_type, body) = get_from(state, path, HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{}: {}", path, body);
+        assert_eq!(content_type, "text/plain");
+        assert_eq!(body, sentence);
+
+        let (status, content_type, body) = get_from(state, path, accept("text/html")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(content_type, "text/html; charset=utf-8");
+        assert_eq!(body, render_error_html(StatusCode::NOT_FOUND, &sentence));
+    }
+
+    /// The follow query is refused with `reason` alone, and takes no watch.
+    async fn assert_not_followed(state: &AppState, query: &str, reason: &str) {
+        let (status, content_type, body) = follow(state, query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{}: {}", query, body);
+        assert_eq!(content_type, "text/plain");
+        assert_eq!(body, reason);
+        assert!(state.watcher.watched().is_empty(), "{}", query);
+    }
+
+    /// The paths the server knows, sorted.
+    async fn known(state: &AppState) -> Vec<String> {
+        let known = state.storage.read().await.list_contracts();
+        known.iter().map(|path| path.to_string()).collect()
+    }
+
+    /// Whether the file system `dir` is on tells `probe` from `PROBE`: found
+    /// out by making one and looking for the other, following nothing.
+    fn tells_case_apart(dir: &std::path::Path) -> bool {
+        std::fs::write(dir.join("probe"), "").expect("probe");
+        let other = std::fs::symlink_metadata(dir.join("PROBE")).is_ok();
+        std::fs::remove_file(dir.join("probe")).expect("remove probe");
+        !other
+    }
+
+    /// `GET /store` through the router, with `Accept` as given.
+    async fn store_says(state: &AppState, accepts: Option<&str>) -> (StatusCode, String, String) {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let mut request = Request::builder().uri("/store");
+        if let Some(accepts) = accepts {
+            request = request.header(header::ACCEPT, accepts);
+        }
+        let request = request.body(Body::empty()).unwrap();
+        parts(create_router(state.clone()).oneshot(request).await.unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn the_store_says_which_name_mode_the_server_is_in() {
+        let dir = BaseDir::new("store-mode");
+        for (mode, body) in [
+            (NameMode::Lowercase, r#"{"names":"lowercase"}"#),
+            (NameMode::AsWritten, r#"{"names":"as-written"}"#),
+        ] {
+            let state = state_in(&dir, mode);
+            // As JSON, whatever is asked for.
+            for accepts in [
+                None,
+                Some("application/json"),
+                Some("text/html"),
+                Some("*/*"),
+            ] {
+                let said = store_says(&state, accepts).await;
+                let json = "application/json".to_string();
+                assert_eq!(
+                    said,
+                    (StatusCode::OK, json, body.to_string()),
+                    "{:?}",
+                    accepts
+                );
+            }
+        }
+    }
+
+    const CAPITAL: &str = "has a capital letter, and this server takes lowercase names";
+
+    /// Lowercase mode, which `--lowercase-names` gives on any file system: a
+    /// name with a capital is refused by `PUT`, `GET` and the follow query,
+    /// each with the rule's sentence.
+    #[tokio::test]
+    async fn in_lowercase_mode_a_name_with_a_capital_is_refused() {
+        let dir = BaseDir::new("lowercase-names");
+        let state = state_in(&dir, NameMode::Lowercase);
+
+        for path in ["A.yaml", "Sub/a.yaml", "sub/A.yaml", "new/Deep/a.yml"] {
+            let reason = format!("'{}' {}", path, CAPITAL);
+            assert_refused(&state, path, &reason).await;
+            assert_not_found_for(&state, path, &reason).await;
+            assert_not_followed(&state, &format!("file={}", path), &reason).await;
+            assert_not_followed(&state, &format!("file=a.yaml&dir={}", path), &reason).await;
+        }
+        // A directory path.
+        let reason = format!("'Sub/deep' {}", CAPITAL);
+        assert_not_found_for(&state, "Sub/deep", &reason).await;
+        assert_not_followed(&state, "dir=Sub/deep", &reason).await;
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+
+        // A name with another fault is refused for that, and the character
+        // lists the letters this mode takes.
+        let reason = "' ' is not allowed in a contract path, only a-z, 0-9, '-', '_' and '.'";
+        assert_refused(&state, "A b.yaml", reason).await;
+        assert_nothing_there(&state, "A b.yaml").await;
+        assert_refused(&state, "Sub/.a.yaml", "'.a.yaml' starts with '.'").await;
+        assert_nothing_there(&state, "Sub/.a.yaml").await;
+
+        // A lowercase name is taken as ever.
+        let (status, _, body) = put_to(&state, "new/a.yaml", HeaderMap::new(), READABLE).await;
+        assert_eq!(status, StatusCode::OK, "{}", body);
+        let (status, _, body) = get_from(&state, "new/a.yaml", HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK, "{}", body);
+        let (status, _, _) = follow(&state, "file=new/a.yaml&dir=new").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Lowercase mode: a file and a directory with a capital on disk are not
+    /// listed and not served, under their own names or a lowercase spelling.
+    #[tokio::test]
+    async fn in_lowercase_mode_a_capital_on_disk_is_not_listed_or_served() {
+        let dir = BaseDir::new("lowercase-disk");
+        for file in [
+            "ok.yaml",
+            "low/b.yaml",
+            "Upper.yaml",
+            "Caps/a.yaml",
+            "low/Deep/c.yaml",
+        ] {
+            let target = dir.0.join(file);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, READABLE).unwrap();
+        }
+        let state = state_in(&dir, NameMode::Lowercase);
+        assert_eq!(known(&state).await, ["low/b.yaml", "ok.yaml"]);
+
+        let listing = list_contracts(State(state.clone()), HeaderMap::new()).await;
+        let (status, _, body) = parts(listing.into_response()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            r#"[{"name":"low","type":"directory"},{"name":"ok.yaml","type":"contract"}]"#
+        );
+        let (status, _, body) = get_from(&state, "low", HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, r#"[{"name":"b.yaml","type":"contract"}]"#);
+
+        for path in [
+            "Upper.yaml",
+            "Caps",
+            "Caps/a.yaml",
+            "low/Deep",
+            "low/Deep/c.yaml",
+        ] {
+            let reason = format!("'{}' {}", path, CAPITAL);
+            assert_not_found_for(&state, path, &reason).await;
+            assert_not_followed(&state, &format!("dir={}", path), &reason).await;
+        }
+        // The lowercase spelling finds nothing where the file system tells
+        // case apart, and is refused by the guard where it does not.
+        let apart = tells_case_apart(&dir.0);
+        for (path, on_disk) in [
+            ("upper.yaml", "Upper.yaml"),
+            ("caps", "Caps"),
+            ("caps/a.yaml", "Caps/a.yaml"),
+            ("low/deep/c.yaml", "low/Deep/c.yaml"),
+        ] {
+            if apart {
+                assert_nothing_there(&state, path).await;
+            } else {
+                let reason = format!("'{}' is spelled '{}' on disk", path, on_disk);
+                assert_not_found_for(&state, path, &reason).await;
+                assert_not_followed(&state, &format!("dir={}", path), &reason).await;
+            }
+        }
+        assert_eq!(known(&state).await, ["low/b.yaml", "ok.yaml"]);
+    }
+
+    /// The guard, through the whole request, as written: where the file
+    /// system does not tell case apart, another spelling of a file, or of a
+    /// directory on the way, is refused by `GET`, `PUT` and the follow query,
+    /// each naming the spelling on disk. Nothing is written, adopted or
+    /// watched.
+    #[tokio::test]
+    async fn another_spelling_of_a_name_on_disk_is_refused() {
+        let dir = BaseDir::new("spelling");
+        std::fs::create_dir_all(dir.0.join("Sub/deep")).unwrap();
+        std::fs::write(dir.0.join("Sub/a.yaml"), "kept").unwrap();
+        std::fs::write(dir.0.join("Sub/deep/B.yaml"), "kept").unwrap();
+        let state = state(&dir);
+        // Made while nothing watched: not in the path map yet.
+        std::fs::write(dir.0.join("Sub/late.yaml"), READABLE).unwrap();
+        if tells_case_apart(&dir.0) {
+            println!("this file system tells case apart: the test does not apply");
+            assert_nothing_there(&state, "sub/a.yaml").await;
+            return;
+        }
+
+        for (path, on_disk) in [
+            // A file, a directory on the way, and both.
+            ("Sub/A.yaml", "Sub/a.yaml"),
+            ("sub/a.yaml", "Sub/a.yaml"),
+            ("SUB/DEEP/b.yaml", "Sub/deep/B.yaml"),
+            ("sub/late.yaml", "Sub/late.yaml"),
+            ("Sub/Late.yaml", "Sub/late.yaml"),
+            // Nothing is at the end of these: `PUT` would make it.
+            ("sub/new.yaml", "Sub/new.yaml"),
+            ("Sub/DEEP/new/c.yaml", "Sub/deep/new/c.yaml"),
+        ] {
+            let reason = format!("'{}' is spelled '{}' on disk", path, on_disk);
+            assert_not_found_for(&state, path, &reason).await;
+            assert_refused(&state, path, &reason).await;
+            assert_not_followed(&state, &format!("file={}", path), &reason).await;
+            assert_not_followed(&state, &format!("dir=Sub&file={}", path), &reason).await;
+        }
+        // A directory.
+        for (path, on_disk) in [
+            ("sub", "Sub"),
+            ("Sub/Deep", "Sub/deep"),
+            ("SUB/nope", "Sub/nope"),
+        ] {
+            let reason = format!("'{}' is spelled '{}' on disk", path, on_disk);
+            assert_not_found_for(&state, path, &reason).await;
+            assert_not_followed(&state, &format!("dir={}", path), &reason).await;
+        }
+
+        // Nothing was written, made or adopted.
+        let read = |path: &str| std::fs::read_to_string(dir.0.join(path)).unwrap();
+        assert_eq!(read("Sub/a.yaml"), "kept");
+        assert_eq!(read("Sub/deep/B.yaml"), "kept");
+        let mut in_sub: Vec<_> = std::fs::read_dir(dir.0.join("Sub"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        in_sub.sort();
+        assert_eq!(in_sub, ["a.yaml", "deep", "late.yaml"]);
+        assert_eq!(
+            std::fs::read_dir(dir.0.join("Sub/deep")).unwrap().count(),
+            1
+        );
+        assert_eq!(known(&state).await, ["Sub/a.yaml", "Sub/deep/B.yaml"]);
+
+        // As the disk spells it, each is served, saved and followed.
+        let (status, _, body) = get_from(&state, "Sub/late.yaml", HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK, "{}", body);
+        let (status, _, body) = put_to(&state, "Sub/deep/B.yaml", HeaderMap::new(), READABLE).await;
+        assert_eq!(status, StatusCode::OK, "{}", body);
+        let (status, _, _) = follow(&state, "file=Sub/a.yaml&dir=Sub/deep").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            known(&state).await,
+            ["Sub/a.yaml", "Sub/deep/B.yaml", "Sub/late.yaml"]
+        );
+    }
+
+    /// A file that is not a contract is passed by without a word, so nothing
+    /// is said of how it is spelled either: `GET` answers the plain not-found
+    /// and a follow of it is taken and not watched, as for any path with no
+    /// directory at it. A directory on the way is still asked about, and so
+    /// is a file at a contract path.
+    #[tokio::test]
+    async fn nothing_is_said_of_how_a_file_that_is_not_a_contract_is_spelled() {
+        let dir = BaseDir::new("quiet");
+        std::fs::create_dir_all(dir.0.join("Sub")).unwrap();
+        std::fs::write(dir.0.join("Notes.txt"), "x").unwrap();
+        std::fs::write(dir.0.join("Sub/Notes.txt"), "x").unwrap();
+        std::fs::write(dir.0.join("Sub/a.yaml"), READABLE).unwrap();
+        let state = state(&dir);
+
+        let mut paths = vec!["Notes.txt", "Sub/Notes.txt", "Notes.txt/x.yaml"];
+        if tells_case_apart(&dir.0) {
+            println!("this file system tells case apart: other spellings do not apply");
+        } else {
+            paths.extend([
+                "notes.txt",
+                "NOTES.TXT",
+                "Sub/notes.txt",
+                "notes.txt/x.yaml",
+            ]);
+        }
+        for path in paths {
+            assert_nothing_there(&state, path).await;
+            let kind = if path.ends_with(".yaml") {
+                "file"
+            } else {
+                "dir"
+            };
+            let query = format!("{}={}", kind, path);
+            let (status, _, body) = follow(&state, &query).await;
+            assert_eq!(status, StatusCode::OK, "{}: {}", query, body);
+            // Taken, and nothing is watched for it while it is held.
+            let follow = FollowSet::from_query(&query, state.names).unwrap();
+            let held = state.watcher.subscribe(follow).await.expect("taken");
+            assert!(state.watcher.watched().is_empty(), "{}", query);
+            drop(held);
+        }
+        if tells_case_apart(&dir.0) {
+            return;
+        }
+
+        for (path, on_disk) in [
+            ("sub/Notes.txt", "Sub/Notes.txt"),
+            ("sub/notes.txt", "Sub/notes.txt"),
+            ("Sub/A.yaml", "Sub/a.yaml"),
+        ] {
+            let reason = format!("'{}' is spelled '{}' on disk", path, on_disk);
+            assert_not_found_for(&state, path, &reason).await;
+        }
+        let reason = "'sub/notes.txt' is spelled 'Sub/notes.txt' on disk";
+        assert_not_followed(&state, "dir=sub/notes.txt", reason).await;
+    }
+
+    /// A directory that may be gone into and not listed: the guard cannot
+    /// say how a name in it is spelled, so the disk has failed. `PUT` and the
+    /// follow query answer `500`; `GET` answers the plain `404` until its
+    /// statuses follow the table (#77).
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_directory_that_cannot_be_listed_is_a_disk_failure() {
+        let dir = BaseDir::new("unlistable");
+        std::fs::create_dir_all(dir.0.join("xo/sub")).unwrap();
+        std::fs::write(dir.0.join("xo/a.yaml"), "kept").unwrap();
+        std::fs::write(dir.0.join("xo/sub/b.yaml"), "kept").unwrap();
+        let state = state(&dir);
+        let Some(closed) = Closed::to(dir.0.join("xo"), 0o333) else {
+            return;
+        };
+
+        for path in ["xo/a.yaml", "xo/sub/b.yaml", "xo/sub/new.yaml"] {
+            let (status, content_type, body) =
+                put_to(&state, path, HeaderMap::new(), READABLE).await;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{}: {}",
+                path,
+                body
+            );
+            assert_eq!(content_type, "text/plain");
+            assert!(
+                body.starts_with("Failed to save contract: Failed to list 'xo': "),
+                "{}",
+                body
+            );
+            assert!(!body.contains(dir.0.to_str().unwrap()), "{}", body);
+        }
+        for query in [
+            "file=xo/a.yaml",
+            "dir=xo/sub",
+            "file=xo/sub/b.yaml",
+            "dir=&dir=xo/sub",
+        ] {
+            let (status, content_type, body) = follow(&state, query).await;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{}: {}",
+                query,
+                body
+            );
+            assert_eq!(content_type, "text/plain");
+            assert!(body.starts_with("Failed to list 'xo': "), "{}", body);
+            for base in [dir.0.clone(), dir.0.canonicalize().unwrap()] {
+                assert!(!body.contains(base.to_str().unwrap()), "{}", body);
+            }
+            assert!(state.watcher.watched().is_empty(), "{}", query);
+        }
+        for path in ["xo/a.yaml", "xo/sub", "xo/sub/b.yaml"] {
+            assert_nothing_there(&state, path).await;
+        }
+
+        drop(closed);
+        let read = |path: &str| std::fs::read_to_string(dir.0.join(path)).unwrap();
+        assert_eq!(read("xo/a.yaml"), "kept");
+        assert_eq!(read("xo/sub/b.yaml"), "kept");
+        assert!(!dir.0.join("xo/sub/new.yaml").exists());
     }
 
     #[tokio::test]
@@ -1311,6 +1731,29 @@ mod tests {
         let disk = Refused::Disk(anyhow::anyhow!("disk full"));
         for way in [Way::Put, Way::Follow, Way::Get] {
             assert_eq!(refused_status(&disk, way), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    #[test]
+    fn the_two_refusals_about_case_have_one_status_for_each_way_in() {
+        let refusals = [
+            Refused::NotAPath(NotAPath::Capital("Sub/a.yaml".to_string())),
+            Refused::Spelling {
+                asked: "sub/a.yaml".to_string(),
+                on_disk: Some("Sub/a.yaml".to_string()),
+            },
+            Refused::Spelling {
+                asked: "sub/a.yaml".to_string(),
+                on_disk: None,
+            },
+        ];
+        for refused in &refusals {
+            assert_eq!(refused_status(refused, Way::Put), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                refused_status(refused, Way::Follow),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(refused_status(refused, Way::Get), StatusCode::NOT_FOUND);
         }
     }
 

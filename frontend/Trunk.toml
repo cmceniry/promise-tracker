@@ -18,3 +18,8 @@ backend = "http://127.0.0.1:8080/contracts/"
 [[proxy]]
 rewrite = "/events"
 backend = "http://127.0.0.1:8080/events"
+
+# The server's name mode (`GET /store`), for the editor.
+[[proxy]]
+rewrite = "/store"
+backend = "http://127.0.0.1:8080/store"

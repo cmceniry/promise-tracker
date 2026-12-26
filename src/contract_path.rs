@@ -8,7 +8,9 @@
 //! A contract path:
 //!
 //! - is segments separated by `/`;
-//! - each segment is made of `a-z`, `A-Z`, `0-9`, `-`, `_` and `.`;
+//! - each segment is made of `a-z`, `A-Z`, `0-9`, `-`, `_` and `.` (in
+//!   lowercase mode, [`NameMode::Lowercase`], there is no `A-Z` anywhere in a
+//!   path);
 //! - no segment is empty, so there is no leading `/`, no trailing `/` and no
 //!   `//`;
 //! - no segment starts with `.`, which refuses a hidden name and with it the
@@ -36,17 +38,44 @@ use std::fmt;
 /// Which names the rule takes. A server is in one mode from its start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameMode {
+    /// A name has no capital letter, anywhere in its path.
+    Lowercase,
     /// A name is taken as it is written, capitals included.
     AsWritten,
 }
 
 impl NameMode {
-    /// Whether a segment may hold `c`.
-    fn allows(self, c: char) -> bool {
+    /// The mode's name, as a server tells a client which it is in:
+    /// `lowercase` or `as-written`.
+    pub fn as_str(self) -> &'static str {
         match self {
-            NameMode::AsWritten => c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'),
+            NameMode::Lowercase => "lowercase",
+            NameMode::AsWritten => "as-written",
         }
     }
+
+    /// The letters a name may hold, as the sentence of a refused character
+    /// lists them.
+    fn letters(self) -> &'static str {
+        match self {
+            NameMode::Lowercase => "a-z",
+            NameMode::AsWritten => "a-z, A-Z",
+        }
+    }
+
+    /// The reason this mode refuses `path` for a capital letter in it, if it
+    /// does. A capital is a kind of its own, looked for last, and never a
+    /// character outside the rule.
+    fn capital(self, path: &str) -> Option<NotAPath> {
+        let has_one = path.contains(|c: char| c.is_ascii_uppercase());
+        (self == NameMode::Lowercase && has_one).then(|| NotAPath::Capital(path.to_string()))
+    }
+}
+
+/// Whether a segment may hold `c`, in either mode: a capital letter is asked
+/// about apart ([`NameMode::capital`]).
+fn in_the_rule(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
 }
 
 /// Why a string is not a contract path, or not a directory path. The cases
@@ -59,18 +88,22 @@ pub enum NotAPath {
     /// A segment starts with `.`: a hidden name, `.` or `..`. Holds the
     /// segment.
     Hidden(String),
-    /// A character outside the rule.
-    Character(char),
+    /// A character outside the rule, and the mode it was asked in, for the
+    /// letters its sentence lists. Never a capital letter.
+    Character(char, NameMode),
     /// The path does not end in `.yaml` or `.yml`. Contract paths only. Holds
     /// the whole path.
     Extension(String),
+    /// A capital letter, in lowercase mode. Holds the whole path.
+    Capital(String),
 }
 
 impl NotAPath {
     /// Whether a walk that passes `name` by for this reason says so
     /// (`docs/design/contract-store.md`, "Saying what is passed by"). It
-    /// does for a directory, and for a file that ends as a contract does. A
-    /// hidden name, and any other file, is passed by without a word.
+    /// does for a directory, and for a file that ends as a contract does,
+    /// whether the reason is a character or a capital. A hidden name, and
+    /// any other file, is passed by without a word.
     pub fn is_said_of(&self, name: &str, is_directory: bool) -> bool {
         !matches!(self, NotAPath::Hidden(_)) && (is_directory || ends_as_contract(name))
     }
@@ -81,12 +114,18 @@ impl fmt::Display for NotAPath {
         match self {
             NotAPath::EmptySegment(path) => write!(f, "'{}' has an empty path segment", path),
             NotAPath::Hidden(segment) => write!(f, "'{}' starts with '.'", segment),
-            NotAPath::Character(c) => write!(
+            NotAPath::Character(c, mode) => write!(
                 f,
-                "{:?} is not allowed in a contract path, only a-z, A-Z, 0-9, '-', '_' and '.'",
-                c
+                "{:?} is not allowed in a contract path, only {}, 0-9, '-', '_' and '.'",
+                c,
+                mode.letters()
             ),
             NotAPath::Extension(path) => write!(f, "'{}' does not end in .yaml or .yml", path),
+            NotAPath::Capital(path) => write!(
+                f,
+                "'{}' has a capital letter, and this server takes lowercase names",
+                path
+            ),
         }
     }
 }
@@ -94,7 +133,9 @@ impl fmt::Display for NotAPath {
 impl std::error::Error for NotAPath {}
 
 /// The first fault of `text` as a directory path that is not the base
-/// directory: by kind over the whole path, then by segment.
+/// directory, of the kinds both modes look for: by kind over the whole path,
+/// then by segment. A capital is looked for after these, and for a contract
+/// path after the extension too ([`NameMode::capital`]).
 fn fault(text: &str, mode: NameMode) -> Option<NotAPath> {
     if text.split('/').any(str::is_empty) {
         return Some(NotAPath::EmptySegment(text.to_string()));
@@ -103,8 +144,8 @@ fn fault(text: &str, mode: NameMode) -> Option<NotAPath> {
         return Some(NotAPath::Hidden(segment.to_string()));
     }
     text.chars()
-        .find(|&c| c != '/' && !mode.allows(c))
-        .map(NotAPath::Character)
+        .find(|&c| c != '/' && !in_the_rule(c))
+        .map(|c| NotAPath::Character(c, mode))
 }
 
 /// True when `name` ends the way a contract path does, in `.yaml` or `.yml`:
@@ -120,9 +161,13 @@ pub struct ContractPath(String);
 impl ContractPath {
     /// `text` as a contract path, or the reason it is not one.
     pub fn parse(text: &str, mode: NameMode) -> Result<ContractPath, NotAPath> {
-        match fault(text, mode) {
+        if let Some(reason) = fault(text, mode) {
+            return Err(reason);
+        }
+        let contract = DirPath(text.to_string()).as_contract()?;
+        match mode.capital(text) {
             Some(reason) => Err(reason),
-            None => DirPath(text.to_string()).as_contract(),
+            None => Ok(contract),
         }
     }
 
@@ -157,7 +202,7 @@ impl DirPath {
         if text.is_empty() {
             return Ok(DirPath::root());
         }
-        match fault(text, mode) {
+        match fault(text, mode).or_else(|| mode.capital(text)) {
             Some(reason) => Err(reason),
             None => Ok(DirPath(text.to_string())),
         }
@@ -178,15 +223,24 @@ impl DirPath {
 
     /// The path of `name`, one name as a directory holds it, or the reason
     /// the rule refuses it. A `/` in the name is a character outside the
-    /// rule, so a child is one segment further down and no more.
+    /// rule, so a child is one segment further down and no more. A capital
+    /// in the name, in lowercase mode, is refused with the whole path: this
+    /// directory and the name.
     pub fn child(&self, name: &str, mode: NameMode) -> Result<DirPath, NotAPath> {
         if name.contains('/') {
-            return Err(NotAPath::Character('/'));
+            return Err(NotAPath::Character('/', mode));
         }
-        match fault(name, mode) {
-            Some(reason) => Err(reason),
-            None if self.is_root() => Ok(DirPath(name.to_string())),
-            None => Ok(DirPath(format!("{}/{}", self.0, name))),
+        if let Some(reason) = fault(name, mode) {
+            return Err(reason);
+        }
+        let child = if self.is_root() {
+            name.to_string()
+        } else {
+            format!("{}/{}", self.0, name)
+        };
+        match mode.capital(name) {
+            Some(_) => Err(NotAPath::Capital(child)),
+            None => Ok(DirPath(child)),
         }
     }
 
@@ -241,6 +295,7 @@ mod tests {
     use super::*;
 
     const MODE: NameMode = NameMode::AsWritten;
+    const LOWERCASE: NameMode = NameMode::Lowercase;
 
     /// What the table says of a path.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +305,7 @@ mod tests {
         Hidden,
         Character,
         Extension,
+        Capital,
     }
     use Said::*;
 
@@ -258,28 +314,57 @@ mod tests {
             Ok(_) => Accepted,
             Err(NotAPath::EmptySegment(_)) => Empty,
             Err(NotAPath::Hidden(_)) => Hidden,
-            Err(NotAPath::Character(_)) => Character,
+            Err(NotAPath::Character(..)) => Character,
             Err(NotAPath::Extension(_)) => Extension,
+            Err(NotAPath::Capital(_)) => Capital,
         }
     }
 
-    /// The table of `docs/design/contract-store.md`, "The table of paths", as
-    /// written. This is the one place the cases are spelled out.
+    /// One row of the table: the paths, and what is said of them as written
+    /// and in lowercase mode.
+    type Row = (&'static [&'static str], Said, Said);
+
+    /// Every path of `table` is said what its row has, in each mode, and one
+    /// that is accepted is the text it was parsed from.
+    fn assert_table<T>(
+        table: &[Row],
+        parse: impl Fn(&str, NameMode) -> Result<T, NotAPath>,
+        text: impl Fn(&T) -> &str,
+    ) {
+        for (paths, as_written, lowercase) in table {
+            for path in *paths {
+                for (mode, expected) in [(MODE, as_written), (LOWERCASE, lowercase)] {
+                    let parsed = parse(path, mode);
+                    if let Ok(parsed) = &parsed {
+                        assert_eq!(text(parsed), *path);
+                    }
+                    assert_eq!(said(parsed), *expected, "{:?} in {:?}", path, mode);
+                }
+            }
+        }
+    }
+
+    /// The table of `docs/design/contract-store.md`, "The table of paths", in
+    /// both of its columns. This is the one place the cases are spelled out.
     #[test]
     fn the_table_of_contract_paths() {
-        let table: &[(&[&str], Said)] = &[
-            (&["a.yaml", "a.yml"], Accepted),
-            (&["sub/deep/a-b_c.1.yaml"], Accepted),
+        let table: &[Row] = &[
+            (&["a.yaml", "a.yml"], Accepted, Accepted),
+            (&["sub/deep/a-b_c.1.yaml"], Accepted, Accepted),
             // A `.` inside a segment, and at its end.
-            (&["a.b/c.yaml", "a./b.yaml"], Accepted),
+            (&["a.b/c.yaml", "a./b.yaml"], Accepted, Accepted),
             // A directory named `a.yaml`.
-            (&["a.yaml/b.yaml"], Accepted),
-            (&["0.yaml", "-.yaml", "_/_.yml"], Accepted),
-            (&["Sub/a.yaml", "sub/A.yaml", "A.yml"], Accepted),
-            (&[""], Empty),
-            (&["/a.yaml", "a//b.yaml", "sub/", "a.yaml/"], Empty),
-            (&[".a.yaml", "sub/.a.yaml", ".git/a.yaml", ".yaml"], Hidden),
-            (&["./a.yaml", "../a.yaml", "sub/../a.yaml"], Hidden),
+            (&["a.yaml/b.yaml"], Accepted, Accepted),
+            (&["0.yaml", "-.yaml", "_/_.yml"], Accepted, Accepted),
+            (&["Sub/a.yaml", "sub/A.yaml", "A.yml"], Accepted, Capital),
+            (&[""], Empty, Empty),
+            (&["/a.yaml", "a//b.yaml", "sub/", "a.yaml/"], Empty, Empty),
+            (
+                &[".a.yaml", "sub/.a.yaml", ".git/a.yaml", ".yaml"],
+                Hidden,
+                Hidden,
+            ),
+            (&["./a.yaml", "../a.yaml", "sub/../a.yaml"], Hidden, Hidden),
             (
                 &[
                     "a b.yaml",
@@ -290,55 +375,63 @@ mod tests {
                     "\u{e9}.yaml",
                 ],
                 Character,
+                Character,
             ),
             (
                 &["a", "notes.txt", "a.yaml.txt", "a.yamlx", "ayaml"],
                 Extension,
+                Extension,
             ),
-            (&["a.YAML", "a.Yml"], Extension),
-            (&["Sub/.a.yaml"], Hidden),
-            (&["A b.yaml"], Character),
-            (&["Sub/notes.txt"], Extension),
-            (&["/Sub/.a b.txt"], Empty),
+            // The extension is lowercase in both modes, and is said before
+            // the capital.
+            (&["a.YAML", "a.Yml"], Extension, Extension),
+            // A name with another fault is refused for that, in either mode.
+            (&["Sub/.a.yaml"], Hidden, Hidden),
+            (&["A b.yaml"], Character, Character),
+            (&["Sub/notes.txt"], Extension, Extension),
+            (&["/Sub/.a b.txt"], Empty, Empty),
         ];
-        for (paths, expected) in table {
-            for path in *paths {
-                let parsed = ContractPath::parse(path, MODE);
-                if let Ok(parsed) = &parsed {
-                    assert_eq!(parsed.as_str(), *path);
-                }
-                assert_eq!(said(parsed), *expected, "{:?}", path);
-            }
-        }
+        assert_table(table, ContractPath::parse, ContractPath::as_str);
     }
 
     #[test]
     fn the_table_of_directory_paths() {
-        let table: &[(&[&str], Said)] = &[
+        let table: &[Row] = &[
             // The base directory.
-            (&[""], Accepted),
-            (&["sub", "sub/deep", "a.yaml", "notes.txt"], Accepted),
-            (&["Sub", "sub/Deep"], Accepted),
-            (&["sub/", "/sub", "a//b"], Empty),
-            (&[".git", "sub/.cache", ".", "..", "sub/.."], Hidden),
-            (&["my docs"], Character),
+            (&[""], Accepted, Accepted),
+            (
+                &["sub", "sub/deep", "a.yaml", "notes.txt"],
+                Accepted,
+                Accepted,
+            ),
+            (&["Sub", "sub/Deep"], Accepted, Capital),
+            (&["sub/", "/sub", "a//b"], Empty, Empty),
+            (&[".git", "sub/.cache", ".", "..", "sub/.."], Hidden, Hidden),
+            (&["my docs"], Character, Character),
+            // A name with another fault is refused for that, in either mode.
+            (&["Sub/"], Empty, Empty),
+            (&["Sub/.cache"], Hidden, Hidden),
+            (&["My docs"], Character, Character),
         ];
-        for (paths, expected) in table {
-            for path in *paths {
-                let parsed = DirPath::parse(path, MODE);
-                if let Ok(parsed) = &parsed {
-                    assert_eq!(parsed.as_str(), *path);
-                }
-                assert_eq!(said(parsed), *expected, "{:?}", path);
+        assert_table(table, DirPath::parse, DirPath::as_str);
+        // Every contract path is a directory path too, in the mode that
+        // takes it.
+        for path in ["a.yaml", "sub/deep/a-b_c.1.yaml", "a.yaml/b.yaml"] {
+            for mode in [MODE, LOWERCASE] {
+                assert!(DirPath::parse(path, mode).is_ok(), "{:?}", path);
             }
         }
-        // Every contract path is a directory path too.
-        for path in ["a.yaml", "sub/deep/a-b_c.1.yaml", "a.yaml/b.yaml", "A.yml"] {
-            assert!(DirPath::parse(path, MODE).is_ok(), "{:?}", path);
-        }
+        assert!(DirPath::parse("A.yml", MODE).is_ok());
         assert_eq!(DirPath::parse("", MODE).unwrap(), DirPath::root());
+        assert_eq!(DirPath::parse("", LOWERCASE).unwrap(), DirPath::root());
         assert!(DirPath::root().is_root());
         assert!(!DirPath::parse("sub", MODE).unwrap().is_root());
+    }
+
+    #[test]
+    fn a_mode_has_a_name() {
+        assert_eq!(NameMode::Lowercase.as_str(), "lowercase");
+        assert_eq!(NameMode::AsWritten.as_str(), "as-written");
     }
 
     fn sentence(path: &str) -> String {
@@ -384,6 +477,41 @@ mod tests {
     }
 
     #[test]
+    fn lowercase_mode_has_its_own_two_sentences() {
+        let contract = |path| {
+            ContractPath::parse(path, LOWERCASE)
+                .unwrap_err()
+                .to_string()
+        };
+        let dir = |path| DirPath::parse(path, LOWERCASE).unwrap_err().to_string();
+        // The capital names the whole path, whichever segment has it.
+        for path in ["Sub/A.yaml", "Sub/a.yaml", "sub/A.yaml"] {
+            let sentence = format!(
+                "'{}' has a capital letter, and this server takes lowercase names",
+                path
+            );
+            assert_eq!(contract(path), sentence);
+            assert_eq!(dir(path), sentence);
+        }
+        assert_eq!(
+            dir("sub/Deep"),
+            "'sub/Deep' has a capital letter, and this server takes lowercase names"
+        );
+        // The character lists the letters this mode takes.
+        let character = "' ' is not allowed in a contract path, only a-z, 0-9, '-', '_' and '.'";
+        assert_eq!(contract("sub/a b.yaml"), character);
+        assert_eq!(dir("my docs"), character);
+        // A capital is never a character outside the rule, and comes after
+        // one that is.
+        assert_eq!(contract("A b.yaml"), character);
+        assert_eq!(dir("My docs"), character);
+        // The other three are the same in both modes.
+        for path in ["a//b.yaml", ".git/A.yaml", "Sub/notes.txt", "a.YAML"] {
+            assert_eq!(contract(path), sentence(path), "{:?}", path);
+        }
+    }
+
+    #[test]
     fn the_reason_is_the_first_kind_then_the_first_segment() {
         let reason = |path| ContractPath::parse(path, MODE).unwrap_err();
         // By kind over the whole path, not by segment.
@@ -392,12 +520,38 @@ mod tests {
             NotAPath::EmptySegment("/Sub/.a b.txt".to_string())
         );
         assert_eq!(reason("a b/.c.yaml"), NotAPath::Hidden(".c.yaml".to_string()));
-        assert_eq!(reason("a b/c.txt"), NotAPath::Character(' '));
+        assert_eq!(reason("a b/c.txt"), NotAPath::Character(' ', MODE));
         assert_eq!(reason(".a b.txt"), NotAPath::Hidden(".a b.txt".to_string()));
         // Within a kind, the first segment that has it.
         assert_eq!(reason(".a/.b/c.yaml"), NotAPath::Hidden(".a".to_string()));
-        assert_eq!(reason("a+b/c d.yaml"), NotAPath::Character('+'));
+        assert_eq!(reason("a+b/c d.yaml"), NotAPath::Character('+', MODE));
         assert_eq!(reason("a/.."), NotAPath::Hidden("..".to_string()));
+
+        // The capital is the last kind: after the extension for a contract
+        // path, after the character for a directory path.
+        let lowercase = |path| ContractPath::parse(path, LOWERCASE).unwrap_err();
+        assert_eq!(
+            lowercase("Sub/A.yaml"),
+            NotAPath::Capital("Sub/A.yaml".to_string())
+        );
+        assert_eq!(
+            lowercase("Sub/A.txt"),
+            NotAPath::Extension("Sub/A.txt".to_string())
+        );
+        assert_eq!(lowercase("A+b/c.yaml"), NotAPath::Character('+', LOWERCASE));
+        assert_eq!(
+            lowercase("A/.b.yaml"),
+            NotAPath::Hidden(".b.yaml".to_string())
+        );
+        assert_eq!(
+            lowercase("A//b.yaml"),
+            NotAPath::EmptySegment("A//b.yaml".to_string())
+        );
+        // As a directory path the same name has no extension to be asked.
+        assert_eq!(
+            DirPath::parse("Sub/A.txt", LOWERCASE).unwrap_err(),
+            NotAPath::Capital("Sub/A.txt".to_string())
+        );
     }
 
     #[test]
@@ -425,10 +579,39 @@ mod tests {
         }
         assert_eq!(
             sub.child("my docs", MODE).unwrap_err(),
-            NotAPath::Character(' ')
+            NotAPath::Character(' ', MODE)
         );
         // One name is one segment.
-        assert_eq!(sub.child("a/b", MODE).unwrap_err(), NotAPath::Character('/'));
+        assert_eq!(
+            sub.child("a/b", MODE).unwrap_err(),
+            NotAPath::Character('/', MODE)
+        );
+
+        // In lowercase mode a capital in the name is refused with the whole
+        // path, the directory and the name, and after the name's other
+        // faults.
+        assert_eq!(sub.child("deep", LOWERCASE).unwrap().as_str(), "sub/deep");
+        assert_eq!(
+            sub.child("Deep", LOWERCASE).unwrap_err(),
+            NotAPath::Capital("sub/Deep".to_string())
+        );
+        assert_eq!(
+            root.child("A.yaml", LOWERCASE).unwrap_err(),
+            NotAPath::Capital("A.yaml".to_string())
+        );
+        assert_eq!(
+            sub.child("A.yaml", LOWERCASE).unwrap_err().to_string(),
+            "'sub/A.yaml' has a capital letter, and this server takes lowercase names"
+        );
+        assert_eq!(
+            sub.child(".Git", LOWERCASE).unwrap_err(),
+            NotAPath::Hidden(".Git".to_string())
+        );
+        assert_eq!(
+            sub.child("My docs", LOWERCASE).unwrap_err(),
+            NotAPath::Character(' ', LOWERCASE)
+        );
+        assert_eq!(sub.child("Deep", MODE).unwrap().as_str(), "sub/Deep");
 
         // The last line of the rule, asked of a directory path.
         assert_eq!(
@@ -463,6 +646,24 @@ mod tests {
             // A hidden name, whatever it is.
             (".git", true, false),
             (".a b.yaml", false, false),
+        ] {
+            assert_eq!(
+                refused(name).is_said_of(name, is_directory),
+                said,
+                "{:?}",
+                name
+            );
+        }
+
+        // A capital, in lowercase mode, is said of the same two.
+        let refused = |name| DirPath::root().child(name, LOWERCASE).unwrap_err();
+        for (name, is_directory, said) in [
+            ("Sub", true, true),
+            ("A.yaml", false, true),
+            ("a.Yml.yml", false, true),
+            ("Notes.txt", false, false),
+            ("a.YAML", false, false),
+            (".Git", true, false),
         ] {
             assert_eq!(
                 refused(name).is_said_of(name, is_directory),

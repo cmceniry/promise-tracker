@@ -182,12 +182,14 @@ just test-page        # Test what the page draws, in headless Chrome
   - `GET /contracts/{path}` - a contract's YAML, or a subdirectory listing.
     The path is asked the one name rule (`contract_path.rs`); one it
     refuses, or with a link at it or on the way, is 404, as if nothing
-    were there
+    were there. A capital in lowercase mode, or another spelling on disk,
+    is 404 and says why
   - `PUT /contracts/{path}` - read (`contract::read`) and save a contract.
     The path is asked the same rule: `/`-separated segments of
     `a-z A-Z 0-9 - _ .`, none empty or starting with `.`, ending in `.yaml`
-    or `.yml`. Any other path, one with a link at it, or one under a link or
-    a file is refused (400), nothing written.
+    or `.yml`. Any other path, one with a link at it, one under a link or
+    a file, a capital in lowercase mode, or another spelling on disk is
+    refused (400), nothing written.
     Answers HTML if `Accept` names `text/html`, else JSON if it names
     `application/json`, else plain text. A JSON error is
     `{"error": "<the plain sentence>"}`, plus `problems` (kind, document,
@@ -197,27 +199,39 @@ just test-page        # Test what the page draws, in headless Chrome
     followed contracts (`file`/`dir` repeatable; paths relative to
     `--base-dir` and asked the same rule, a `dir` as a directory path, so
     `dir=sub/` is refused, 400; `dir=` alone follows the whole base dir;
-    a path with a link at it or on the way is refused, 400).
+    a path with a link at it or on the way, or another spelling on disk, is
+    refused, 400).
     One event per ~200 ms debounced batch, data:
     `{"added":[...],"changed":[...],"removed":[...]}` (sorted relative paths;
     `added` only for files under a followed `dir`). No history replay:
     clients refetch via `GET /contracts/{path}` on (re)connect. Implemented in
     `api/src/watch.rs` (notify + notify-debouncer-full; watches shared and
     refcounted across clients).
+  - `GET /store` - the name mode, as JSON: `{"names":"lowercase"}` or
+    `{"names":"as-written"}`
+- The name mode (`NameMode`) is fixed and logged at start
+  (`Contract names: …`). `--lowercase-names` gives lowercase anywhere: no
+  `A-Z` in the rule, and a name on disk with a capital is passed by.
+  Without it `find_name_mode` (`store/`) finds out in the base directory
+  whether the file system tells case apart: as written if so, else
+  lowercase. No switch the other way.
 - Use following via http://localhost:8080 with `just run-dev`; the API serves
   `/events` itself (Trunk's :3000 proxy for it is best-effort only).
 - The contract store (#70) is decided in `docs/design/contract-store.md`
-  and built in parts. Built: the name rule, and the crate `store/`
-  (`promise_tracker_store`), whose `Store` is the one thing that finds,
-  reads and writes the server's contract files: `get`, `write`, `walk`
-  (`list` until #75), and for the watcher `look`, `passed_by` and
-  `directory_on_disk`. It follows no link, and
-  asks the rule of every name on disk: a link or a refused name is not
-  scanned, listed, served or followed, and the startup log and the watcher say
-  `Passing by 'PATH': REASON`. `api`'s `Storage` is the path map over it
-  until #75. Left: #75 (no path map), #80, #76, #77. Read the doc before
-  changing `store/`, `storage.rs` or `watch.rs`; the endpoints above are as
-  the code is now.
+  and built in parts. Built: the name rule and mode, and the crate
+  `store/` (`promise_tracker_store`), whose `Store` alone finds, reads and
+  writes the server's contract files: `get`, `write`, `walk` (`list` until
+  #75), `reach`, and for the watcher `passed_by` and `directory_on_disk`.
+  It follows no link, and asks the rule of every name on disk: a link or a
+  refused name is not scanned, listed, served or followed, and the startup
+  log and the watcher say `Passing by 'PATH': REASON`. The guard, in both
+  modes: a request or the watcher (`reach`, under `get`, `list`, `write`)
+  reaches a path only as its directories list it, else
+  `'a.yaml' is spelled 'A.yaml' on disk`. A run of questions shares its
+  listings (`asking`), never past the run. `api`'s `Storage` is the path
+  map over it until #75. Left: #75, #76, #77. Read the
+  doc before changing `store/`, `storage.rs` or `watch.rs`; the endpoints
+  above are as the code is now.
 - Static file serving for frontend
 - Dev mode proxies to Trunk server (port 3000)
 

@@ -11,6 +11,14 @@
 //! directory is, a follow set with a link at a path or on the way to one is
 //! refused, and what an event names is asked of the store before anything is
 //! done with it. The OS watcher is told not to follow links either.
+//!
+//! A followed path is reached as any request reaches one (the store's guard),
+//! so one spelled another way on disk is refused when it is subscribed to.
+//! A watched directory therefore has one name: the one the disk has for it.
+//! What an event names is reached the same way, so a name the disk answers
+//! to and no longer lists that way (after a rename in case alone) is not
+//! there. A subscription and a batch of events are each one run of questions
+//! (the store's `Asking`): a directory's listing is read once for it.
 
 use futures_util::Stream;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode};
@@ -18,7 +26,7 @@ use notify_debouncer_full::{
     new_debouncer_opt, DebounceEventResult, Debouncer, RecommendedCache,
 };
 use promise_tracker::contract_path::{ContractPath, DirPath, NameMode};
-use promise_tracker_store::{Refused, Store, There};
+use promise_tracker_store::{Asking, Refused, Store, There};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -118,19 +126,17 @@ struct Observed {
 }
 
 /// One watched directory: a real directory with no link on the way to it.
-/// It may be followed under several relative names, each with its own
-/// counts: where the file system does not tell case apart, `sub` and `SUB`
-/// are the one directory, and both are taken until the store's guard refuses
-/// all but one spelling. The operating system is given one watch for it,
-/// since it would not tell two apart either.
 struct Root {
-    names: HashMap<DirPath, Counts>,
+    /// Its path from the base directory. It has the one: a subscription
+    /// reaches it under the spelling the disk has, or is refused.
+    name: DirPath,
+    counts: Counts,
     /// The mode the OS watch is currently registered with.
     mode: RecursiveMode,
 }
 
-/// How many subscribers hold a directory under one name: for a followed
-/// directory (`recursive`), and for a followed file in it (`flat`).
+/// How many subscribers hold a directory: for a followed directory
+/// (`recursive`), and for a followed file in it (`flat`).
 #[derive(Default)]
 struct Counts {
     recursive: usize,
@@ -154,7 +160,7 @@ impl Counts {
 
 impl Root {
     fn wanted_mode(&self) -> RecursiveMode {
-        if self.names.values().any(|counts| counts.recursive > 0) {
+        if self.counts.recursive > 0 {
             RecursiveMode::Recursive
         } else {
             RecursiveMode::NonRecursive
@@ -162,9 +168,9 @@ impl Root {
     }
 }
 
-/// A watch one subscriber holds: the directory as the disk spells it, the
-/// relative name it was followed under, and whether recursive.
-type Hold = (PathBuf, DirPath, bool);
+/// A watch one subscriber holds: the directory on disk, and whether
+/// recursive.
+type Hold = (PathBuf, bool);
 
 struct Subscriber {
     follow: FollowSet,
@@ -174,7 +180,7 @@ struct Subscriber {
 
 struct Inner {
     debouncer: Debouncer<RecommendedWatcher, RecommendedCache>,
-    /// Watched directory, as the store says the disk spells it -> its watch.
+    /// Watched directory, where the store says it is on disk -> its watch.
     roots: HashMap<PathBuf, Root>,
     subscribers: HashMap<u64, Subscriber>,
     next_id: u64,
@@ -261,12 +267,12 @@ impl WatchManager {
     /// Start watching everything in `follow`. Watches are in place when this
     /// returns; they are released when the returned stream is dropped.
     ///
-    /// Each followed path is looked at through the store first, and each
+    /// Each followed path is reached through the store first, and each
     /// directory to watch is found there. A link at one, or on the way to
-    /// it, refuses the whole set, and so does a failure of the disk; no watch
-    /// is taken. A followed file or directory whose directory is not there,
-    /// or has a file on the way, is accepted and not watched; the rest of the
-    /// set still is.
+    /// it, refuses the whole set, and so does a path spelled another way on
+    /// disk, and a failure of the disk; no watch is taken. A followed file or
+    /// directory whose directory is not there, or has a file on the way, is
+    /// accepted and not watched; the rest of the set still is.
     ///
     /// The path map only tracks the disk while a watch covers it, so once the
     /// watches are in place the followed paths are reconciled with the disk:
@@ -279,13 +285,13 @@ impl WatchManager {
         Ok(subscription)
     }
 
-    fn watch(&self, follow: FollowSet, wanted: Vec<Hold>) -> Subscription {
+    fn watch(&self, follow: FollowSet, wanted: Vec<(DirPath, Hold)>) -> Subscription {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut inner = self.shared.lock();
 
         let mut holds = Vec::new();
-        for hold in wanted {
-            if self.shared.acquire(&mut inner, &hold) {
+        for (name, hold) in wanted {
+            if self.shared.acquire(&mut inner, &name, &hold) {
                 holds.push(hold);
             }
         }
@@ -322,14 +328,19 @@ impl Shared {
 
     /// Bring the path map in line with the disk for everything `follow`
     /// names. Nothing is reported; the subscriber fetches what it follows.
+    ///
+    /// The followed files are one run of questions, asked now that the
+    /// watches are in place: however many are followed in one directory, its
+    /// listing is read once.
     async fn reconcile(&self, follow: &FollowSet) {
         let mut storage = self.storage.write().await;
         for dir in &follow.dirs {
             storage.forget_missing_under(dir);
             storage.scan_new_under(dir);
         }
+        let mut asking = self.store.asking();
         for file in &follow.files {
-            if storage.contract_exists(file) {
+            if is_reached(&mut asking, file) {
                 storage.register_contract(file);
             } else {
                 storage.forget_contract(file);
@@ -337,15 +348,21 @@ impl Shared {
         }
     }
 
-    /// The watches `follow` asks for: each directory to watch, where the
-    /// store says it is on disk. Refused when the store refuses a look at a
-    /// path `follow` names: a link is there or on the way to it, or the disk
-    /// failed. A directory that is not there is left out, and nothing is
-    /// refused for it.
-    fn directories_to_watch(&self, follow: &FollowSet) -> Result<Vec<Hold>, Refused> {
-        // A followed file is looked at itself, for a link at it.
+    /// The watches `follow` asks for: each directory to watch, by its path
+    /// from the base directory, and where the store says it is on disk.
+    /// Refused when the store refuses to reach a path `follow` names: a link
+    /// is there or on the way to it, it is spelled another way on disk, or
+    /// the disk failed. A directory that is not there is left out, and
+    /// nothing is refused for it.
+    ///
+    /// The whole set is one run of questions: a directory's listing is read
+    /// once, however many of the followed files are in it.
+    fn directories_to_watch(&self, follow: &FollowSet) -> Result<Vec<(DirPath, Hold)>, Refused> {
+        let mut asking = self.store.asking();
+        // A followed file is reached itself, for a link at it and for its
+        // own spelling.
         for file in &follow.files {
-            self.store.look(&file.as_dir())?;
+            asking.reach(&file.as_dir())?;
         }
         let wanted = follow
             .files
@@ -360,7 +377,7 @@ impl Shared {
             let on_disk = match found.get(&name) {
                 Some(on_disk) => on_disk.clone(),
                 None => {
-                    let on_disk = self.store.directory_on_disk(&name)?;
+                    let on_disk = asking.directory_on_disk(&name)?;
                     if on_disk.is_none() {
                         warn!("Not watching '{}': no directory is there", name);
                     }
@@ -369,29 +386,25 @@ impl Shared {
                 }
             };
             if let Some(on_disk) = on_disk {
-                holds.push((on_disk, name, recursive));
+                holds.push((name, (on_disk, recursive)));
             }
         }
         Ok(holds)
     }
 
-    /// Whether a real directory is at `name` now, with no link on the way.
-    fn is_there(&self, name: &DirPath) -> bool {
-        matches!(self.store.look(name), Ok(There::Directory))
-    }
-
-    /// Take one reference on the watch for the directory at `on_disk`, under
-    /// the name it was followed by: false when no watch could be taken.
-    fn acquire(&self, inner: &mut Inner, (on_disk, name, recursive): &Hold) -> bool {
+    /// Take one reference on the watch for the directory `name`, which is
+    /// at `on_disk`: false when no watch could be taken.
+    fn acquire(&self, inner: &mut Inner, name: &DirPath, (on_disk, recursive): &Hold) -> bool {
         let Inner {
             debouncer, roots, ..
         } = inner;
         let is_new = !roots.contains_key(on_disk);
         let root = roots.entry(on_disk.clone()).or_insert_with(|| Root {
-            names: HashMap::new(),
+            name: name.clone(),
+            counts: Counts::default(),
             mode: RecursiveMode::NonRecursive,
         });
-        *root.names.entry(name.clone()).or_default().of(*recursive) += 1;
+        *root.counts.of(*recursive) += 1;
 
         let wanted = root.wanted_mode();
         if is_new {
@@ -410,11 +423,7 @@ impl Shared {
                 Ok(()) => root.mode = wanted,
                 Err(e) => {
                     warn!("Failed to watch {:?} recursively: {}", on_disk, e);
-                    let counts = root.names.get_mut(name).expect("counts just taken");
-                    *counts.of(*recursive) -= 1;
-                    if !counts.is_held() {
-                        root.names.remove(name);
-                    }
+                    *root.counts.of(*recursive) -= 1;
                     let previous = root.mode;
                     if let Err(e) = debouncer.watch(on_disk, previous) {
                         warn!("Failed to restore the watch on {:?}: {}", on_disk, e);
@@ -429,22 +438,17 @@ impl Shared {
     }
 
     /// Give back one reference taken by `acquire`.
-    fn release(&self, inner: &mut Inner, (on_disk, name, recursive): &Hold) {
+    fn release(&self, inner: &mut Inner, (on_disk, recursive): &Hold) {
         let Inner {
             debouncer, roots, ..
         } = inner;
         let Some(root) = roots.get_mut(on_disk) else {
             return;
         };
-        if let Some(counts) = root.names.get_mut(name) {
-            let count = counts.of(*recursive);
-            *count = count.saturating_sub(1);
-            if !counts.is_held() {
-                root.names.remove(name);
-            }
-        }
+        let count = root.counts.of(*recursive);
+        *count = count.saturating_sub(1);
 
-        if root.names.is_empty() {
+        if !root.counts.is_held() {
             roots.remove(on_disk);
             let _ = unwatch(debouncer, on_disk);
             return;
@@ -470,11 +474,21 @@ impl Shared {
     }
 
     /// Route one debounced batch of absolute paths to subscribers.
+    ///
+    /// The batch is one run of questions to the store (`Asking`): what the
+    /// disk named is reached as a request reaches a path, so a name the disk
+    /// answers to and no longer lists that way (a rename that changed only
+    /// its case, where the file system does not tell case apart) is not
+    /// there under it. Each directory's listing is read once for the batch,
+    /// however many of the paths are in it.
     async fn dispatch(&self, paths: Vec<PathBuf>) {
-        // Snapshot routing state; the lock is not held across the await below.
-        let (candidates, subscribers) = {
+        let mut asking = self.store.asking();
+        // Snapshot routing state; the lock is not held across the await below,
+        // nor while the disk is asked anything.
+        let (mut candidates, roots_named, subscribers) = {
             let inner = self.lock();
             let mut candidates: BTreeMap<String, bool> = BTreeMap::new();
+            let mut roots_named: BTreeSet<DirPath> = BTreeSet::new();
             for path in &paths {
                 for (on_disk, root) in &inner.roots {
                     let Ok(rest) = path.strip_prefix(on_disk) else {
@@ -484,30 +498,22 @@ impl Shared {
                         continue;
                     };
                     let depth = rest.split('/').filter(|s| !s.is_empty()).count();
-                    // An event on a watched directory itself matters only when
-                    // the directory is gone, or is a real directory no more.
-                    // Removing a tree can arrive as just that one event (macOS
-                    // collapses the children into it), so sweep everything
-                    // under it, whatever the watch's mode: a followed file's
-                    // parent going takes the file with it.
-                    let root_gone =
-                        depth == 0 && !root.names.keys().any(|name| self.is_there(name));
-                    for (name, counts) in &root.names {
-                        if root_gone {
-                            *candidates.entry(name.to_string()).or_default() = true;
-                            continue;
-                        }
-                        let recursive = counts.recursive > 0;
-                        if depth == 0 || (!recursive && depth != 1) {
-                            continue;
-                        }
-                        let relative = if name.is_root() {
-                            rest.clone()
-                        } else {
-                            format!("{}/{}", name, rest)
-                        };
-                        *candidates.entry(relative).or_default() |= recursive;
+                    // An event on a watched directory itself: looked at
+                    // below.
+                    if depth == 0 {
+                        roots_named.insert(root.name.clone());
+                        continue;
                     }
+                    let recursive = root.counts.recursive > 0;
+                    if !recursive && depth != 1 {
+                        continue;
+                    }
+                    let relative = if root.name.is_root() {
+                        rest
+                    } else {
+                        format!("{}/{}", root.name, rest)
+                    };
+                    *candidates.entry(relative).or_default() |= recursive;
                 }
             }
             let subscribers: Vec<_> = inner
@@ -515,8 +521,20 @@ impl Shared {
                 .values()
                 .map(|sub| (sub.follow.clone(), sub.tx.clone()))
                 .collect();
-            (candidates, subscribers)
+            (candidates, roots_named, subscribers)
         };
+
+        // An event on a watched directory itself matters only when the
+        // directory is gone, is a real directory no more, or is no longer
+        // spelled as it was followed. Removing a tree can arrive as just that
+        // one event (macOS collapses the children into it), so sweep
+        // everything under it, whatever the watch's mode: a followed file's
+        // parent going takes the file with it.
+        for name in roots_named {
+            if !matches!(asking.reach(&name), Ok(There::Directory)) {
+                *candidates.entry(name.to_string()).or_default() = true;
+            }
+        }
 
         if candidates.is_empty() {
             return;
@@ -526,7 +544,7 @@ impl Shared {
             let mut storage = self.storage.write().await;
             let mut observed: BTreeMap<ContractPath, Observed> = BTreeMap::new();
             for (relative, recursive) in &candidates {
-                for (path, seen) in observe(&mut storage, relative, *recursive) {
+                for (path, seen) in observe(&mut storage, &mut asking, relative, *recursive) {
                     // A path seen twice in one batch (via its directory and
                     // itself) keeps the first "known before" and the last state.
                     observed
@@ -569,6 +587,14 @@ fn relative_str(path: &Path) -> Option<String> {
     parts.map(|parts| parts.join("/"))
 }
 
+/// Whether a file is reached at `file`: every segment of the path spelled as
+/// its directory lists it, and no link at it or on the way. Any refusal is
+/// "not there under that name". Nothing is read, so a contract that is not
+/// text is there.
+fn is_reached(asking: &mut Asking<'_>, file: &ContractPath) -> bool {
+    matches!(asking.reach(&file.as_dir()), Ok(There::File))
+}
+
 /// Bring the path map in line with what is on disk at `relative`, and report
 /// the contract paths affected. A directory under a recursive watch is
 /// rescanned when present (new contracts) or swept from the map when gone.
@@ -577,8 +603,16 @@ fn relative_str(path: &Path) -> Option<String> {
 /// walk would say of it. A link there, or a name the rule refuses, is passed
 /// by with the walk's warning. A refused name is then left alone, and a link
 /// is as if nothing were there: the store gives nothing at it or below it.
+///
+/// What is there is asked of `asking`, the batch's run of questions, as a
+/// request asks: the disk may name a path it no longer lists that way (after
+/// a rename that changed only the case, it names the old spelling). Such a
+/// path is not there: a contract known under it is removed, one not known is
+/// nothing, and a directory is swept. The new spelling is taken when the
+/// disk names it, and not before: nothing is put in a name's place.
 fn observe(
     storage: &mut Storage,
+    asking: &mut Asking<'_>,
     relative: &str,
     recursive: bool,
 ) -> Vec<(ContractPath, Observed)> {
@@ -591,7 +625,7 @@ fn observe(
 
     if let Ok(file) = dir.as_contract() {
         let was_known = storage.knows_contract(&file);
-        let exists = storage.contract_exists(&file);
+        let exists = is_reached(asking, &file);
         if exists && !was_known {
             storage.register_contract(&file);
         } else if !exists && was_known {
@@ -607,7 +641,7 @@ fn observe(
         return Vec::new();
     }
 
-    let is_there = matches!(storage.store().look(&dir), Ok(There::Directory));
+    let is_there = matches!(asking.reach(&dir), Ok(There::Directory));
     if is_there {
         storage
             .scan_new_under(&dir)
@@ -697,11 +731,16 @@ mod tests {
 
     impl Fixture {
         fn new(files: &[&str]) -> Self {
+            Fixture::in_mode(files, NameMode::AsWritten)
+        }
+
+        /// The same, with names taken in `mode`.
+        fn in_mode(files: &[&str], mode: NameMode) -> Self {
             let dir = tempfile::tempdir().expect("temp dir");
             for file in files {
                 write(&dir.path().join(file), "kind: Agent\nname: a\n");
             }
-            let storage = Storage::new(dir.path()).expect("storage");
+            let storage = Storage::new(dir.path(), mode).expect("storage");
             let store = storage.store().clone();
             let storage = Arc::new(RwLock::new(storage));
             let manager = WatchManager::new(storage.clone(), store).expect("manager");
@@ -724,10 +763,15 @@ mod tests {
             }
         }
 
+        /// The follow set `query` asks for, in the mode of the fixture.
+        fn follow(&self, query: &str) -> FollowSet {
+            FollowSet::from_query(query, self.manager.shared.store.name_mode()).expect("query")
+        }
+
         async fn subscribe(&self, query: &str) -> Subscription {
             let sub = self
                 .manager
-                .subscribe(FollowSet::from_query(query, NameMode::AsWritten).expect("query"))
+                .subscribe(self.follow(query))
                 .await
                 .expect("a subscription");
             // Let the native watcher settle so setup writes are not reported
@@ -780,7 +824,9 @@ mod tests {
     /// Whether the path map has `path` and its file can be read.
     fn loads(storage: &Storage, path: &str) -> bool {
         let path = ContractPath::parse(path, NameMode::AsWritten).expect("a contract path");
-        storage.load_contract(&path).is_ok()
+        storage
+            .load_contract(&mut storage.store().asking(), &path)
+            .is_ok()
     }
 
     /// The path map's contracts, sorted.
@@ -821,21 +867,35 @@ mod tests {
         }
     }
 
+    /// One path seen, as a batch of its own.
+    fn observe_alone(
+        storage: &mut Storage,
+        relative: &str,
+        recursive: bool,
+    ) -> Vec<(ContractPath, Observed)> {
+        let store = storage.store().clone();
+        observe(storage, &mut store.asking(), relative, recursive)
+    }
+
     /// What the watcher saw is asked the rule before anything is done with it.
     #[test]
     fn a_name_the_rule_refuses_is_passed_by_when_it_is_seen() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let mut storage = Storage::new(dir.path()).expect("storage");
+        let mut storage = Storage::new(dir.path(), NameMode::AsWritten).expect("storage");
         for file in ["a b.yaml", "my docs/in.yaml", ".git/in.yaml", "sub/ok.yaml"] {
             write(&dir.path().join(file), "kind: Agent\nname: a\n");
         }
 
         for seen in ["a b.yaml", "my docs", "my docs/in.yaml", ".git", ".git/in.yaml"] {
-            assert!(observe(&mut storage, seen, true).is_empty(), "{}", seen);
+            assert!(
+                observe_alone(&mut storage, seen, true).is_empty(),
+                "{}",
+                seen
+            );
         }
         assert!(known(&storage).is_empty());
 
-        let observed = observe(&mut storage, "sub", true);
+        let observed = observe_alone(&mut storage, "sub", true);
         let paths: Vec<&str> = observed.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(paths, vec!["sub/ok.yaml"]);
         assert_eq!(known(&storage), vec!["sub/ok.yaml"]);
@@ -855,7 +915,7 @@ mod tests {
         for file in ["real/in.yaml", "a.yaml", "sub/b.yaml"] {
             write(&dir.path().join(file), "kind: Agent\nname: a\n");
         }
-        let mut storage = Storage::new(dir.path()).expect("storage");
+        let mut storage = Storage::new(dir.path(), NameMode::AsWritten).expect("storage");
         let removed = |observed: Vec<(ContractPath, Observed)>| -> Vec<String> {
             let gone = |seen: &Observed| !seen.exists && seen.was_known;
             assert!(observed.iter().all(|(_, seen)| gone(seen)), "{:?}", observed);
@@ -866,7 +926,11 @@ mod tests {
         symlink("real/in.yaml", dir.path().join("new.yaml"));
         symlink("real", dir.path().join("linked"));
         for seen in ["new.yaml", "linked", "linked/in.yaml"] {
-            assert!(observe(&mut storage, seen, true).is_empty(), "{}", seen);
+            assert!(
+                observe_alone(&mut storage, seen, true).is_empty(),
+                "{}",
+                seen
+            );
         }
 
         // A known contract, and a known directory, that a link took the
@@ -875,8 +939,10 @@ mod tests {
         symlink("real/in.yaml", dir.path().join("a.yaml"));
         std::fs::remove_dir_all(dir.path().join("sub")).unwrap();
         symlink("real", dir.path().join("sub"));
-        assert_eq!(removed(observe(&mut storage, "a.yaml", false)), ["a.yaml"]);
-        assert_eq!(removed(observe(&mut storage, "sub", true)), ["sub/b.yaml"]);
+        let seen = observe_alone(&mut storage, "a.yaml", false);
+        assert_eq!(removed(seen), ["a.yaml"]);
+        let seen = observe_alone(&mut storage, "sub", true);
+        assert_eq!(removed(seen), ["sub/b.yaml"]);
         assert_eq!(known(&storage), vec!["real/in.yaml"]);
     }
 
@@ -1014,114 +1080,411 @@ mod tests {
 
     const EDITED: &str = "kind: Agent\nname: edited\n";
 
-    /// Where the file system does not tell case apart, `sub` and `SUB` are
-    /// one directory, and the operating system takes one watch for it: each
-    /// subscriber hears of it under the name it asked by, and one leaving
-    /// takes nothing from the other.
+    /// The guard, at subscribe: where the file system does not tell case
+    /// apart, a file or a directory followed under another spelling than the
+    /// disk's is refused, and no watch is taken for any of the set. So a
+    /// watched directory has one name.
     #[tokio::test]
-    async fn a_directory_followed_under_two_spellings_has_one_watch() {
-        let fx = Fixture::new(&["sub/one.yaml", "sub/deep/two.yaml"]);
+    async fn a_subscription_under_another_spelling_is_refused_and_takes_no_watch() {
+        let fx = Fixture::new(&["sub/one.yaml", "sub/deep/two.yaml", "b.yaml"]);
         if tells_case_apart(fx.dir.path()) {
             println!("this file system tells case apart: the test does not apply");
             return;
         }
-        let watch = vec![(fx.base().join("sub"), true)];
-
-        let mut asked = fx.subscribe("dir=sub").await;
-        let mut other = fx.subscribe("dir=SUB").await;
-        assert_eq!(fx.manager.watched(), watch);
-
-        write(&fx.path("sub/one.yaml"), EDITED);
-        let got = until(&mut asked, |b| !b.changed.is_empty()).await;
-        assert_eq!(got.changed, set(&["sub/one.yaml"]));
-        let got = until(&mut other, |b| !b.changed.is_empty()).await;
-        assert_eq!(got.changed, set(&["SUB/one.yaml"]));
-
-        // The other spelling leaves, and the watch stays as it was.
-        drop(other);
-        assert_eq!(fx.manager.watched(), watch);
-        drain(&mut asked).await;
-        write(&fx.path("sub/one.yaml"), "kind: Agent\nname: again\n");
-        write(&fx.path("sub/deep/two.yaml"), EDITED);
-        let got = until(&mut asked, |b| b.changed.len() == 2).await;
-        assert_eq!(got.changed, set(&["sub/deep/two.yaml", "sub/one.yaml"]));
-
-        drop(asked);
-        assert!(fx.manager.watched().is_empty());
-    }
-
-    /// A file followed under the other spelling asks for its directory alone,
-    /// and takes nothing from whoever follows the whole directory.
-    #[tokio::test]
-    async fn a_file_followed_under_another_spelling_leaves_the_directory_followed_in_full() {
-        let fx = Fixture::new(&["sub/one.yaml", "sub/deep/two.yaml"]);
-        if tells_case_apart(fx.dir.path()) {
-            println!("this file system tells case apart: the test does not apply");
-            return;
+        for (query, sentence) in [
+            ("dir=SUB", "'SUB' is spelled 'sub' on disk"),
+            ("dir=sub/Deep", "'sub/Deep' is spelled 'sub/deep' on disk"),
+            (
+                "file=SUB/one.yaml",
+                "'SUB/one.yaml' is spelled 'sub/one.yaml' on disk",
+            ),
+            (
+                "file=sub/One.yaml",
+                "'sub/One.yaml' is spelled 'sub/one.yaml' on disk",
+            ),
+            // A path with nothing at its end, through another spelling.
+            (
+                "file=SUB/new.yaml",
+                "'SUB/new.yaml' is spelled 'sub/new.yaml' on disk",
+            ),
+            // The rest of the set is not watched either.
+            (
+                "file=b.yaml&dir=sub&dir=SUB",
+                "'SUB' is spelled 'sub' on disk",
+            ),
+        ] {
+            match fx.manager.subscribe(fx.follow(query)).await {
+                Err(refused @ Refused::Spelling { .. }) => {
+                    assert_eq!(refused.to_string(), sentence, "{}", query)
+                }
+                Err(other) => panic!("{}: refused, but for: {}", query, other),
+                Ok(_) => panic!("{}: taken", query),
+            }
+            assert!(fx.manager.watched().is_empty(), "{}", query);
+            assert!(fx.manager.shared.lock().subscribers.is_empty());
         }
-        let sub = fx.base().join("sub");
+        // Nothing was adopted under another spelling.
+        assert_eq!(
+            known(&*fx.storage.read().await),
+            vec!["b.yaml", "sub/deep/two.yaml", "sub/one.yaml"]
+        );
 
+        // As the disk spells it, the directory is followed, under its one
+        // name.
         let mut whole = fx.subscribe("dir=sub").await;
-        let mut file = fx.subscribe("file=SUB/one.yaml").await;
-        assert_eq!(fx.manager.watched(), vec![(sub.clone(), true)]);
-
-        // Two levels down is still heard, and the file under its own name.
-        write(&fx.path("sub/deep/two.yaml"), EDITED);
+        let mut file = fx.subscribe("file=sub/one.yaml").await;
+        assert_eq!(fx.manager.watched(), vec![(fx.base().join("sub"), true)]);
         write(&fx.path("sub/one.yaml"), EDITED);
+        write(&fx.path("sub/deep/two.yaml"), EDITED);
         let got = until(&mut whole, |b| b.changed.len() == 2).await;
         assert_eq!(got.changed, set(&["sub/deep/two.yaml", "sub/one.yaml"]));
         let got = until(&mut file, |b| !b.changed.is_empty()).await;
-        assert_eq!(got.changed, set(&["SUB/one.yaml"]));
-
-        drop(file);
-        assert_eq!(fx.manager.watched(), vec![(sub.clone(), true)]);
-        drain(&mut whole).await;
-        write(&fx.path("sub/deep/two.yaml"), "kind: Agent\nname: again\n");
-        let got = until(&mut whole, |b| !b.changed.is_empty()).await;
-        assert_eq!(got.changed, set(&["sub/deep/two.yaml"]));
-
-        // The other way round: the whole directory leaves, and the file is
-        // still heard, through a watch that looks no deeper than it.
-        let mut file = fx.subscribe("file=SUB/one.yaml").await;
-        drop(whole);
-        assert_eq!(fx.manager.watched(), vec![(sub, false)]);
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        write(&fx.path("sub/one.yaml"), "kind: Agent\nname: once more\n");
-        let got = until(&mut file, |b| !b.changed.is_empty()).await;
-        assert_eq!(got.changed, set(&["SUB/one.yaml"]));
+        assert_eq!(got.changed, set(&["sub/one.yaml"]));
     }
 
-    /// A subscribe walks what it follows, and the walk gives the disk's
-    /// spelling alone. Someone following the directory above must not take
-    /// from the path map what another follows under the other spelling: its
-    /// removal would then go unheard.
+    /// In lowercase mode a file or a directory with a capital in its name is
+    /// not followed: it cannot be asked for, and a change at it or below it
+    /// reaches no follower of the directory above. On any file system.
     #[tokio::test]
-    async fn a_follower_above_leaves_the_other_spelling_its_removals() {
-        let fx = Fixture::new(&["sub/gone.yaml", "sub/keep.yaml"]);
+    async fn in_lowercase_mode_a_capital_on_disk_is_not_followed() {
+        let files = ["Caps/a.yaml", "Upper.yaml", "low/b.yaml", "low/Deep/c.yaml"];
+        let fx = Fixture::in_mode(&files, NameMode::Lowercase);
+        assert_eq!(known(&*fx.storage.read().await), vec!["low/b.yaml"]);
+
+        let capital = "has a capital letter, and this server takes lowercase names";
+        for (query, path) in [
+            ("dir=Caps", "Caps"),
+            ("file=Caps/a.yaml", "Caps/a.yaml"),
+            ("file=Upper.yaml", "Upper.yaml"),
+            ("dir=low/Deep", "low/Deep"),
+        ] {
+            let refused = FollowSet::from_query(query, NameMode::Lowercase).unwrap_err();
+            assert_eq!(refused.to_string(), format!("'{}' {}", path, capital));
+        }
+
+        let mut sub = fx.subscribe("dir=").await;
+        write(&fx.path("Caps/a.yaml"), EDITED);
+        write(&fx.path("Caps/new.yaml"), EDITED);
+        write(&fx.path("Upper.yaml"), EDITED);
+        write(&fx.path("low/Deep/c.yaml"), EDITED);
+        write(&fx.path("New.yaml"), EDITED);
+        // The file edited beside them shows the watch is heard.
+        write(&fx.path("low/b.yaml"), EDITED);
+        // The one write may be heard more than once: what is asserted is
+        // that nothing else is heard, and nothing added or removed.
+        let got = heard(&mut sub, |b| b.changed.contains("low/b.yaml")).await;
+        assert_eq!(got.changed, set(&["low/b.yaml"]));
+        assert!(got.added.is_empty() && got.removed.is_empty(), "{:?}", got);
+        assert_eq!(known(&*fx.storage.read().await), vec!["low/b.yaml"]);
+
+        // A directory with a capital that goes away takes nothing with it.
+        std::fs::remove_dir_all(fx.path("Caps")).unwrap();
+        std::fs::remove_file(fx.path("low/b.yaml")).unwrap();
+        let got = heard(&mut sub, |b| !b.removed.is_empty()).await;
+        assert_eq!(got.removed, set(&["low/b.yaml"]));
+        assert!(got.added.is_empty(), "{:?}", got);
+        assert!(got.changed.is_subset(&set(&["low/b.yaml"])), "{:?}", got);
+    }
+
+    /// The whole of what a subscriber hears: until `done` holds, and then
+    /// whatever follows within QUIET.
+    async fn heard(sub: &mut Subscription, done: impl Fn(&ChangeBatch) -> bool) -> ChangeBatch {
+        let mut all = until(sub, done).await;
+        let rest = drain(sub).await;
+        all.added.extend(rest.added);
+        all.changed.extend(rest.changed);
+        all.removed.extend(rest.removed);
+        all
+    }
+
+    /// The path map holds no spelling the disk does not have: every contract
+    /// in it is one a request reaches.
+    async fn assert_the_map_is_spelled_as_the_disk(fx: &Fixture) {
+        let storage = fx.storage.read().await;
+        for contract in storage.list_contracts() {
+            let reached = storage.store().reach(&contract.as_dir());
+            assert!(
+                matches!(reached, Ok(There::File)),
+                "{}: {:?}",
+                contract,
+                reached
+            );
+        }
+    }
+
+    /// Nothing `batch` says was added or changed is under `old`, a spelling
+    /// the disk no longer has.
+    fn assert_nothing_new_under(batch: &ChangeBatch, old: &str) {
+        let new = batch.added.iter().chain(&batch.changed);
+        let under: Vec<&String> = new.filter(|path| path.starts_with(old)).collect();
+        assert!(under.is_empty(), "under '{}': {:?}", old, batch);
+    }
+
+    /// `mv ok.yaml OK.yaml`, where the file system does not tell case apart:
+    /// the disk still answers to `ok.yaml`, and no longer lists it. Whoever
+    /// follows it hears that it was removed, and never that it changed. The
+    /// new spelling is heard of only when the disk names it.
+    async fn a_file_renamed_in_case_alone_is_removed(mode: NameMode) {
+        let fx = Fixture::in_mode(&["ok.yaml", "other.yaml"], mode);
         if tells_case_apart(fx.dir.path()) {
             println!("this file system tells case apart: the test does not apply");
             return;
         }
-        let mut other = fx.subscribe("dir=SUB").await;
-        let _above = fx.subscribe("dir=").await;
-        let both = ["SUB/gone.yaml", "SUB/keep.yaml"];
-        for path in both {
-            assert!(loads(&*fx.storage.read().await, path), "{}", path);
+        let mut whole = fx.subscribe("dir=").await;
+        let mut file = fx.subscribe("file=ok.yaml").await;
+
+        std::fs::rename(fx.path("ok.yaml"), fx.path("OK.yaml")).unwrap();
+        let to_whole = heard(&mut whole, |b| b.removed.contains("ok.yaml")).await;
+        let to_file = heard(&mut file, |b| b.removed.contains("ok.yaml")).await;
+
+        assert_eq!(to_file.removed, set(&["ok.yaml"]));
+        assert!(
+            to_file.added.is_empty() && to_file.changed.is_empty(),
+            "{:?}",
+            to_file
+        );
+        assert_eq!(to_whole.removed, set(&["ok.yaml"]));
+        assert!(to_whole.changed.is_empty(), "{:?}", to_whole);
+        // In lowercase mode the new name is passed by. As written, it is
+        // added when the disk names it, and that is not made up here.
+        let renamed = match mode {
+            NameMode::Lowercase => set(&[]),
+            NameMode::AsWritten => set(&["OK.yaml"]),
+        };
+        assert!(to_whole.added.is_subset(&renamed), "{:?}", to_whole);
+        println!(
+            "{}: after the rename, added: {:?}",
+            mode.as_str(),
+            to_whole.added
+        );
+
+        let mut expected: Vec<String> = to_whole.added.iter().cloned().collect();
+        expected.push("other.yaml".to_string());
+        assert_eq!(known(&*fx.storage.read().await), expected);
+        assert_the_map_is_spelled_as_the_disk(&fx).await;
+        assert!(!loads(&*fx.storage.read().await, "ok.yaml"));
+
+        // A later write to it is not heard under the old spelling either.
+        write(&fx.path("OK.yaml"), EDITED);
+        write(&fx.path("other.yaml"), EDITED);
+        for sub in [&mut whole, &mut file] {
+            let got = drain(sub).await;
+            assert_nothing_new_under(&got, "ok.yaml");
+            assert!(got.removed.is_empty(), "{:?}", got);
         }
+        assert_the_map_is_spelled_as_the_disk(&fx).await;
+    }
 
-        // An edit is a change, not a contract newly there.
-        write(&fx.path("sub/keep.yaml"), EDITED);
-        let got = until(&mut other, |b| !b.changed.is_empty()).await;
-        assert_eq!(got.changed, set(&["SUB/keep.yaml"]));
-        assert!(got.added.is_empty(), "{:?}", got);
+    #[tokio::test]
+    async fn a_file_renamed_in_case_alone_is_removed_as_written() {
+        a_file_renamed_in_case_alone_is_removed(NameMode::AsWritten).await;
+    }
 
-        std::fs::remove_file(fx.path("sub/gone.yaml")).unwrap();
-        let got = until(&mut other, |b| !b.removed.is_empty()).await;
-        assert_eq!(got.removed, set(&["SUB/gone.yaml"]));
+    #[tokio::test]
+    async fn a_file_renamed_in_case_alone_is_removed_in_lowercase_mode() {
+        a_file_renamed_in_case_alone_is_removed(NameMode::Lowercase).await;
+    }
 
-        std::fs::remove_dir_all(fx.path("sub")).unwrap();
-        let got = until(&mut other, |b| !b.removed.is_empty()).await;
-        assert_eq!(got.removed, set(&["SUB/keep.yaml"]));
+    /// `mv low Low`: every contract known under `low/` is removed, for
+    /// whoever follows the directory above it, the directory itself, or a
+    /// file in it.
+    #[tokio::test]
+    async fn a_directory_renamed_in_case_alone_takes_its_contracts_with_it() {
+        let fx = Fixture::new(&["low/b.yaml", "low/c.yaml", "other.yaml"]);
+        if tells_case_apart(fx.dir.path()) {
+            println!("this file system tells case apart: the test does not apply");
+            return;
+        }
+        let both = set(&["low/b.yaml", "low/c.yaml"]);
+        let mut whole = fx.subscribe("dir=").await;
+        let mut under = fx.subscribe("dir=low").await;
+        let mut file = fx.subscribe("file=low/b.yaml").await;
+
+        std::fs::rename(fx.path("low"), fx.path("Low")).unwrap();
+        let to_whole = heard(&mut whole, |b| b.removed.is_superset(&both)).await;
+        let to_under = heard(&mut under, |b| b.removed.is_superset(&both)).await;
+        let to_file = heard(&mut file, |b| b.removed.contains("low/b.yaml")).await;
+
+        assert_eq!(to_whole.removed, both);
+        assert_eq!(to_under.removed, both);
+        assert_eq!(to_file.removed, set(&["low/b.yaml"]));
+        for got in [&to_whole, &to_under, &to_file] {
+            assert_nothing_new_under(got, "low/");
+        }
+        // The new spelling, when the disk names it, is under the base
+        // directory alone.
+        assert!(to_under.added.is_empty() && to_file.added.is_empty());
+        assert!(
+            to_whole
+                .added
+                .is_subset(&set(&["Low/b.yaml", "Low/c.yaml"])),
+            "{:?}",
+            to_whole
+        );
+        println!("after the rename, added: {:?}", to_whole.added);
+        assert_the_map_is_spelled_as_the_disk(&fx).await;
+        let known = known(&*fx.storage.read().await);
+        assert!(
+            !known.iter().any(|path| path.starts_with("low/")),
+            "{:?}",
+            known
+        );
+    }
+
+    /// The same with nobody following the directory above: the watch is on
+    /// the renamed directory itself.
+    #[tokio::test]
+    async fn a_followed_files_directory_renamed_in_case_alone_takes_the_file() {
+        let fx = Fixture::new(&["low/b.yaml", "low/c.yaml"]);
+        if tells_case_apart(fx.dir.path()) {
+            println!("this file system tells case apart: the test does not apply");
+            return;
+        }
+        let mut file = fx.subscribe("file=low/b.yaml").await;
+        std::fs::rename(fx.path("low"), fx.path("Low")).unwrap();
+        let got = heard(&mut file, |b| b.removed.contains("low/b.yaml")).await;
+        assert_eq!(got.removed, set(&["low/b.yaml"]));
+        assert!(got.added.is_empty() && got.changed.is_empty(), "{:?}", got);
+        assert_the_map_is_spelled_as_the_disk(&fx).await;
+    }
+
+    /// A file made in a directory after it was renamed in case alone is
+    /// never reported under the old spelling.
+    #[tokio::test]
+    async fn a_new_file_in_a_renamed_directory_is_not_under_the_old_spelling() {
+        let fx = Fixture::new(&["sub/a.yaml"]);
+        if tells_case_apart(fx.dir.path()) {
+            println!("this file system tells case apart: the test does not apply");
+            return;
+        }
+        let mut whole = fx.subscribe("dir=").await;
+        let mut under = fx.subscribe("dir=sub").await;
+
+        std::fs::rename(fx.path("sub"), fx.path("Sub")).unwrap();
+        let to_whole = heard(&mut whole, |b| b.removed.contains("sub/a.yaml")).await;
+        let to_under = heard(&mut under, |b| b.removed.contains("sub/a.yaml")).await;
+        assert_nothing_new_under(&to_whole, "sub/");
+        assert_nothing_new_under(&to_under, "sub/");
+
+        write(&fx.path("Sub/new.yaml"), EDITED);
+        // A file made beside it shows the watch is heard.
+        write(&fx.path("beside.yaml"), EDITED);
+        let to_whole = heard(&mut whole, |b| b.added.contains("beside.yaml")).await;
+        let to_under = drain(&mut under).await;
+        assert_nothing_new_under(&to_whole, "sub/");
+        assert!(to_whole.removed.is_empty(), "{:?}", to_whole);
+        assert_eq!(to_under, ChangeBatch::default());
+        println!("after the new file, added: {:?}", to_whole.added);
+
+        assert_the_map_is_spelled_as_the_disk(&fx).await;
+        let known = known(&*fx.storage.read().await);
+        assert!(
+            !known.iter().any(|path| path.starts_with("sub/")),
+            "{:?}",
+            known
+        );
+        assert!(known.contains(&"beside.yaml".to_string()), "{:?}", known);
+    }
+
+    /// What `dispatch` does with a batch, without the operating system: the
+    /// paths a rename in case alone may name, old spelling and new, asked of
+    /// one run of questions.
+    #[test]
+    fn a_path_seen_under_a_spelling_the_disk_no_longer_lists_is_not_there() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for file in ["ok.yaml", "low/b.yaml", "low/c.yaml", "sub/a.yaml"] {
+            write(&dir.path().join(file), "kind: Agent\nname: a\n");
+        }
+        if tells_case_apart(dir.path()) {
+            println!("this file system tells case apart: the test does not apply");
+            return;
+        }
+        let paths = |observed: &[(ContractPath, Observed)], exists: bool, was_known: bool| {
+            let is_so = |seen: &Observed| seen.exists == exists && seen.was_known == was_known;
+            assert!(
+                observed.iter().all(|(_, seen)| is_so(seen)),
+                "{:?}",
+                observed
+            );
+            let paths: Vec<String> = observed.iter().map(|(path, _)| path.to_string()).collect();
+            paths
+        };
+        for mode in [NameMode::AsWritten, NameMode::Lowercase] {
+            let mut storage = Storage::new(dir.path(), mode).expect("storage");
+            for (from, to) in [("ok.yaml", "OK.yaml"), ("low", "Low"), ("sub", "Sub")] {
+                std::fs::rename(dir.path().join(from), dir.path().join(to)).unwrap();
+            }
+            write(&dir.path().join("Sub/new.yaml"), EDITED);
+
+            let store = storage.store().clone();
+            let mut asking = store.asking();
+            let mut see = |relative: &str, recursive: bool| {
+                observe(&mut storage, &mut asking, relative, recursive)
+            };
+            // The old spellings: what was known is removed, and what was not
+            // is nothing.
+            assert_eq!(paths(&see("ok.yaml", false), false, true), ["ok.yaml"]);
+            assert_eq!(
+                paths(&see("low", true), false, true),
+                ["low/b.yaml", "low/c.yaml"]
+            );
+            assert!(see("sub/new.yaml", true).is_empty());
+            assert_eq!(paths(&see("sub/a.yaml", true), false, true), ["sub/a.yaml"]);
+            assert!(see("sub", true).is_empty());
+            // The new ones: taken as written, passed by in lowercase mode.
+            let renamed = paths(&see("OK.yaml", true), true, false);
+            let moved = paths(&see("Sub", true), true, false);
+            match mode {
+                NameMode::AsWritten => {
+                    assert_eq!(renamed, ["OK.yaml"]);
+                    assert_eq!(moved, ["Sub/a.yaml", "Sub/new.yaml"]);
+                }
+                NameMode::Lowercase => {
+                    assert!(renamed.is_empty() && moved.is_empty());
+                    assert!(known(&storage).is_empty());
+                }
+            }
+
+            // Back as it was, for the next mode.
+            std::fs::remove_file(dir.path().join("Sub/new.yaml")).unwrap();
+            for (from, to) in [("OK.yaml", "ok.yaml"), ("Low", "low"), ("Sub", "sub")] {
+                std::fs::rename(dir.path().join(from), dir.path().join(to)).unwrap();
+            }
+        }
+    }
+
+    /// A batch of many events in one directory reads that directory's
+    /// listing once.
+    #[test]
+    fn a_batch_reads_a_directorys_listing_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let names: Vec<String> = (0..200).map(|i| format!("d/{:03}.yaml", i)).collect();
+        for name in &names {
+            write(&dir.path().join(name), "kind: Agent\nname: a\n");
+        }
+        let mut storage = Storage::new(dir.path(), NameMode::AsWritten).expect("storage");
+        for name in &names[100..] {
+            std::fs::remove_file(dir.path().join(name)).unwrap();
+        }
+        write(&dir.path().join("d/new.yaml"), EDITED);
+        write(&dir.path().join("d/deep/in.yaml"), EDITED);
+
+        let store = storage.store().clone();
+        let mut asking = store.asking();
+        let mut seen = 0;
+        for name in names
+            .iter()
+            .map(String::as_str)
+            .chain(["d/new.yaml", "d/deep"])
+        {
+            seen += observe(&mut storage, &mut asking, name, true).len();
+        }
+        assert_eq!(seen, 202);
+        // The base directory's, for `d`, and `d`'s, for all that is in it.
+        // (A scan of `d/deep` lists it for itself: that is the walk, not the
+        // guard.)
+        assert_eq!(asking.listings_read(), 2);
+        assert_eq!(known(&storage).len(), 102);
     }
 
     #[tokio::test]

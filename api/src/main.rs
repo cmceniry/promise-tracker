@@ -1,4 +1,6 @@
 use clap::Parser;
+use promise_tracker::contract_path::NameMode;
+use promise_tracker_store::find_name_mode;
 use std::path::PathBuf;
 use tracing::{info, warn};
 
@@ -34,6 +36,13 @@ struct Cli {
     /// Dev server URL for frontend proxy (default: http://localhost:3000)
     #[arg(long, default_value = "http://localhost:3000")]
     dev_server_url: String,
+
+    /// Take contract names in lowercase only, whatever the file system.
+    /// Without it the server finds out, in the base directory, whether the
+    /// file system tells `A.yaml` from `a.yaml`, and takes names as written
+    /// only where it does
+    #[arg(long = "lowercase-names")]
+    lowercase_names: bool,
 }
 
 #[tokio::main]
@@ -52,12 +61,26 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("Base directory is not a directory: {:?}", cli.base_dir);
     }
 
+    // The name mode, fixed here for as long as the server runs: the
+    // switch's, or what the base directory's file system makes it.
+    let (names, why) = if cli.lowercase_names {
+        (NameMode::Lowercase, "--lowercase-names".to_string())
+    } else {
+        let (names, why) = find_name_mode(&cli.base_dir);
+        (names, why.to_string())
+    };
+    let said = match names {
+        NameMode::Lowercase => "lowercase",
+        NameMode::AsWritten => "as written",
+    };
+    info!("Contract names: {} ({})", said, why);
+
     // Create storage and scan directory
     info!(
         "Initializing storage from base directory: {:?}",
         cli.base_dir
     );
-    let storage = Storage::new(&cli.base_dir)?;
+    let storage = Storage::new(&cli.base_dir, names)?;
 
     // Validate all found contracts
     let contracts = storage.list_contracts();
@@ -66,8 +89,11 @@ async fn main() -> anyhow::Result<()> {
     let mut valid_count = 0;
     let mut invalid_count = 0;
 
+    // One run of questions for them all: each directory's listing is read
+    // once, however many contracts are in it.
+    let mut asking = storage.store().asking();
     for contract_id in &contracts {
-        match storage.load_contract(contract_id) {
+        match storage.load_contract(&mut asking, contract_id) {
             Ok(content) => match validation::validate_contract(&content) {
                 Ok(_) => {
                     valid_count += 1;
